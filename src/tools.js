@@ -41,6 +41,10 @@ import { forgetV2 } from './memory/forget-v2.js';
 import { memoryRecall } from './memory/recall.js';
 import { recallV2 } from './memory/recall-v2.js';
 import { memoryProcedure, PROCEDURES_DIR, PROCEDURE_ACTIONS } from './memory/procedure.js';
+import { memoryFeedback } from './memory/recall-feedback.mjs';
+import { memoryConflicts } from './memory/conflicts.js';
+import { memoryWake as wakeTool } from './memory/wake-bridge.mjs';
+import { withWriteEvidence as landWithWriteEvidence, UNIMPLEMENTED_CODE as LAND_UNIMPLEMENTED_CODE } from './memory/land.mjs';
 import {
   memoryError,
   memoryRootFromConfig,
@@ -2015,6 +2019,23 @@ function memoryTool(name, fn) {
   };
 }
 
+/**
+ * M10 双路由：写类 memory 工具的落盘门委托。
+ * 新路径 = memory/land.mjs（批次 B，当前 fail-closed 骨架）；land 未实现时如实回退到旧路径，
+ * 不双写、不静默吞错。land 一旦实现，同一入口自动切到新路径（旧路径保留，直到新路径全绿）。
+ * 只读工具（memory_recall / memory_recall_v2）不经过落盘门。
+ */
+function withLandDoubleRoute(name, invoke) {
+  return (args, config) => {
+    try {
+      return landWithWriteEvidence(name, () => invoke(args, config));
+    } catch (error) {
+      if (error?.code === LAND_UNIMPLEMENTED_CODE) return invoke(args, config);
+      throw error;
+    }
+  };
+}
+
 /** Product path must use forgetV2 so hostkey gate + tombstone enrichment cannot be bypassed. */
 function memoryForgetTool(args, config) {
   if (args.status === true) return forgetStatus(args, config);
@@ -2825,7 +2846,7 @@ export const TOOLS = [
       apply: { type: 'boolean', description: 'Default false (dry-run). true rewrites only the generated section, after backing INDEX.md up.' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a, value) => OUTPUT_TEXT(value) },
-    invoke: memoryTool('memory_index', memoryIndex),
+    invoke: withLandDoubleRoute('memory_index', memoryTool('memory_index', memoryIndex)),
   },
   {
     name: 'memory_consolidate',
@@ -2843,7 +2864,7 @@ export const TOOLS = [
       reason: { type: 'string', description: 'Operator reason (required for reject; recorded in state + audit).' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a, value) => OUTPUT_TEXT(value) },
-    invoke: memoryTool('memory_consolidate', memoryConsolidate),
+    invoke: withLandDoubleRoute('memory_consolidate', memoryTool('memory_consolidate', memoryConsolidate)),
   },
   {
     name: 'memory_reinforce',
@@ -2857,7 +2878,7 @@ export const TOOLS = [
       reason: { type: 'string', description: 'Optional short reason stored in the rev comment (default "被真实使用").' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a, value) => OUTPUT_TEXT(value) },
-    invoke: memoryTool('memory_reinforce', memoryReinforce),
+    invoke: withLandDoubleRoute('memory_reinforce', memoryTool('memory_reinforce', memoryReinforce)),
   },
   {
     name: 'memory_forget',
@@ -2874,7 +2895,7 @@ export const TOOLS = [
       status: { type: 'boolean', description: 'true = read-only forget visibility: recorded dry/real runs, scaffold dirs, execution gate.' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a, value) => OUTPUT_TEXT(value) },
-    invoke: memoryTool('memory_forget', memoryForgetTool),
+    invoke: withLandDoubleRoute('memory_forget', memoryTool('memory_forget', memoryForgetTool)),
   },
   {
     name: 'memory_procedure',
@@ -2911,7 +2932,7 @@ export const TOOLS = [
       limit: { type: 'integer', description: 'list only: page size (default 50, max 500). total/count/truncated are always reported.' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a, value) => OUTPUT_TEXT(value) },
-    invoke: memoryTool('memory_procedure', memoryProcedure),
+    invoke: withLandDoubleRoute('memory_procedure', memoryTool('memory_procedure', memoryProcedure)),
   },
   {
     name: 'memory_recall',
@@ -2929,6 +2950,7 @@ export const TOOLS = [
       topK: { type: 'integer', description: 'How many cards to return (default 3, clamped to 1..20).' },
       room: { type: 'string', description: 'Optional relative directory filter: topics, journal, or a subdirectory of either.' },
       status: { type: 'string', enum: ['active', 'locked', 'archived', 'any'], description: 'Card status filter. Default active+locked; "any" includes archived.' },
+      archive: { type: 'boolean', description: 'archive:true 走冷档 fail-closed 检索（2.0.0 W3b）：返回 {ok, archived:true, items, manifestSha, stats}；冷档离线/坏 state 抛 E_HG_ARCHIVE_OFFLINE，manifest schema/index 不符抛 E_HG_ARCHIVE_MIGRATE_MISMATCH；未配置冷档则静默空。默认 false（本地卡召回）。' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a, value) => OUTPUT_TEXT(value) },
     invoke: memoryTool('memory_recall', memoryRecall),
@@ -2951,7 +2973,7 @@ export const TOOLS = [
       includeForgotten: { type: 'boolean', description: 'Default false; true also returns archived/forgotten cards (marked stale anchors).' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a, value) => OUTPUT_TEXT(value) },
-    invoke: memoryTool('memory_recall_v2', recallV2),
+    invoke: withLandDoubleRoute('memory_recall_v2', memoryTool('memory_recall_v2', recallV2)),
   },
   {
     name: 'session_live_update',
@@ -3045,7 +3067,101 @@ export const TOOLS = [
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a, value) => OUTPUT_TEXT(value) },
     invoke: (args, config) => livePrune(args, config),
   },
+  {
+    name: 'memory_feedback',
+    description:
+      'Recall feedback (D20): record one real use of a card (up/down ±0.5 salience, down never lowers ' +
+      'salience), with a bounded feedback.jsonl (<=2000 rows / 180d, <=2 per round, rollbackable). ' +
+      'STATUS ONLY TODAY: action "status" returns a structured UNSET (implemented:false) because the ' +
+      'feedback store belongs to a later batch; write actions throw E_HG_RECALL_FEEDBACK_UNIMPLEMENTED. ' +
+      'Fail-closed: no write, no row, no silent success before the store exists.',
+    parameters: {
+      action: { type: 'string', enum: ['status', 'up', 'down', 'rollback'], description: 'status = read-only UNSET report; up/down/rollback require the D20 store (not implemented yet).' },
+      card: { type: 'string', description: 'Card path (relative to memoryRoot) the feedback is about.' },
+      reason: { type: 'string', description: 'Short reason stored with the feedback row.' },
+    },
+    output: { schema: { type: 'object', additionalProperties: true }, render: (_a, value) => OUTPUT_TEXT(value) },
+    invoke: memoryTool('memory_feedback', (args) => {
+      if (args.action === undefined || args.action === 'status') {
+        return {
+          ok: true,
+          status: 'UNSET',
+          implemented: false,
+          code: 'E_HG_RECALL_FEEDBACK_UNIMPLEMENTED',
+          batch: 'D',
+          message: 'memory_feedback 的落盘存储属于后续批次；本批只登记工具入口，不写 feedback.jsonl。',
+        };
+      }
+      return memoryFeedback(args);
+    }),
+  },
+  {
+    name: 'memory_conflicts',
+    description:
+      'Conflict view and the human approval surface for conflict candidates (D14). action "list" ' +
+      '(default) returns the unified conflict view (claims preferred, legacy records only when no claims ' +
+      'exist) plus the scanned candidate pairs/edges and pending ledger counts; includeLifecycle=true adds ' +
+      'the read-only lifecycle view. action "accept" appends exactly one conflicts_with edge to ' +
+      '.longlive/recall/edges.jsonl and exactly one auto-authz audit row (kind=conflict-accept), after ' +
+      'validating both cards exist and the edge is not a duplicate; action "reject" only marks the ' +
+      'candidate rejected and writes no edge and no audit row. It never merges cards and never resolves ' +
+      'a content conflict; resolution stays with memory_consolidate.',
+    parameters: {
+      memoryRoot: { type: 'string', description: 'Memory root to inspect. Required (no implicit default).' },
+      action: { type: 'string', enum: ['list', 'accept', 'reject'], description: 'list = read-only view (default); accept = write one conflicts_with edge + one audit row; reject = mark candidate rejected only.' },
+      includeLifecycle: { type: 'boolean', description: 'list only: also return lifecycle conflicts (default false).' },
+      id: { type: 'string', description: 'accept/reject: candidate id from a previous list.' },
+      from: { type: 'string', description: 'accept/reject without id: first card path (topics/…).' },
+      to: { type: 'string', description: 'accept/reject without id: second card path (topics/…).' },
+      evidence: {
+        type: 'object',
+        description: 'accept: optional evidence {path, lines:[start,end], quote}; lines must be exactly two integers.',
+        properties: {
+          path: { type: 'string', required: true, description: 'Card path (topics/…).' },
+          lines: { type: 'array', items: { type: 'integer' }, description: '[start, end], 1-based, start >= 1.' },
+          quote: { type: 'string', description: 'Exact quoted text.' },
+          sha256: { type: 'string', description: 'Optional sha256 of the evidence source.' },
+        },
+        additionalProperties: false,
+      },
+      confidence: { type: 'number', description: 'accept: optional confidence for the written edge (default 1).' },
+      source: { type: 'string', description: 'accept: optional source label for the written edge.' },
+      actor: { type: 'string', description: 'accept/reject: actor label recorded in the edge/ledger/audit.' },
+      reason: { type: 'string', description: 'reject: reason recorded in the candidate ledger.' },
+      now: { type: 'string', description: 'Optional ISO timestamp override (deterministic fixtures).' },
+    },
+    output: { schema: { type: 'object', additionalProperties: true }, render: (_a, value) => OUTPUT_TEXT(value) },
+    invoke: memoryTool('memory_conflicts', (args, config) => {
+      const memoryRoot = args.memoryRoot ?? config.memoryRoot;
+      if (typeof memoryRoot !== 'string' || memoryRoot.trim() === '') {
+        throw memoryError('E_MEMORY_ROOT_UNSET', 'memory_conflicts 需要显式 memoryRoot。');
+      }
+      return memoryConflicts({ ...args, memoryRoot });
+    }),
+  },
+  {
+    name: 'memory_wake',
+    description:
+      'Wake bridge (D23): hand a queued todo to a fresh isolated subagent under a bounded budget ' +
+      '(<=3 rounds / 2K tokens / 180s soft budget, <=20/day, 10min cooldown, <=200 queued tickets, ' +
+      '2 retries). action "status" returns a read-only report (capability probe, queue/pending counts, ' +
+      'last run, bounds); "drain" runs at most one cycle now (fail-closed: 0 sessions when the bridge ' +
+      'is disabled, the capability (auto preset + auto-review 0.2.3-alpha.2) is missing, the daily ' +
+      'quota/cooldown is hit, or the queue is empty); "enqueue" adds one ticket {kind,target,params?' +
+      ',evidence?,expectedEffect?,risk?} with dedupe (busy ticket with the same dedupeKey is returned ' +
+      'instead of duplicated). Never creates a session from status.',
+    parameters: {
+      action: { type: 'string', enum: ['status', 'drain', 'enqueue'], description: 'status = read-only report; drain = run one cycle; enqueue = add a ticket.' },
+      ticket: { type: 'object', additionalProperties: true, description: 'enqueue payload: {kind: forget_historical|conflict_resolved|procedure_candidate|promise_done|migration_confirm, target, params?, evidence?, expectedEffect?, risk?}.' },
+    },
+    output: { schema: { type: 'object', additionalProperties: true }, render: (_a, value) => OUTPUT_TEXT(value) },
+    invoke: memoryTool('memory_wake', (args, config) => {
+      const root = config?.memoryRoot ?? config?.memRoot ?? memRoot(config);
+      return wakeTool(args, { ...(config ?? {}), memoryRoot: root });
+    }),
+  },
 ];
+
 
 /**
  * Register the tools on a Cordis context. `@deepseek-ai/dsh-tools` is imported

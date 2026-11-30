@@ -21,8 +21,11 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createCapture } from './capture.js';
+import { landTurn } from './land.mjs';
 
 export const CAPTURE_DEBOUNCE_MS = 500;
+/** 单会话每轮保留的 tool/call 记录上限（防无界增长）。 */
+export const LAND_TOOL_CALL_LIMIT = 200;
 const PACKAGE_ROOT = path.dirname(path.dirname(path.dirname(fileURLToPath(import.meta.url))));
 
 // 进程退出兜底：只挂一个 exit 监听，把每个实例的"待采集会话"同步 flush 一次。
@@ -64,6 +67,18 @@ export function registerTurnCapture(ctx, options = {}) {
   const bootstrapEnabled = options.bootstrap !== false;
   const now = options.now;
   const capture = createCapture({ memoryRoot, sessionRoots, now });
+  // M08：land 同步接线（DESIGN §2-B / §7-B）。默认开；可注入 land 实现做测试替身。
+  const landGateEnabled = options.landGate !== false;
+  const land = options.land && typeof options.land.landTurn === 'function' ? options.land : { landTurn };
+  const nowMsOf = () => {
+    try {
+      const value = typeof now === 'function' ? now() : null;
+      const date = value instanceof Date ? value : value ? new Date(value) : new Date();
+      return Number.isFinite(date.getTime()) ? date.getTime() : Date.now();
+    } catch {
+      return Date.now();
+    }
+  };
 
   /** sessionId -> 状态 */
   const states = new Map();
@@ -82,6 +97,12 @@ export function registerTurnCapture(ctx, options = {}) {
         bootstrapAttemptAt: 0,
         bootstrapWarned: false,
         warned: false,
+        // M08：本轮 tool/call 记录 + 本轮起始时间（land 证据窗口）
+        toolCalls: [],
+        turnStartAt: null,
+        landLastAt: null,
+        landLastError: null,
+        landWarned: false,
       };
       states.set(sessionId, state);
     }
@@ -174,14 +195,62 @@ export function registerTurnCapture(ctx, options = {}) {
     }
   };
 
+  // M08：turn/end 同步落盘判定（land.mjs 统一入口）。写失败重试 1 次；
+  // 仍失败只告警并记录 landLastError，不抛宿主（land-log 由下一轮/回放补偿）。
+  const runLand = (sessionId, state, turn) => {
+    if (!landGateEnabled) return null;
+    const sinceMs = Number.isFinite(state.turnStartAt) ? state.turnStartAt : nowMsOf();
+    const toolCalls = state.toolCalls.filter((call) => call.turn === turn);
+    const input = { memoryRoot, sessionId, turn, toolCalls, sinceMs, now: nowMsOf() };
+    let lastError = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const result = land.landTurn(input);
+        state.landLastAt = nowMsOf();
+        state.landLastError = null;
+        return result;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    state.landLastError = String(lastError?.code ?? lastError?.message ?? lastError);
+    if (warn && !state.landWarned) {
+      state.landWarned = true;
+      warn(`[longlive] 落盘判定失败（${sessionId} turn ${turn}）：${state.landLastError} — 已重试 1 次`);
+    }
+    return { ok: false, code: state.landLastError };
+  };
+
   ctx.on('session/event', (session, event) => {
     try {
-      if (event?.type !== 'turn/end') return;
       const sessionId = typeof session?.id === 'string' ? session.id : '';
       if (sessionId === '') return;
       const state = stateFor(sessionId);
+      const type = event?.type;
       const turn = Number(event?.data?.turn);
-      if (Number.isFinite(turn)) state.lastTurn = Math.max(state.lastTurn, turn);
+      if (type === 'tool/call') {
+        // M08（DESIGN §2-B）：守卫扩到 tool/call —— 只记录调用名与参数路径，不做落盘判定。
+        if (!Number.isFinite(turn)) return;
+        if (state.turnStartAt === null || turn > state.lastTurn) state.turnStartAt = nowMsOf();
+        if (turn > state.lastTurn) state.lastTurn = turn;
+        const tool = typeof event?.data?.tool === 'string'
+          ? event.data.tool
+          : (typeof event?.data?.name === 'string' ? event.data.name : '');
+        const callPath = typeof event?.data?.path === 'string' ? event.data.path : null;
+        if (tool !== '') state.toolCalls.push({ turn, tool, path: callPath, at: nowMsOf() });
+        if (state.toolCalls.length > LAND_TOOL_CALL_LIMIT) {
+          state.toolCalls.splice(0, state.toolCalls.length - LAND_TOOL_CALL_LIMIT);
+        }
+        return;
+      }
+      if (type !== 'turn/end') return;
+      if (Number.isFinite(turn)) {
+        state.lastTurn = Math.max(state.lastTurn, turn);
+        // 同步落盘判定（不走 500ms 去抖；失败重试 1 次，绝不抛宿主）。
+        runLand(sessionId, state, turn);
+        state.toolCalls = state.toolCalls.filter((call) => call.turn > turn);
+        state.turnStartAt = null;
+      }
       schedule(sessionId);
     } catch (error) {
       if (warn) warn(`[longlive] 逐轮采集接线异常：${error?.message ?? error}`);

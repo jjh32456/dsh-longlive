@@ -40,10 +40,46 @@ function nowDate(now) {
   return value instanceof Date ? value : new Date(value);
 }
 
+/** journal 幂等命中计数（M09：同轮重复追加不增行，计数 +1）。 */
+export const JOURNAL_IDEMPOTENT_REL = '.longlive/hardgate/journal-idempotent.json';
+export const JOURNAL_IDEMPOTENT_SCHEMA = 'journal-idempotent/v1';
+
+export function journalIdempotentPathOf(memoryRoot) {
+  return path.join(path.resolve(String(memoryRoot)), ...JOURNAL_IDEMPOTENT_REL.split('/'));
+}
+
+/**
+ * 日文件 journal 路径（M09：journal/YYYY-MM-DD.md；旧月文件 journal/YYYY-MM.md 只读保留为冷层）。
+ */
 export function journalPathOf(memoryRoot, atMs) {
   const date = new Date(atMs);
-  const month = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
-  return path.join(path.resolve(String(memoryRoot)), 'journal', `${month}.md`);
+  const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  return path.join(path.resolve(String(memoryRoot)), 'journal', `${day}.md`);
+}
+
+function readJournalIdempotent(memoryRoot) {
+  const file = journalIdempotentPathOf(memoryRoot);
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return {
+      schema: JOURNAL_IDEMPOTENT_SCHEMA,
+      hits: Number.isInteger(parsed?.hits) ? parsed.hits : 0,
+      lastCap: typeof parsed?.lastCap === 'string' ? parsed.lastCap : null,
+      updatedAt: typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : null,
+    };
+  } catch {
+    return { schema: JOURNAL_IDEMPOTENT_SCHEMA, hits: 0, lastCap: null, updatedAt: null };
+  }
+}
+
+function bumpJournalIdempotent(memoryRoot, cap, atMs) {
+  const file = journalIdempotentPathOf(memoryRoot);
+  const state = readJournalIdempotent(memoryRoot);
+  state.hits += 1;
+  state.lastCap = cap;
+  state.updatedAt = new Date(atMs).toISOString();
+  writeFileAtomic(file, `${JSON.stringify(state)}\n`);
+  return state.hits;
 }
 
 export function recordsPathOf(memoryRoot) {
@@ -58,8 +94,9 @@ export function writeFileAtomic(file, content) {
 }
 
 /**
- * Append an idempotent journal line. `capKey` is hashed into a `<!-- cap:… -->`
- * marker; the same key is written at most once (checked by substring scan).
+ * Append an idempotent journal line (M09：日文件 journal/YYYY-MM-DD.md).
+ * `capKey` is hashed into a `<!-- cap:… -->` marker; the same key is written at
+ * most once (checked by substring scan). 命中重复时 journal 行不增，幂等计数 +1。
  */
 export function appendJournalLine({ memoryRoot, atMs, text, capKey }) {
   const file = journalPathOf(memoryRoot, atMs);
@@ -70,13 +107,15 @@ export function appendJournalLine({ memoryRoot, atMs, text, capKey }) {
   } catch {
     existing = '';
   }
-  if (existing.includes(`<!-- cap:${cap} -->`)) return { ok: true, written: false, file, cap };
+  if (existing.includes(`<!-- cap:${cap} -->`)) {
+    return { ok: true, written: false, file, cap, idempotentHits: bumpJournalIdempotent(memoryRoot, cap, atMs) };
+  }
   const date = new Date(atMs);
   const stamp = `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
   const prefix = existing === '' ? '' : (existing.endsWith('\n') ? '' : '\n');
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.appendFileSync(file, `${prefix}- **${stamp}** ${text} <!-- cap:${cap} -->\n`, 'utf8');
-  return { ok: true, written: true, file, cap };
+  return { ok: true, written: true, file, cap, idempotentHits: readJournalIdempotent(memoryRoot).hits };
 }
 
 /** Append one records.jsonl assertion (idempotent by record.id). */

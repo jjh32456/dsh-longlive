@@ -14,6 +14,9 @@ import { scanCards } from './index.js';
 import { readVerifiedCardAnchors } from './card-anchors.js';
 import { searchEventsReadOnly } from './event-index.js';
 import { isHistoricalQuery, readLifecycle } from './lifecycle.js';
+// 2.0.0 W3b（M32）：archive:true 的冷档检索走 fail-closed 兜底门（A6 五码族）。
+import { searchArchiveFallback } from '../recall/archive-fallback.mjs';
+import { archiveStatePathFor } from '../recall/archive-state.mjs';
 
 export const RECALL_DEFAULT_TOPK = 3;
 export const RECALL_MAX_TOPK = 20;
@@ -175,6 +178,9 @@ export function memoryRecall(args, config = {}) {
       'memory_recall 需要 query（自然语言或关键词）— 例如 {"query":"听觉 训练","topK":3}',
     );
   }
+  // 2.0.0 W3b（M32）：archive:true = 冷档 fail-closed 视图（返回 Promise，宿主 await）。
+  // 空 query 仍在上面的同步分支里抛，参数错误不变成未处理的 rejection。
+  if (args?.archive === true) return memoryRecallArchive(args, config);
   const query = rawQuery.trim();
   const topK = normalizeTopK(args?.topK);
   const room = normalizeRoom(args?.room);
@@ -185,8 +191,11 @@ export function memoryRecall(args, config = {}) {
 
   const scanned = scanCards(root);
   const sidecar = readVerifiedCardAnchors({ memoryRoot: root }).links;
+  const includeAuto = args?.includeAuto === true || args?.archive === true;
   const results = [];
   for (const card of scanned) {
+    // topics/auto/ 卡默认不进手动召回面；归档视图（archive:true）显式放开。
+    if (card.auto === true && !includeAuto) continue;
     const status = card.fields?.status ?? 'active';
     if (!statuses.includes(status)) continue;
     if (room && !(card.rel === room || card.rel.startsWith(`${room}/`))) continue;
@@ -203,6 +212,10 @@ export function memoryRecall(args, config = {}) {
       score: weightedScore,
       lifecycle,
       excerpt: excerptFor(query, card),
+      body: card.body ?? '',
+      bodyChars: card.bodyChars ?? Array.from(String(card.body ?? '')).length,
+      ...(card.bodyTruncated === true ? { bodyTruncated: true } : {}),
+      ...(card.auto === true ? { auto: true } : {}),
       ...(link && Array.isArray(link.sourceEventIds) && link.sourceEventIds.length > 0
         ? { sourceEventIds: link.sourceEventIds }
         : {}),
@@ -226,7 +239,8 @@ export function memoryRecall(args, config = {}) {
     if (r !== l) return r - l;
     return left.path < right.path ? -1 : left.path > right.path ? 1 : 0;
   });
-  const manualCap = Math.min(2, topK);
+  // C 召回面（DESIGN v0.5.1 §8）：手动召回默认给 5 条；深档/显式 topK 上限仍 20。
+  const manualCap = Math.min(5, topK);
   const manualResults = weighted.slice(0, manualCap);
   const top = [...manualResults].slice(0, topK);
 
@@ -253,4 +267,91 @@ export function memoryRecall(args, config = {}) {
     };
   }
   return { ...base, status: 'ok' };
+}
+
+/**
+ * 2.0.0 W3b（M32）：`memory_recall({ archive:true })` 的冷档 fail-closed 视图。
+ *
+ * 与本地卡召回分离保证两点：① 内部同步调用方（migrate-lifecycle / recall-v2）
+ * 拿到的仍是普通对象，不会被 Promise 静默替换；② 冷档不可用时必须抛出
+ * `E_HG_ARCHIVE_OFFLINE` / `E_HG_ARCHIVE_MIGRATE_MISMATCH`（W5/W6），
+ * 不许记成「没有命中」的空成功。
+ *
+ * 返回形状（docs/CONFIG.md 归档段）：`{ ok, archived:true, available, items, count,
+ * manifestSha, stats, code? }`；items 只给 title/sessionId 前 8 位/turn/ts/score/source，
+ * 不带 excerpt、不带绝对路径（§20 隐私）。
+ *
+ * @param {{query?: string, topK?: number}} args
+ * @param {{memoryRoot?: string, memRoot?: string, archiveRoot?: string, archiveStatePath?: string, archiveFailOpen?: boolean}} config
+ * @returns {Promise<object>}
+ */
+export async function memoryRecallArchive(args, config = {}) {
+  const root = memoryRootFromConfig(config);
+  const query = String(args?.query ?? '').trim();
+  const limit = Math.min(3, Math.max(1, Number.isFinite(args?.topK) ? Math.trunc(args.topK) : 3));
+  const result = await searchArchiveFallback({
+    memoryRoot: root,
+    queryText: query,
+    limit,
+    archiveRoot: typeof config.archiveRoot === 'string' ? config.archiveRoot : '',
+    archiveStatePath: typeof config.archiveStatePath === 'string'
+      ? config.archiveStatePath
+      : archiveStatePathFor(root),
+    failOpen: config.archiveFailOpen === true,
+  });
+  if (result.ok === true && result.available === true) {
+    const items = result.items.slice(0, 3).map((item) => {
+      const sessionId = String(item.sessionId ?? '').slice(0, 8);
+      return {
+        title: `已归档 ${sessionId || '未知会话'}#${item.turn ?? '?'}`,
+        sessionId,
+        turn: item.turn ?? null,
+        ts: item.ts ?? null,
+        score: item.score ?? null,
+        source: 'archive',
+      };
+    });
+    return {
+      ok: true,
+      status: items.length > 0 ? 'ok' : 'empty',
+      archived: true,
+      available: true,
+      query,
+      items,
+      count: items.length,
+      manifestSha: result.manifestSha,
+      stats: result.stats,
+    };
+  }
+  if (result.ok === true && result.available === false) {
+    // 未配置冷档 → 旧语义静默空（不报错、不算命中）。
+    return {
+      ok: true,
+      status: 'empty',
+      archived: true,
+      available: false,
+      configured: result.configured === true,
+      query,
+      items: [],
+      count: 0,
+      manifestSha: null,
+      stats: null,
+      ...(result.code ? { code: result.code } : {}),
+    };
+  }
+  // READONLY / LOW_SPACE / WRONG_VOLUME：v1 只降级告警不抛（not_run，不得记 PASS）。
+  return {
+    ok: true,
+    status: 'degraded',
+    archived: true,
+    available: false,
+    degraded: true,
+    query,
+    items: [],
+    count: 0,
+    manifestSha: null,
+    stats: null,
+    code: result.code ?? null,
+    ...(result.reason ? { reason: result.reason } : {}),
+  };
 }

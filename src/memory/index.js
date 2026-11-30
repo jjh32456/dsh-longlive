@@ -33,6 +33,10 @@ export const RAW_DIRS = ['raw', 'topics/raw'];
 export const RAW_INDEX_POLICY = 'excluded-by-default';
 export const RAW_OPT_IN_FIELD = 'index';
 
+/** 正文上限（按 Unicode 码点）：召回面只带这么多正文，超长标 bodyTruncated。 */
+export const CARD_BODY_MAX = 1200;
+export const CARD_BODY_HIDDEN = '<hidden>';
+
 /**
  * Raw source material is deliberately NOT part of the generated card table:
  * it is evidence/archive, and indexing every transcript would make INDEX.md a
@@ -96,31 +100,100 @@ function firstSummaryLine(body) {
   return '（空）';
 }
 
-function readCard(root, abs) {
+function truthyFlag(value) {
+  return value === true || value === 'true' || value === 'yes' || value === 1;
+}
+
+function relFromAbs(abs, root) {
+  if (root) return relativePath(root, abs);
+  const parts = String(abs).split(/[\\/]/u);
+  const anchors = ['topics', 'journal', 'procedures', 'flow', 'handover'];
+  for (let index = parts.length - 1; index >= 0; index -= 1) {
+    if (anchors.includes(parts[index])) return parts.slice(index).join('/');
+  }
+  return path.basename(abs);
+}
+
+/**
+ * Resolve the four supported call shapes:
+ *   readCard(root, abs) / readCard(abs, {memoryRoot}) / readCard(abs) /
+ *   readCard({memoryRoot, path})
+ * The shape matters for the recall surface (C 召回面) — legacy callers and the
+ * d3 fixture both pass a mix, so all four are accepted.
+ */
+function resolveReadCardArgs(first, second) {
+  const asPath = (value) => (typeof value === 'string' && value.trim() !== '' ? path.resolve(value) : null);
+  let root = null;
+  let abs = null;
+  if (first && typeof first === 'object') {
+    root = asPath(first.memoryRoot);
+    abs = asPath(first.path ?? first.abs ?? first.rel);
+  } else if (second && typeof second === 'object') {
+    root = asPath(second.memoryRoot);
+    abs = asPath(first);
+  } else if (typeof first === 'string' && typeof second === 'string' && path.isAbsolute(second)) {
+    root = asPath(first);
+    abs = asPath(second);
+  } else {
+    abs = asPath(first);
+    root = asPath(second);
+  }
+  return { root, abs };
+}
+
+/**
+ * 读一张卡：frontmatter + 正文。正文按 C 召回面口径带 body（≤1,200 码点，
+ * 超长 bodyTruncated:true，另给 bodyChars）；local_only / 隐私卡正文与摘要一律
+ * 替成 <hidden>，不许把私密正文带进索引或召回。
+ */
+export function readCard(first, second) {
+  const { root, abs } = resolveReadCardArgs(first, second);
+  if (!abs) throw memoryError('E_CARD_PATH', 'readCard 需要一个卡片路径');
   const text = fs.readFileSync(abs, 'utf8');
   const parsed = parseFrontmatter(text);
-  const rel = relativePath(root, abs);
+  const rel = relFromAbs(abs, root);
   const title = collapse(parsed.fields.title || firstHeading(parsed.body) || path.basename(abs, '.md')) || '（无题）';
+  const rawBody = String(parsed.body ?? '').trim();
+  const localOnly = truthyFlag(parsed.fields.local_only) || truthyFlag(parsed.extras?.local_only);
+  const bodyChars = Array.from(rawBody).length;
+  let body = rawBody;
+  let bodyTruncated = false;
+  if (localOnly) {
+    body = CARD_BODY_HIDDEN;
+  } else if (bodyChars > CARD_BODY_MAX) {
+    body = Array.from(rawBody).slice(0, CARD_BODY_MAX).join('');
+    bodyTruncated = true;
+  }
   return {
     abs,
     rel,
     title,
-    summary: firstSummaryLine(parsed.body),
+    summary: localOnly ? CARD_BODY_HIDDEN : firstSummaryLine(parsed.body),
     legacy: parsed.legacy,
     fields: parsed.fields,
     extras: parsed.extras ?? {},
+    body,
+    bodyChars: localOnly ? 0 : Array.from(body).length,
+    bodyTruncated,
+    auto: rel.replace(/\\/g, '/').startsWith('topics/auto/'),
   };
 }
 
-/** All cards under `topics/` and `journal/`, sorted for a stable index. */
+function shouldSkipScanRel(rel) {
+  const normalized = rel.replace(/\\/g, '/');
+  if (normalized === 'topics/archive' || normalized.startsWith('topics/archive/')) return true;
+  if (normalized === 'journal/archive' || normalized.startsWith('journal/archive/')) return true;
+  if (normalized.includes('/archive/')) return true;
+  return false;
+}
+
+/** All cards under `topics/` (incl. `topics/auto/`) and `journal/`, archive excluded. */
 export function scanCards(root) {
   const cards = [];
   for (const dir of SCAN_DIRS) {
     for (const abs of listMarkdownFiles(root, dir)) {
       const rel = relativePath(root, abs);
-      // A1 v2: auto-* staging is deliberately outside the recall surface until
-      // a human/dream review promotes it to a regular topic card.
-      if (rel.startsWith('topics/auto/')) continue;
+      if (shouldSkipScanRel(rel)) continue;
       cards.push(readCard(root, abs));
     }
   }

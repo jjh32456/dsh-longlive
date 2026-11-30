@@ -1,4 +1,4 @@
-# 1.8.12: package renamed to @jjh32456/longlive (npm); install/path docs synced.
+# 2.0.0: package renamed to @jjh32456/longlive (npm); hard-gate + memory governance release; install/path docs synced.
 # Defaults are intentionally complete: the plugin works with this file as-is.
 # The memory root defaults to <DSH home>/longlive-memory (created on first use)
 # and can be overridden here, or by DSH_LONGLIVE_MEMORY_ROOT / legacy DSH_MEM.
@@ -138,9 +138,19 @@
           links:
             enabled: true
             learn: true
+          # 2.0.0 W3b（M31/M32）：冷档兜底三键 raw 透传。archiveRoot / archiveStatePath
+          # 是本机路径，不写进包内模板（留空＝未配置，回忆按无冷档处理）；
+          # archiveFailOpen 显式 false＝冷档不可读时 fail-closed（不回退到「像没配」）。
+          # 三键都不声明 schemastery 节点，153 节点锁保持不变。
+          archiveFailOpen: false
         identityCard:
           enabled: true
           path: '<memoryRoot>/STATE.md'
+          # 2.0.0（M04）：开机卡注入上限 2233 字、近期段预算 1161 字；
+          # handoffSummary=true 时开机卡承接 handoff 摘要（HANDOVER_SUMMARY_DISABLED 只在显式 false 时生效）。
+          maxChars: 2233
+          recentBudgetChars: 1161
+          handoffSummary: true
         # 1.8.6: local-rule procedure candidates. Off by default; enabling it adds
         # one session/event listener + one resettable timer per session, writes only
         # to <memoryRoot>/.longlive/staging/ and never promotes anything by itself.
@@ -175,3 +185,24 @@
         # off, NO route is registered and no v2 file is created (behaviour = 1.6.8). On by default in 1.8.0.
         memoryV2:
           enabled: true
+        # 2.0.0 D21：hardgate 能力键块。v1 只写入有代码消费路径的两组：
+        #   catchup  —— 体检/静默期补跑的周期、启动延迟、单次超时、重试上限
+        #               （DESIGN v0.5.1 配置行；调度装配（src/features.js:850 起步）尚未接线，
+        #               4 键先作为冻结契约写入，重载时可解析、无代码读取时保持默认）
+        #   conflicts —— 冲突候选扫描阈值（src/memory/conflicts.js:201-204 的 overrides）
+        # 其余 hardgate.* 组等对应批次接线后再补，避免写「没有读者的配置」。
+        # 改完须重启宿主生效；回滚＝删除本块。
+        hardgate:
+          catchup:
+            periodHours: 24
+            startupDelayMs: 1500
+            timeoutMs: 120000
+            maxAttempts: 3
+          conflicts:
+            enabled: true
+            sameTopicConf: 0.5
+            minSharedTerms: 2
+            maxPairs: 32
+            maxPending: 200
+            retentionDays: 90
+            scopePrefix: topics/

@@ -38,6 +38,7 @@ import {
   appendAudit, backupFile, restoreBackup, writeFileAtomic, listMarkdownFiles, sha256File, sha256Text,
 } from './state.js';
 import { sessionIdOfExec } from '../identity.js';
+import { withWriteEvidence as landWithWriteEvidence, UNIMPLEMENTED_CODE as LAND_UNIMPLEMENTED_CODE } from './land.mjs';
 import { MANUAL_SESSION, stampExtras } from './provenance.js';
 import { manifestPath, refreshManifest } from './manifest.js';
 import { appendConflictWith, detectConflicts } from './cards.js';
@@ -914,7 +915,7 @@ function reportProcedure(root, args, { now, today }) {
  * content; `report` is the only writer of usage history. Neither touches the
  * other's field.
  */
-export function memoryProcedure(args = {}, config = {}) {
+function memoryProcedureLegacy(args = {}, config = {}) {
   const root = memoryRootFromConfig(config);
   const now = config.now instanceof Date ? config.now : new Date();
   const today = typeof config.today === 'string' && config.today.trim() !== ''
@@ -960,4 +961,22 @@ export function memoryProcedure(args = {}, config = {}) {
     }
   }
   return result;
+}
+
+/**
+ * M12/M13/M15 出口委托：land.mjs（落盘门，批次 B）。
+ * land 未实现时如实回退旧路径（不双写、不静默吞错）；land 实现后同一入口自动切到新路径。
+ */
+function landDoubleRoute(name, legacy) {
+  try {
+    return landWithWriteEvidence(name, legacy);
+  } catch (error) {
+    if (error?.code === LAND_UNIMPLEMENTED_CODE) return legacy();
+    throw error;
+  }
+}
+
+/** 工具入口：memory_procedure。委托 land 落盘门（未实现时回退旧路径）。 */
+export function memoryProcedure(args = {}, config = {}) {
+  return landDoubleRoute('memory_procedure', () => memoryProcedureLegacy(args, config));
 }

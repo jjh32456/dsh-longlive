@@ -93,7 +93,7 @@ const ZH = {
     $description: '自动想起：按轮次从记忆库召回卡片并注入上下文。',
     enabled: '开启自动想起（默认开启；显式 false 关闭）。',
     topK: '每次召回的最大卡片数（默认 3，范围 1–10）。',
-    budgetTokens: '每次召回的 token 预算（默认 2000，范围 200–2000）。',
+    budgetTokens: '每次召回的 token 预算（默认 2000，范围 200–2000）。B3 起每轮注入走字符车道：九项合计 2000 字符（≈1000 token，见 src/memory/turn-budget.mjs），召回块自身 ≤990 字符；本项同时作为字符车道上限使用（2000 字符），不再是纯 token 口径。',
     everyNTurns: '每 N 轮召回一次（默认 6；1.8.8 起强制触发路径不再受它限制）。',
     forceOnUserMessage: '1.8.8：每条真实用户任务消息都强制召回一次（默认 true；显式 false 完全回落 1.8.7 的按轮次/话题切换触发）。纯应答（好/嗯/继续/谢谢/收到）不触发。',
   },
@@ -118,10 +118,10 @@ const ZH = {
     },
   },
   identityCard: {
-    $description: '身份卡：在每次对话前置注入 STATE.md 摘要。',
+    $description: '身份卡：在每次对话前置注入 STATE.md 摘要。recentBudgetChars（最近三件预算，默认 1161）与 handoffSummary（交接摘要承接，默认开启）按块内非严格解析透传，不新增 schema 叶子（153 节点锁）。',
     enabled: '开启身份卡注入（默认开启；显式 false 关闭）。',
     path: '身份卡路径（默认 <memoryRoot>/STATE.md）。',
-    maxChars: '身份卡最多注入的字符数（默认 800，范围 120–4000）。',
+    maxChars: '身份卡最多注入的字符数（默认 2233，范围 120–4000）。',
   },
   presenceBus: {
     $description: '共享大脑：消费其他会话写入总线的消息。',
@@ -371,10 +371,10 @@ const EN = {
     },
   },
   identityCard: {
-    $description: 'Identity card: prepend a STATE.md digest at the start of the conversation.',
+    $description: 'Identity card: prepend a STATE.md digest at the start of the conversation. recentBudgetChars (recent-section budget, default 1161) and handoffSummary (handoff-summary carry-over, on by default) pass through the block via non-strict parsing and add no schema leaves (153-node lock).',
     enabled: 'Enable identity-card injection (on by default; explicitly false opts out).',
     path: 'Identity-card path (default <memoryRoot>/STATE.md).',
-    maxChars: 'Maximum characters injected (default 800, range 120–4000).',
+    maxChars: 'Maximum characters injected (default 2233, range 120–4000).',
   },
   presenceBus: {
     $description: 'Shared brain: consume messages other sessions write to the bus.',
@@ -562,10 +562,13 @@ function schemaOf() {
     everyNTurns: z.number().default(6).description(ZH.autoRecall.everyNTurns),
   }).collapse();
 
+  // M05（DESIGN §8 C）：maxChars 默认对齐生产契约 2233。recentBudgetChars / handoffSummary
+  // 不声明 schemastery 叶子：settings schema 节点数与 1.8.3 锁死一致 153；schemastery
+  // 非严格解析会把块内未声明键合并回解析结果（test/config-schema.test.mjs「未知键保留」）。
   const identityCard = z.object({
     enabled: z.boolean().default(true).description(ZH.identityCard.enabled),
     path: z.string().default('<memoryRoot>/STATE.md').description(ZH.identityCard.path),
-    maxChars: z.number().default(800).description(ZH.identityCard.maxChars),
+    maxChars: z.number().default(2233).description(ZH.identityCard.maxChars),
   }).collapse();
 
   const presenceBus = z.object({
@@ -719,7 +722,8 @@ function schemaOf() {
     enabled: z.boolean().default(false).description(ZH.retention.enabled),
     dryRun: z.boolean().default(true).description(ZH.retention.dryRun),
     intervalMs: z.number().default(86400000).description(ZH.retention.intervalMs),
-    runOnStart: z.boolean().default(true).description(ZH.retention.runOnStart),
+    // 批 C（M25）：启动瞬间不跑清理；先门禁（冷档校验 + approve）再执行。
+    runOnStart: z.boolean().default(false).description(ZH.retention.runOnStart),
     hotTruncate: z.object({
       maxBytes: z.number().default(2147483648).description(ZH.retention.hotTruncate.maxBytes),
       maxAgeDays: z.number().default(14).description(ZH.retention.hotTruncate.maxAgeDays),
@@ -795,6 +799,13 @@ function schemaOf() {
     // config.proactive / config.handoff / config.tiering 仍是原始行配置，归一化分别由
     // normalizeProactiveConfig / normalizeHandoffConfig / normalizeTiering 从 raw config 读取；
     // 配置文案见上方 ZH/EN.tiering、ZH/EN.proactive、ZH/EN.handoff。
+    //
+    // H 批 hardgate 唤醒桥（N15）也走同一 passthrough 路线：config.hardgate.wake 不声明 leaf
+    // （153 节点锁不变），只允许 6 个运维键 enabled/triggers/maxPerDay/cooldownSec/timeoutSec/
+    // toolExclude（其余键 maxRounds/maxOutputTokens/maxOutputChars/retryMax/ticketTtlHours/
+    // queueMax/maxFilesPerRun/allowTools/preset/approvalPolicy 走代码默认、只可收紧）。
+    // 归一化 + 钳制在 src/memory/wake-bridge.mjs 的 normalizeWakeConfig（越界 clamp + warn +
+    // 下次 run 审计 configClamps），接线见 src/features.js 的 registerHardgateWake 块。
 
     d2,
     d6,

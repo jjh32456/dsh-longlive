@@ -167,7 +167,7 @@ config:
 
 - **AutoCard**：每个 EventRecord 一条派生索引卡（`.longlive/index/cards.jsonl`，`eventId` 幂等），带 `anchor {sessionId,turn,seqStart,seqEnd,digest}`；逐行 HMAC 签名，`anchor.digest` 用 `turnDigest` 与 L0 校活，注入时带 `[原文 sessionId#turn]`。
 - **精卡 sidecar 回链**：`.longlive/index/card-anchors.jsonl` 记录人工 `topics/` 卡到源文件的锚点；`legacy:true` = 无可用锚点，**不计入「已链接」**（本机基线 25 张 → linked 7 / legacy 18）。
-- **自动蒸馏/自动结论**：`autoConclusion` 1.8.0 起默认开启（显式 `false` 关闭）；蒸馏/遗忘口径见 `M2D-FORGETTING.md`，签名与信任边界见 `CONFIG.md` §1.11b。
+- **自动蒸馏/自动结论**：`autoConclusion` 1.8.0 起默认开启（显式 `false` 关闭）；蒸馏/遗忘口径见 `PRIVACY.md`（遗忘边界），签名与信任边界见 `CONFIG.md` §1.11b。
 
 ## 什么时候想、什么时候安静
 

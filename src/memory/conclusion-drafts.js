@@ -157,8 +157,6 @@ export function appendDraft(root, input = {}, { now = new Date(), holder = `conc
   const id = typeof input.id === 'string' && input.id.startsWith('draft:')
     ? input.id
     : draftIdOf({ sessionId, turn, kind, text });
-  const existing = readDrafts(root).latest.get(id);
-  if (existing) return { written: false, duplicate: true, entry: existing };
   const entry = {
     schema: DRAFT_SCHEMA,
     id,
@@ -176,7 +174,13 @@ export function appendDraft(root, input = {}, { now = new Date(), holder = `conc
     status: 'pending',
     sourceRole: input.sourceRole === 'assistant' ? 'assistant' : 'user',
   };
-  const line = withLease(draftsLockFile(root), { holder, ttlMs: 30_000, now }, () => appendLineLocked(root, entry, now));
+  const line = withLease(draftsLockFile(root), { holder, ttlMs: 30_000, now }, () => {
+    // 批 C（M28）：去重必须在锁内重读——锁外判定会让两个并发调用各写一行。
+    const locked = readDrafts(root).latest.get(id);
+    if (locked) return { written: false, duplicate: true, entry: locked };
+    return appendLineLocked(root, entry, now);
+  });
+  if (line && line.written === false) return line;
   return { written: true, duplicate: false, entry: line };
 }
 

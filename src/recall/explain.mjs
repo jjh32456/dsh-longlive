@@ -205,6 +205,9 @@ export function buildRecallLogRecord({
   injectedItems = null,
   query = '',
   elapsedMs = null,
+  // B3 C5：本轮注入块的实际字符数与估算 token（字符车道口径，1 token ≈ 2 字符）。
+  injectedChars = null,
+  injectedTokens = null,
   forced = false,
   why: whyOverride = null,
   trigger: triggerOverride = null,
@@ -225,6 +228,10 @@ export function buildRecallLogRecord({
   // 注意 Number(null) === 0：缺省（null/undefined/''）必须落 null，不能落 0。
   const elapsedRaw = elapsedMs === null || elapsedMs === undefined || elapsedMs === '' ? null : Number(elapsedMs);
   const elapsed = Number.isFinite(elapsedRaw) && elapsedRaw >= 0 ? Math.round(elapsedRaw) : null;
+  const injectedCharsRaw = injectedChars === null || injectedChars === undefined || injectedChars === '' ? null : Number(injectedChars);
+  const injectedCharsValue = Number.isFinite(injectedCharsRaw) && injectedCharsRaw >= 0 ? Math.round(injectedCharsRaw) : null;
+  const injectedTokensRaw = injectedTokens === null || injectedTokens === undefined || injectedTokens === '' ? null : Number(injectedTokens);
+  const injectedTokensValue = Number.isFinite(injectedTokensRaw) && injectedTokensRaw >= 0 ? Math.round(injectedTokensRaw) : null;
   let outcome = 'zero-hit';
   if (error === true) outcome = 'error';
   else if (factoryUnavailable === true) outcome = 'factory-unavailable';
@@ -245,6 +252,9 @@ export function buildRecallLogRecord({
     forced: forced === true,
     query: summarizeQuery(query),
     elapsedMs: elapsed,
+    // B3 C5：injected 行必须能读到 token/延迟；字符数是本轮真正的注入块大小。
+    injectedChars: injectedCharsValue,
+    injectedTokens: injectedTokensValue,
     outcome,
     archiveUnavailable: archiveUnavailable === true,
     link: summarizeLinkStat(link),

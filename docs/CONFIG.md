@@ -1,6 +1,6 @@
 # CONFIG.md — @jjh32456/longlive（久视）配置手册
 
-适用版本：**1.8.12**（以包内 `package.json` 的 `version` 为准）。所有默认值以该源码树为准。
+适用版本：**2.0.0**（以包内 `package.json` 的 `version` 为准）。所有默认值以该源码树为准。
 读者：会改 YAML、会看日志，但没参与开发的人。
 
 ---
@@ -319,7 +319,7 @@ autoProcedure:
 `<memoryRoot>/.longlive/logs/auto-procedure.jsonl`；stalled 状态写在
 `<memoryRoot>/.longlive/memory-state.json` 的 `autoProcedure` 字段。
 
-### 1.5 面板（@jjh32456/dsh-longlive-panel@1.8.0，独立可选插件）
+### 1.5 面板（@jjh32456/dsh-longlive-panel@2.0.0，独立可选插件）
 
 面板的配置**不继承**上面插件的 `memoryRoot`，它有自己的两个键（`src/server.js:2103-2109`）：
 
@@ -597,18 +597,18 @@ HMAC 只能防跨进程误写、意外损坏和未持 key 的伪造，**不防�
 
 | 键 | 类型 | 默认值 | 合法值 | 说明 |
 |---|---|---|---|---|
-| `identityCard.path` | string | `<memoryRoot>/IDENTITY.md` | 相对/绝对路径；支持 `<memoryRoot>` 占位 | 前后台共用的身份文件；只读 |
-| `identityCard.maxChars` | integer | `800` | 120–4000 | 开机卡注入上限；不改文件内容 |
+| `identityCard.path` | string | `<memoryRoot>/STATE.md` | 相对/绝对路径；支持 `<memoryRoot>` 占位 | 开机卡注入来源（只读）；2.0.0 实装默认读状态卡 `STATE.md`，旧版文档写的 `IDENTITY.md` 默认已作废（显式配置仍可指旧文件） |
+| `identityCard.maxChars` | integer | `2233` | 120–4000 | 开机卡注入上限；不改文件内容（旧版文档写 800，2.0.0 实装默认 2233） |
 
 ```yaml
 config:
   identityCard:
-    path: <memoryRoot>/IDENTITY.md   # 默认值；按需要改
-    maxChars: 800
+    path: <memoryRoot>/STATE.md   # 2.0.0 默认值；按需要改
+    maxChars: 2233
 ```
 
-- **隐私门**：发布包不含个人姓名、本机绝对路径、记忆库或会话日志；打包时
-  仓库内发版门脚本（**npm 包不含**）`scripts/scan-abs-paths.mjs` 扫描 blocker（绝对路径/个人目录名等），**计数必须为 0 才发版**。
+- **隐私**：发布包不含个人姓名、本机绝对路径、记忆库或会话日志；打包时
+  仓库内开发脚本（**npm 包不含**）`scripts/scan-abs-paths.mjs` 扫描绝对路径/个人目录名等 blocker，计数必须为 0。
 - **共享大脑 thinking**：1.8.0 默认开启（显式 false 关闭）；开启后只注入其他会话摘要、不写原文、不进日志，
   `local_only` 内容不写不注入。配置键与开关以本文档「共享大脑 thinking」段为准
   （1.8.0 同步补入；未补入前以发布说明为准）。
@@ -626,7 +626,39 @@ config:
 | `sharedBrain.activity.recentMaxRows` | `3200` | 活板行数护栏（100–20000），先按时间裁、再按行数裁，裁掉的行同样进月档。 |
 | `sharedBrain.activity.summaryMaxChars` | `400` | 新会话首轮（或距上次摘要 ≥ `retainHours`）注入的近 24h 摘要整块上限（120–400 字），≤3 个会话、带 seq 可回查。 |
 
-> 归档兜底（`ARCHIVE_FALLBACK`）没有独立开关：常规召回 + 链路命中合计为 0 时，才对 `<memoryRoot>/.longlive/archive-digest/` 做一次检索（`limit=3`），失败静默回落（`archiveUnavailable:true`，不假报命中）。
+> 归档兜底（`ARCHIVE_FALLBACK`）没有独立开关：常规召回 + 链路命中合计为 0 时，才对 `<memoryRoot>/.longlive/archive-digest/` 做一次检索（`limit=3`，条目摘要 ≤120 字）。冷档三键与状态文件口径见 1.12a。
+
+### 1.12a 冷档兜底（archive）三键与状态文件
+
+冷档 = 归档兜底检索，触发条件固定为「本回合常规召回 + 链路命中合计为 0」；没有独立开关。三键走 raw 透传（不进 schemastery 节点）：
+
+| 键 | 默认 | 语义（2.0.0 实装口径） |
+|---|---|---|
+| `recall.archiveRoot` | 空 = 未配置 | 冷档**探测目标**（外置卷/目录）。空 = 未配置：每日探针 `skipped:not-configured`、不写状态文件、运行期不尝试冷档检索。v1 **只被只读探针读**，结果镜像进 `state.archiveRoot`；运行期没有代码回写该配置键，删配置也不会删已有状态文件。 |
+| `recall.archiveStatePath` | `<memoryRoot>/.longlive/archive-state.json` | 冷档状态文件路径，**默认在记忆根根级**；不是 `.longlive/hardgate/`，也不要指向 J: 等外置卷（拔盘/不可写会直接 fail-closed）。显式配置只给诊断/迁移用，恢复默认时删掉该行。 |
+| `recall.archiveFailOpen` | `false` | 诊断开关：`true` 时冷档不可用**不抛**，返回 `{ok:false,diagnostic:true,code}` 诊断字段、不注入正文。默认 fail-closed：冷档不可用且本回合有检索需求时抛 A6 码族（v1 实际只抛 `E_HG_ARCHIVE_OFFLINE` 与 `E_HG_ARCHIVE_MIGRATE_MISMATCH`；`READONLY` / `LOW_SPACE` / `WRONG_VOLUME` 降级态不抛，v1 not_run），并写唯一一行 `hg.d19.fail` gate 事件。fail-closed 只影响兜底注入，不影响常规召回与链路。 |
+
+状态文件 schema `archive-state/v1`，单文件 ≤4 KiB、字段只有标量（`schema/status/code/archiveRoot/volumeGuid/at/freeBytes/manifestPath/manifestSha/indexReady/producer`），tmp+rename 原子写；写失败只写 gate-log `hg.state.archive-state.fail`，不阻塞维护。
+
+**生产者与触发**
+
+- `archive-state.json`：**每日维护唯一写入**（`src/memory/maintenance.js` B5 槽：启动时一次 + 每日本地午夜；探针同日幂等，同一天同结果不重写，`force:true` 例外）。
+- 未配置 `archiveRoot` 时探针 `skipped`（不写状态文件），但维护槽仍推进 `lastArchiveStateDate`；所以**配置后当天不会自愈**：等次日 00:00，或显式强制重探（`probeAndWriteArchiveState({ archiveRoot, archiveStatePath, force:true })`；2.0.0 没有独立 `--force` CLI）。
+- `archive-digest/`（`manifest.json` + `index.jsonl`）：**只有手动 CLI** `scripts/archive-digest-build.mjs`（源码内没有自动 job）。**重建 digest 后必须强制重探**，否则 state 里的 `manifestSha` 仍是旧 manifest 的字节 sha，下一次兜底检索会以 `E_HG_ARCHIVE_MIGRATE_MISMATCH`（state-manifest-mismatch）直接失败。
+- `.longlive/archive-queue.jsonl`、`.longlive/archive-manifest.jsonl`：v1 **没有生产者**（面板容忍空文件；保留给后续批次）。`.longlive/hardgate/cold-manifest.json`、`cold-intents.jsonl` 是冷迁移账本/WAL，**不是**冷档状态文件。
+
+**字段语义**
+
+- `state.manifestSha` **只指** `<memoryRoot>/.longlive/archive-digest/manifest.json` 的文件字节 sha256；冷迁移账本里的 cold manifest sha 用 `coldManifestSha` 字段，两者不可混用。写 cold state 必须「读旧 state → 合并 cold 字段 → 保留探针字段（`status/freeBytes/manifestPath/indexReady` 不被清空）」。
+- 面板 present **判据 = root state 文件存在**（面板只读这一个文件，不读 digest/hardgate/migrate-200）；present=true 不等于可召回：可召回还需 `status==='ok'` ∧ `indexReady===true` ∧ `state.manifestSha` 等于 digest manifest 字节 sha。面板不要据此宣称「冷档已就绪」。
+- `memory_recall` 的 `archive:true` 走同一兜底路径，返回 `{ok, archived:true, items, manifestSha, stats}`；不可用时按 fail-closed 抛（诊断态返回 `failOpen` 字段）。
+- `at` 是探针时间（维护侧另有 `lastArchiveStateDate` 记日期，不同文件）；v1 探针恒 `volumeGuid:null`，`wrong-volume` 目前只有映射表字符串、无产出代码。
+
+**回退与停用**
+
+先删 root state 文件 `<memoryRoot>/.longlive/archive-state.json`，再删/注释 profile 里的 `recall.archiveRoot` 行（或置空）。**只删配置不够**：`state.archiveRoot` 非空仍算「已配置」（`evaluateArchiveGate`），零命中回合会继续走 fail-closed 兜底；只删 state 不删配置，下次维护又会重写。digest 目录可保留（删了只是下次重建更慢）。
+
+已知文档超卖（留给下一轮面板文档批，本轮不改面板包）：面板 INSTALL/文案把「volumeGuid 判 offline / 拔盘写 queue」当已实装——v1 无此产出，以本节口径为准。
 
 ---
 

@@ -410,6 +410,9 @@ export async function searchArchive(options = {}) {
         excerpt: buildExcerpt(text, matchedTerms, excerptPhrase),
         matchedTerms,
         sha256: typeof entry.h === 'string' ? entry.h : '',
+        // 2.0.0 W3b（M31）：命中来源标记——调用方据此区分「冷档归档」与本地卡
+        // （D19-E4 断言 items 里能读到「已归档」）。additive 字段，旧消费者忽略即可。
+        mark: '已归档',
       };
     });
     return finish(items, {

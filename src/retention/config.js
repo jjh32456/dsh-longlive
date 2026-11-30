@@ -11,7 +11,8 @@ export const RETENTION_DEFAULTS = Object.freeze({
   enabled: false,
   dryRun: true,
   intervalMs: 24 * 60 * 60 * 1000,
-  runOnStart: true,
+  // 批 C（M25）：默认不许在启动瞬间跑清理；必须等门禁（冷档校验 + approve）就绪。
+  runOnStart: false,
   hotTruncate: Object.freeze({
     maxBytes: 2 * GIB,
     maxAgeDays: 14,
@@ -42,7 +43,61 @@ export const RETENTION_DEFAULTS = Object.freeze({
     budgetBytes: 8 * GIB,
     warnRatio: 0.85,
   }),
+  // 分层开关：null = 未显式配置（沿用 enabled）；配置后每层默认 false。
+  layers: null,
+  // 冷档校验参数（由调用方显式传；不配置即不启用该门）。
+  coldArchive: null,
 });
+
+function normalizeLayers(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const name of ['hotTruncate', 'toolOutput', 'indexArtifacts', 'handoff', 'backup']) {
+    if (typeof raw[name] === 'boolean') out[name] = raw[name];
+  }
+  if (typeof raw.all === 'boolean') {
+    for (const name of Object.keys(out)) out[name] = raw.all;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function normalizeColdArchive(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return {
+    root: text(raw.root, ''),
+    manifest: text(raw.manifest, ''),
+    requireApprove: bool(raw.requireApprove, false),
+    approvalFile: text(raw.approvalFile, ''),
+    manifestSha256: text(raw.manifestSha256, ''),
+    // 2.0.0 W3c（B7）：冷层迁移二次 approve 账本（相对 memoryRoot；空=不启用）。
+    approveLedger: text(raw.approveLedger, ''),
+    requireMigrateApprovals: bool(raw.requireMigrateApprovals, false),
+  };
+}
+
+/** 某层是否允许执行：显式 layers 优先，未配置时沿用 enabled。 */
+export function retentionLayerEnabled(config, name) {
+  const layers = config && config.layers;
+  if (layers && typeof layers === 'object' && typeof layers[name] === 'boolean') return layers[name];
+  return Boolean(config && config.enabled === true);
+}
+
+/**
+ * 零上限层（maxAgeDays=0 或 maxBytes=0）：语义是「删光整层」，必须 fail-closed。
+ * 返回需要拒绝执行的层名列表；空数组 = 正常。
+ */
+export function retentionZeroLimitLayers(config) {
+  const out = [];
+  for (const [name, block] of [
+    ['hotTruncate', config && config.hotTruncate],
+    ['toolOutput', config && config.toolOutput],
+    ['handoff', config && config.handoff],
+  ]) {
+    if (!block || typeof block !== 'object') continue;
+    if (Number(block.maxAgeDays) === 0 || Number(block.maxBytes) === 0) out.push(name);
+  }
+  return out;
+}
 
 function num(value, fallback, min, max) {
   const n = Number(value);
@@ -102,5 +157,7 @@ export function normalizeRetentionConfig(raw) {
       budgetBytes: int(health.budgetBytes, RETENTION_DEFAULTS.health.budgetBytes, 0, Number.MAX_SAFE_INTEGER),
       warnRatio: num(health.warnRatio, RETENTION_DEFAULTS.health.warnRatio, 0, 1),
     },
+    layers: normalizeLayers(src.layers),
+    coldArchive: normalizeColdArchive(src.coldArchive),
   };
 }

@@ -16,7 +16,9 @@
 
 import { classificationPluginLabels } from '../adapters/registry.js';
 
-export const RECALL_HEADER = '【自动想起】';
+// 2.0.0 起 auto-recall 注入块头是 `【自动想起 · recallId=…】`（零命中同头），
+// 这里只保留前缀，继续兼容历史 `【自动想起】` 正文标记。
+export const RECALL_HEADER = '【自动想起';
 export const CONCLUSION_HEADER = '【开机卡】';
 
 /**

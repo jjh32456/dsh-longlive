@@ -286,6 +286,54 @@ export function cardSubstantive(card) {
   return gateA && gateB && !trivial;
 }
 
+// ------------------------------------------------------------------ handoffSummary (M24)
+
+/** handoffSummary：1–2 行、总长 ≤120 码点，供开机卡「▍交接卡」承接。 */
+export const HANDOFF_SUMMARY_MAX_CHARS = 120;
+export const HANDOFF_SUMMARY_MAX_LINES = 2;
+/** 单行预算（留出「下一步：」等前缀）。 */
+export const HANDOFF_SUMMARY_LINE_CHARS = 56;
+
+/**
+ * 从最新交接卡提炼 1–2 行摘要（纯函数，不做 IO）。
+ * 行 1 = 目标；行 2 = 下一步 / 未决 / 最近结论（取其一）。没有可摘要内容时如实返回空。
+ */
+export function summarizeHandoffCard(card, options = {}) {
+  const maxChars = Number.isFinite(options.maxChars) ? Math.max(16, options.maxChars) : HANDOFF_SUMMARY_MAX_CHARS;
+  const lineChars = Number.isFinite(options.lineChars) ? Math.max(8, options.lineChars) : HANDOFF_SUMMARY_LINE_CHARS;
+  const lines = [];
+  const push = (line) => {
+    const text = clip(oneLine(line), lineChars);
+    if (text === '' || lines.length >= HANDOFF_SUMMARY_MAX_LINES) return;
+    lines.push(text);
+  };
+  const goal = oneLine(card?.goal ?? '');
+  if (goal !== '') push(goal);
+  const next = oneLine(card?.next ?? '');
+  const open = oneLine(card?.open ?? '');
+  const decided = Array.isArray(card?.decided)
+    ? card.decided.map((item) => oneLine(item?.text ?? '')).filter((text) => text !== '')
+    : [];
+  if (next !== '') push(`下一步：${next}`);
+  else if (open !== '') push(`未决：${open}`);
+  else if (decided.length > 0) push(`已结论：${decided[decided.length - 1]}`);
+  // 清空超预算尾部（按总预算裁剪，不切半行）。
+  while (lines.length > 0 && charLength(lines.join('\n')) > maxChars) lines.pop();
+  const text = lines.join('\n');
+  return {
+    ok: lines.length > 0,
+    code: lines.length > 0 ? null : 'E_HANDOFF_SUMMARY_EMPTY',
+    lines,
+    text,
+    chars: charLength(text),
+  };
+}
+
+/** 摘要的纯文本（memo 用别名；d7 允许 summarizeHandoff 这个名字）。 */
+export function summarizeHandoff(card, options = {}) {
+  return summarizeHandoffCard(card, options).text;
+}
+
 function dedupeDecided(decided) {
   const byKey = new Map();
   for (const item of Array.isArray(decided) ? decided : []) {

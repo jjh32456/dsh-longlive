@@ -12,9 +12,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { readClaims } from './governance.js';
-import { readCardLifecycle } from './lifecycle.js';
+import { readCardLifecycle, readLifecycle } from './lifecycle.js';
 import { detectRecordConflicts, listRecords } from './records.js';
-import { loadEdges } from '../recall/edges.js';
+import { appendGateLog } from '../recall/gate-log.mjs';
+import { loadEdges, normalizeEvidence } from '../recall/edges.js';
 
 export function conflictKeyOf(claimA, claimB) {
   return [String(claimA), String(claimB)].sort().join('|');
@@ -144,4 +145,916 @@ export function unifiedConflicts({ memoryRoot, includeLifecycle = false } = {}) 
   };
   if (includeLifecycle === true) out.lifecycle = lifecycleConflicts({ memoryRoot });
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// 2.0.0 / D14（批 E · M30）：冲突候选扫描 + appendConflictEdge + memory_conflicts action
+//
+// 契约（V0.5.2-MERGE-PLAN v3.6.4 §4③ / §14 D14）：
+// - 候选口径（对/边两口径分列，全部来自同一遍扫描）：
+//     same_topic 边 conf >= sameTopicConf(0.5)
+//     ∧ 两端都在 topics/（scopePrefix）
+//     ∧ 两端都不是 historical（lifecycle 缺失 = 普通卡，参与）
+//     ∧ links.jsonl 共享主题词 >= minSharedTerms(2)
+//     ∧ 该卡对尚无 conflicts_with 边
+//     ∧ 结论行/frontmatter 不是完全同文（同文是重复而非冲突）
+//   → 只产候选，不改卡、不合并、不写 history。上限 maxPairs(32) 对。
+// - 候选落盘：`.longlive/hardgate/conflict-candidates.jsonl`（append-only；
+//   pending <= maxPending(200) 且 90 天保留；卡对去重；archived 行只移出队列不删历史）。
+// - accept：appendConflictEdge 校验双卡存在 + type 白名单 + 幂等去重；向
+//   `.longlive/recall/edges.jsonl` append 恰 1 条边；向 `.longlive/hardgate/auto-authz.jsonl`
+//   append 恰 1 行 kind=conflict-accept 审计；返回 {ok,edge,auditPath}。
+//   错误码 E_HG_EDGE_INVALID / E_HG_EDGE_DUP（失败同时写 hg.d14.fail 事件）。
+// - 消费者：面板候选队列 + memory_conflicts(list/accept/reject)。
+// ---------------------------------------------------------------------------
+
+export const CONFLICT_CANDIDATE_SCHEMA = 'conflict-candidates/v1';
+/** 1.8.x prep 草案写过的 schema：读取时兼容，避免旧行被当坏行。 */
+const LEGACY_CONFLICT_CANDIDATE_SCHEMA = 'hardgate-conflict-candidate/v1';
+export const CONFLICT_CANDIDATES_REL = '.longlive/hardgate/conflict-candidates.jsonl';
+export const CONFLICT_LAST_RUN_REL = '.longlive/hardgate/last-run/conflict-candidates.json';
+export const CONFLICT_CANDIDATE_REASON = 'rule-v1';
+export const CONFLICT_ACCEPT_KIND = 'conflict-accept';
+export const AUTO_AUTHZ_SCHEMA = 'auto-authz/v1';
+export const AUTO_AUTHZ_REL = '.longlive/hardgate/auto-authz.jsonl';
+export const AUTO_AUTHZ_MAX_ROWS = 50000;
+export const AUTO_AUTHZ_RETENTION_DAYS = 180;
+export const EDGES_REL = '.longlive/recall/edges.jsonl';
+export const LINKS_REL = '.longlive/recall/links.jsonl';
+export const D14_GATE_EVENT = 'hg.d14.fail';
+
+export const CONFLICT_CANDIDATE_DEFAULTS = Object.freeze({
+  enabled: true,
+  sameTopicConf: 0.5,
+  minSharedTerms: 2,
+  maxPairs: 32,
+  maxPending: 200,
+  retentionDays: 90,
+  scopePrefix: 'topics/',
+});
+
+/** 对称边类型：去重与查重都按无序卡对。 */
+const SYMMETRIC_EDGE_TYPES = new Set(['conflicts_with', 'same_topic', 'answers_with', 'mentions']);
+/** appendConflictEdge 只允许写冲突边：type 白名单（§4③）。 */
+const CONFLICT_EDGE_TYPES = Object.freeze(['conflicts_with']);
+
+function conflictCfgOf(config = {}) {
+  const overrides = config && typeof config === 'object' ? config?.hardgate?.conflicts : null;
+  return { ...CONFLICT_CANDIDATE_DEFAULTS, ...(overrides && typeof overrides === 'object' ? overrides : {}) };
+}
+
+function resolveMemoryRoot(value, required = true) {
+  const root = typeof value === 'string' && value.trim() !== '' ? path.resolve(value) : '';
+  if (root === '' && required) {
+    throw Object.assign(new Error('E_HG_NO_MEMORY_ROOT: memoryRoot required'), { code: 'E_HG_NO_MEMORY_ROOT' });
+  }
+  return root;
+}
+
+/** 卡路径归一：反斜杠→斜杠、去 ./、去绝对 root 前缀。 */
+export function conflictCardRel(value, memoryRoot = '') {
+  let rel = String(value ?? '').trim().replace(/\\/g, '/');
+  if (rel === '') return '';
+  const root = String(memoryRoot ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  if (root !== '' && rel.toLowerCase().startsWith(`${root.toLowerCase()}/`)) rel = rel.slice(root.length + 1);
+  return rel.replace(/^\.\//, '').replace(/\/{2,}/g, '/');
+}
+
+/** 无序卡对键（路径字典序，同一对永远同 key）。 */
+export function conflictPairKey(aCard, bCard) {
+  const left = conflictCardRel(aCard);
+  const right = conflictCardRel(bCard);
+  return left <= right ? `${left}\u0000${right}` : `${right}\u0000${left}`;
+}
+
+export function conflictCandidateId(aCard, bCard) {
+  return `cc_${crypto.createHash('sha256').update(conflictPairKey(aCard, bCard), 'utf8').digest('hex').slice(0, 16)}`;
+}
+
+function toIso(value) {
+  if (value instanceof Date) return value.toISOString();
+  const date = value === undefined || value === null || value === '' ? new Date() : new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : new Date().toISOString();
+}
+
+function sha256OfText(text) {
+  return crypto.createHash('sha256').update(String(text), 'utf8').digest('hex');
+}
+
+function sha256OfFileIfPresent(file) {
+  try {
+    return sha256OfText(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function readJsonlRows(file) {
+  let raw;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    return { rows: [], bad: 0, missing: String(error?.code ?? '') === 'ENOENT', error: String(error?.code ?? error) };
+  }
+  const rows = [];
+  let bad = 0;
+  for (const line of raw.split(/\r?\n/)) {
+    if (line.trim() === '') continue;
+    try {
+      const row = JSON.parse(line);
+      if (row && typeof row === 'object') rows.push(row);
+      else bad += 1;
+    } catch {
+      bad += 1;
+    }
+  }
+  return { rows, bad, missing: false, error: null };
+}
+
+function appendJsonlLines(file, rows) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const fd = fs.openSync(file, 'a');
+  try {
+    fs.writeSync(fd, rows.map((row) => `${JSON.stringify(row)}\n`).join(''));
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function conflictGateFail(memoryRoot, gate, reason, evidence = null) {
+  try {
+    appendGateLog(memoryRoot, {
+      gate,
+      decision: 'fail',
+      reason,
+      evidence: [evidence && typeof evidence === 'object' ? evidence : { detail: String(evidence ?? '') }],
+    });
+  } catch {
+    /* gate-log 是诊断面：写失败不得掩盖原始错误，也不得静默冒充成功（原始错误照抛）。 */
+  }
+}
+
+function edgeRowsOf(memoryRoot, edgesStore) {
+  if (Array.isArray(edgesStore)) return { rows: edgesStore, bad: 0, present: true, file: null };
+  if (edgesStore && Array.isArray(edgesStore.edges)) return { rows: edgesStore.edges, bad: 0, present: true, file: null };
+  const file = path.join(memoryRoot, ...EDGES_REL.split('/'));
+  const store = readJsonlRows(file);
+  return { rows: store.rows, bad: store.bad, present: !store.missing, file };
+}
+
+function linkRowsOf(memoryRoot, linksStore) {
+  if (Array.isArray(linksStore)) return { rows: linksStore, bad: 0, present: true };
+  if (linksStore && Array.isArray(linksStore.edges)) return { rows: linksStore.edges, bad: 0, present: true };
+  if (linksStore && Array.isArray(linksStore.links)) return { rows: linksStore.links, bad: 0, present: true };
+  const file = path.join(memoryRoot, ...LINKS_REL.split('/'));
+  const store = readJsonlRows(file);
+  return { rows: store.rows, bad: store.bad, present: !store.missing };
+}
+
+function linkCardOf(row) {
+  return conflictCardRel(row?.cardPath ?? row?.path ?? row?.card ?? '');
+}
+
+/** links 里两卡共享的主题词（交集按词升序，确定性）。 */
+export function sharedTermsOf(linkRows, aCard, bCard) {
+  const a = conflictCardRel(aCard);
+  const b = conflictCardRel(bCard);
+  const termsA = new Set();
+  const termsB = new Set();
+  for (const row of Array.isArray(linkRows) ? linkRows : []) {
+    const card = linkCardOf(row);
+    const term = String(row?.term ?? '').trim();
+    if (card === '' || term === '') continue;
+    if (card === a) termsA.add(term);
+    else if (card === b) termsB.add(term);
+  }
+  const shared = [];
+  for (const term of termsA) if (termsB.has(term)) shared.push(term);
+  shared.sort();
+  return shared;
+}
+
+function buildCardMap(cards, memoryRoot) {
+  const map = new Map();
+  for (const card of Array.isArray(cards) ? cards : []) {
+    const rel = conflictCardRel(card?.rel ?? card?.cardPath ?? card?.path ?? card?.card, memoryRoot);
+    if (rel !== '') map.set(rel, card);
+  }
+  return map;
+}
+
+function cardLifecycleOf(rel, cardMap, memoryRoot) {
+  const card = cardMap.get(rel);
+  const direct = card ? readLifecycle(card) : null;
+  if (direct) return direct;
+  return memoryRoot === '' ? null : readCardLifecycle(rel, { memoryRoot });
+}
+
+function evidenceOfEdge(row) {
+  const evidence = row?.evidence;
+  if (!evidence || typeof evidence !== 'object') return null;
+  const path = conflictCardRel(evidence.path ?? '');
+  const lines = Array.isArray(evidence.lines) ? evidence.lines.map(String).join('-') : String(evidence.lines ?? '');
+  const quote = String(evidence.quote ?? '').slice(0, 120);
+  if (path === '' && lines === '' && quote === '') return null;
+  return { path, lines, quote };
+}
+
+function frontmatterBlockOf(text) {
+  const src = String(text ?? '');
+  const body = src.charCodeAt(0) === 0xfeff ? src.slice(1) : src;
+  const block = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(\r?\n|$)/.exec(body);
+  return block ? block[1].trim() : null;
+}
+
+function firstConclusionLineOf(text) {
+  const src = String(text ?? '');
+  const body = src.charCodeAt(0) === 0xfeff ? src.slice(1) : src;
+  const block = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(\r?\n|$)/.exec(body);
+  const rest = block ? body.slice(block[0].length) : body;
+  for (const raw of rest.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line === '' || line.startsWith('#')) continue;
+    return line.replace(/^[-*>]\s*/, '').trim();
+  }
+  return '';
+}
+
+/**
+ * 结论/frontmatter 是否完全同文。读不到正文时按「不同」处理（fail-open，绝不因此漏候选）。
+ */
+function contentSimilarity(aCard, bCard, cardMap, memoryRoot, cache) {
+  const textOf = (rel) => {
+    if (cache.has(rel)) return cache.get(rel);
+    let text = typeof cardMap.get(rel)?.text === 'string' ? cardMap.get(rel).text : null;
+    if (text === null && memoryRoot !== '') {
+      try {
+        text = fs.readFileSync(path.resolve(memoryRoot, rel), 'utf8');
+      } catch {
+        text = null;
+      }
+    }
+    cache.set(rel, text);
+    return text;
+  };
+  const textA = textOf(aCard);
+  const textB = textOf(bCard);
+  if (textA === null || textB === null) return { sameFrontmatter: false, sameConclusion: false, comparable: false };
+  const fmA = frontmatterBlockOf(textA);
+  const fmB = frontmatterBlockOf(textB);
+  const conclusionA = firstConclusionLineOf(textA);
+  const conclusionB = firstConclusionLineOf(textB);
+  return {
+    sameFrontmatter: fmA !== null && fmA === fmB,
+    sameConclusion: conclusionA !== '' && conclusionA === conclusionB,
+    comparable: true,
+  };
+}
+
+function emptyConflictCounts() {
+  return { sameTopicEdges: 0, sameTopicPairs: 0, eligibleEdges: 0, eligiblePairs: 0, candidateEdges: 0, candidatePairs: 0 };
+}
+
+function conflictCountViews(counts) {
+  return {
+    pairView: { sameTopic: counts.sameTopicPairs, eligible: counts.eligiblePairs, candidates: counts.candidatePairs },
+    edgeView: { sameTopic: counts.sameTopicEdges, eligible: counts.eligibleEdges, candidates: counts.candidateEdges },
+  };
+}
+
+/**
+ * 检测冲突候选。纯读（不写盘、不改卡、不合并）。
+ * 参数可注入 edgesStore/linksStore/cards（夹具）或从 memoryRoot 现读。
+ * 返回 {ok,schema,counts,pairView,edgeView,candidates,skippedReasons,limits,...}。
+ */
+export function detectConflictCandidates({
+  memoryRoot,
+  config = {},
+  edgesStore = null,
+  linksStore = null,
+  cards = null,
+  now = new Date(),
+} = {}) {
+  let root = '';
+  try {
+    root = resolveMemoryRoot(memoryRoot);
+  } catch (error) {
+    return { ok: false, code: 'E_HG_NO_MEMORY_ROOT', message: String(error?.message ?? error), candidates: [], counts: emptyConflictCounts(), skippedReasons: {} };
+  }
+  const cfg = conflictCfgOf(config);
+  if (cfg.enabled === false) {
+    return {
+      ok: true,
+      schema: CONFLICT_CANDIDATE_SCHEMA,
+      disabled: true,
+      at: toIso(now),
+      candidates: [],
+      counts: emptyConflictCounts(),
+      pairView: { sameTopic: 0, eligible: 0, candidates: 0 },
+      edgeView: { sameTopic: 0, eligible: 0, candidates: 0 },
+      skippedReasons: { disabled: 1 },
+      limits: { sameTopicConf: cfg.sameTopicConf, minSharedTerms: cfg.minSharedTerms, maxPairs: cfg.maxPairs, maxPending: cfg.maxPending },
+    };
+  }
+  const edges = edgeRowsOf(root, edgesStore);
+  const links = linkRowsOf(root, linksStore);
+  const cardMap = buildCardMap(cards, root);
+  const skippedReasons = {};
+  const skip = (reason) => {
+    skippedReasons[reason] = (skippedReasons[reason] ?? 0) + 1;
+  };
+
+  const conflictPairs = new Set();
+  for (const row of edges.rows) {
+    if (row?.type !== 'conflicts_with') continue;
+    const a = conflictCardRel(row.from, root);
+    const b = conflictCardRel(row.to, root);
+    if (a !== '' && b !== '' && a !== b) conflictPairs.add(conflictPairKey(a, b));
+  }
+
+  const pairMap = new Map();
+  let considered = 0;
+  let sameTopicEdges = 0;
+  for (const row of edges.rows) {
+    if (row?.type !== 'same_topic') continue;
+    sameTopicEdges += 1;
+    considered += 1;
+    const a = conflictCardRel(row.from, root);
+    const b = conflictCardRel(row.to, root);
+    if (a === '' || b === '' || a === b) {
+      skip('selfEdge');
+      continue;
+    }
+    const confidence = Number(row.confidence);
+    if (!Number.isFinite(confidence) || confidence < Number(cfg.sameTopicConf)) {
+      skip('lowConfidence');
+      continue;
+    }
+    const key = conflictPairKey(a, b);
+    let pair = pairMap.get(key);
+    if (!pair) {
+      const ordered = a <= b ? [a, b] : [b, a];
+      pair = { key, aCard: ordered[0], bCard: ordered[1], edges: [] };
+      pairMap.set(key, pair);
+    }
+    pair.edges.push(row);
+  }
+
+  const scoped = (rel) => rel.startsWith(String(cfg.scopePrefix));
+  const eligible = [];
+  let eligibleEdges = 0;
+  for (const pair of pairMap.values()) {
+    if (cardLifecycleOf(pair.aCard, cardMap, root) === 'historical' || cardLifecycleOf(pair.bCard, cardMap, root) === 'historical') {
+      skip('historicalEndpoint');
+      continue;
+    }
+    if (!scoped(pair.aCard) || !scoped(pair.bCard)) {
+      skip('outOfScope');
+      continue;
+    }
+    eligibleEdges += pair.edges.length;
+    eligible.push(pair);
+  }
+
+  const sharedCache = new Map();
+  const textCache = new Map();
+  const verified = [];
+  let candidateEdges = 0;
+  for (const pair of eligible) {
+    const cacheKey = pair.key;
+    if (!sharedCache.has(cacheKey)) sharedCache.set(cacheKey, sharedTermsOf(links.rows, pair.aCard, pair.bCard));
+    const sharedTerms = sharedCache.get(cacheKey);
+    if (sharedTerms.length < Number(cfg.minSharedTerms)) {
+      skip('tooFewSharedTerms');
+      continue;
+    }
+    if (conflictPairs.has(pair.key)) {
+      skip('existingConflict');
+      continue;
+    }
+    const similarity = contentSimilarity(pair.aCard, pair.bCard, cardMap, root, textCache);
+    if (similarity.sameFrontmatter && similarity.sameConclusion) {
+      skip('similarContent');
+      continue;
+    }
+    candidateEdges += pair.edges.length;
+    const confidences = pair.edges.map((edge) => Number(edge.confidence)).filter((value) => Number.isFinite(value));
+    verified.push({
+      id: conflictCandidateId(pair.aCard, pair.bCard),
+      pairKey: pair.key,
+      aCard: pair.aCard,
+      bCard: pair.bCard,
+      sharedTerms,
+      confidence: confidences.length > 0 ? Math.max(...confidences) : null,
+      sameTopicEdges: pair.edges.length,
+      evidence: {
+        a: evidenceOfEdge(pair.edges[0]),
+        b: evidenceOfEdge(pair.edges[pair.edges.length - 1]),
+      },
+      similarity,
+    });
+  }
+  verified.sort((x, y) => (y.sharedTerms.length - x.sharedTerms.length) || (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+  const omitted = Math.max(0, verified.length - Math.max(0, Number(cfg.maxPairs) || 0));
+  const candidates = omitted > 0 ? verified.slice(0, Number(cfg.maxPairs)) : verified;
+  const counts = {
+    sameTopicEdges,
+    sameTopicPairs: pairMap.size,
+    eligibleEdges,
+    eligiblePairs: eligible.length,
+    candidateEdges,
+    candidatePairs: verified.length,
+  };
+  const views = conflictCountViews(counts);
+  return {
+    ok: true,
+    schema: CONFLICT_CANDIDATE_SCHEMA,
+    at: toIso(now),
+    source: 'recall-edges/v1+recall-links/v1',
+    counts,
+    pairView: views.pairView,
+    edgeView: views.edgeView,
+    candidates,
+    considered,
+    omitted,
+    skippedReasons,
+    badEdges: edges.bad,
+    badLinks: links.bad,
+    edgesPresent: edges.present,
+    linksPresent: links.present,
+    limits: {
+      sameTopicConf: cfg.sameTopicConf,
+      minSharedTerms: cfg.minSharedTerms,
+      maxPairs: cfg.maxPairs,
+      maxPending: cfg.maxPending,
+      retentionDays: cfg.retentionDays,
+      scopePrefix: cfg.scopePrefix,
+    },
+  };
+}
+
+/** 检测器别名：面板/脚本按扫描语义调用时用这个名字。 */
+export function scanConflictCandidates(input = {}) {
+  return detectConflictCandidates(input);
+}
+
+/** 1.8.x prep 草案的旧名（read-only 别名），保留兼容。 */
+export function conflictCandidates(input = {}) {
+  return detectConflictCandidates(input);
+}
+
+// ---- 候选账本（append-only，pending 有界 + 90 天保留） -------------------------
+
+export function conflictCandidatesPathOf(memoryRoot) {
+  return path.join(resolveMemoryRoot(memoryRoot), ...CONFLICT_CANDIDATES_REL.split('/'));
+}
+
+export function conflictLastRunPathOf(memoryRoot) {
+  return path.join(resolveMemoryRoot(memoryRoot), ...CONFLICT_LAST_RUN_REL.split('/'));
+}
+
+function isCandidateSchema(schema) {
+  return schema === CONFLICT_CANDIDATE_SCHEMA || schema === LEGACY_CONFLICT_CANDIDATE_SCHEMA;
+}
+
+/**
+ * 读候选账本。append-only：同一卡对以最后一行状态为准（pending/accepted/rejected/archived）。
+ * pending 只算「latest 状态 = pending 且未过 retentionDays」的行；坏行计数不抛。
+ */
+export function readConflictCandidates({ memoryRoot, config = {}, now = new Date() } = {}) {
+  const root = resolveMemoryRoot(memoryRoot);
+  const cfg = conflictCfgOf(config);
+  const file = path.join(root, ...CONFLICT_CANDIDATES_REL.split('/'));
+  const store = readJsonlRows(file);
+  const rows = [];
+  let bad = store.bad;
+  for (const row of store.rows) {
+    if (isCandidateSchema(row?.schema) && typeof row.id === 'string' && typeof row.aCard === 'string' && typeof row.bCard === 'string') rows.push(row);
+    else bad += 1;
+  }
+  const byPair = new Map();
+  for (const row of rows) {
+    const key = conflictPairKey(row.aCard, row.bCard);
+    if (key !== '\u0000') byPair.set(key, row);
+  }
+  const nowMs = new Date(toIso(now)).getTime();
+  const retentionMs = Math.max(0, Number(cfg.retentionDays) || 0) * 24 * 60 * 60 * 1000;
+  const pending = [];
+  for (const row of byPair.values()) {
+    if (row.state !== 'pending') continue;
+    const atMs = new Date(String(row.at ?? '')).getTime();
+    const fresh = !Number.isFinite(atMs) || retentionMs === 0 || nowMs - atMs <= retentionMs;
+    if (fresh) pending.push(row);
+  }
+  return { ok: true, file, rows, bad, missing: store.missing, byPair, pending, pendingCount: pending.length };
+}
+
+/**
+ * 追加候选/裁决行（只 append）。
+ * - state='pending'：任何已出现过的卡对（含 archived/accepted/rejected）不再重复提议；
+ * - state='accepted'|'rejected'：同状态重复裁决幂等（不写第二行）；
+ * - pending 超过 maxPending 时，把最老的 pending 追加 archived 行（有界）。
+ */
+export function appendConflictCandidates({
+  memoryRoot,
+  candidates = [],
+  config = {},
+  now = new Date(),
+  state = 'pending',
+  reason = null,
+  actor = null,
+} = {}) {
+  const root = resolveMemoryRoot(memoryRoot);
+  const cfg = conflictCfgOf(config);
+  const at = toIso(now);
+  const ledger = readConflictCandidates({ memoryRoot: root, config, now });
+  const latest = ledger.byPair;
+  const fresh = [];
+  for (const candidate of Array.isArray(candidates) ? candidates : []) {
+    const aCard = conflictCardRel(candidate?.aCard, root);
+    const bCard = conflictCardRel(candidate?.bCard, root);
+    if (aCard === '' || bCard === '' || aCard === bCard) continue;
+    const pairKey = conflictPairKey(aCard, bCard);
+    const id = typeof candidate?.id === 'string' && candidate.id.trim() !== '' ? candidate.id.trim() : conflictCandidateId(aCard, bCard);
+    const previous = latest.get(pairKey);
+    if (state === 'pending') {
+      if (previous) continue;
+    } else if (previous && previous.state === state) {
+      continue;
+    }
+    const row = {
+      schema: CONFLICT_CANDIDATE_SCHEMA,
+      id,
+      at,
+      aCard,
+      bCard,
+      sharedTerms: Array.isArray(candidate?.sharedTerms) ? candidate.sharedTerms.map(String) : [],
+      confidence: Number.isFinite(Number(candidate?.confidence)) ? Number(candidate.confidence) : null,
+      evidence: candidate?.evidence && typeof candidate.evidence === 'object' ? candidate.evidence : { a: null, b: null },
+      reason: state === 'pending' ? CONFLICT_CANDIDATE_REASON : String(reason ?? state),
+      state,
+    };
+    if (actor !== null && actor !== undefined && String(actor).trim() !== '') row.actor = String(actor);
+    fresh.push(row);
+  }
+  const pendingRows = [];
+  for (const row of latest.values()) if (row.state === 'pending') pendingRows.push(row);
+  for (const row of fresh) if (row.state === 'pending') pendingRows.push(row);
+  pendingRows.sort((x, y) => String(x.at ?? '').localeCompare(String(y.at ?? '')) || String(x.id).localeCompare(String(y.id)));
+  const overflow = Math.max(0, pendingRows.length - Math.max(0, Number(cfg.maxPending) || 0));
+  const archivedRows = [];
+  for (let index = 0; index < overflow; index += 1) {
+    const row = pendingRows[index];
+    if (row) archivedRows.push({ ...row, state: 'archived', archivedAt: at, reason: 'pending-cap' });
+  }
+  const rows = [...fresh, ...archivedRows];
+  const pendingAfter = pendingRows.length - overflow;
+  if (rows.length === 0) {
+    return { ok: true, file: ledger.file, written: 0, archived: 0, pending: pendingAfter, corrupt: ledger.bad };
+  }
+  try {
+    appendJsonlLines(ledger.file, rows);
+    return { ok: true, file: ledger.file, written: fresh.length, archived: archivedRows.length, pending: pendingAfter, corrupt: ledger.bad };
+  } catch (error) {
+    conflictGateFail(root, D14_GATE_EVENT, 'E_HG_CONFLICT_WRITE', { code: String(error?.code ?? error) });
+    return { ok: false, code: 'E_HG_CONFLICT_WRITE', message: String(error?.message ?? error), file: ledger.file, written: 0, archived: 0, pending: pendingAfter };
+  }
+}
+
+export function readConflictLastRun(memoryRoot) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(conflictLastRunPathOf(memoryRoot), 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeConflictLastRun({ memoryRoot, now, summary }) {
+  const file = conflictLastRunPathOf(memoryRoot);
+  const at = toIso(now);
+  const body = { schema: CONFLICT_CANDIDATE_SCHEMA, at, day: at.slice(0, 10), ...summary };
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, `${JSON.stringify(body)}\n`, 'utf8');
+    fs.renameSync(tmp, file);
+    return { ok: true, body };
+  } catch (error) {
+    conflictGateFail(memoryRoot, D14_GATE_EVENT, 'E_HG_CONFLICT_LASTRUN_WRITE', { code: String(error?.code ?? error) });
+    return { ok: false, code: 'E_HG_CONFLICT_LASTRUN_WRITE' };
+  }
+}
+
+export function shouldRunConflictCandidates({ memoryRoot, now = new Date(), config = {} } = {}) {
+  const cfg = conflictCfgOf(config);
+  if (cfg.enabled === false) return false;
+  const last = readConflictLastRun(memoryRoot);
+  if (!last) return true;
+  return last.day !== toIso(now).slice(0, 10);
+}
+
+/** 每日 pre-step job：一天一次（last-run 幂等），只产候选、不合并、不改卡。 */
+export function runConflictCandidateJob({
+  memoryRoot,
+  config = {},
+  now = new Date(),
+  cards = null,
+  edgesStore = null,
+  linksStore = null,
+} = {}) {
+  const root = resolveMemoryRoot(memoryRoot);
+  const at = toIso(now);
+  const last = readConflictLastRun(root);
+  if (last && last.day === at.slice(0, 10)) return { ok: true, skipped: true, reason: 'already-ran-today', lastRun: last };
+  const detected = detectConflictCandidates({ memoryRoot: root, config, cards, edgesStore, linksStore, now: at });
+  if (detected.ok !== true) return detected;
+  const appended = appendConflictCandidates({ memoryRoot: root, candidates: detected.candidates, config, now: at, state: 'pending' });
+  const summary = {
+    created: appended.written ?? 0,
+    archived: appended.archived ?? 0,
+    considered: detected.considered ?? 0,
+    pending: appended.pending ?? 0,
+    skippedReasons: detected.skippedReasons ?? {},
+    counts: detected.counts,
+    pairView: detected.pairView,
+    edgeView: detected.edgeView,
+  };
+  const lastRun = writeConflictLastRun({ memoryRoot: root, now: at, summary });
+  return { ok: appended.ok !== false, ...summary, lastRun: lastRun.body ?? null };
+}
+
+// ---- accept：appendConflictEdge（校验 + 幂等 + 1 边 + 1 审计行） ----------------
+
+function resolveActors(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string') return value.trim() === '' ? null : value.trim();
+  if (typeof value === 'object') return value;
+  return String(value);
+}
+
+function actorLabelOf(value) {
+  const actor = resolveActors(value);
+  if (actor === null) return 'memory_conflicts';
+  if (typeof actor === 'string') return actor;
+  const kind = typeof actor.kind === 'string' ? actor.kind : 'host';
+  const id = typeof actor.id === 'string' && actor.id.trim() !== '' ? actor.id.trim() : null;
+  return id ? `${kind}:${id}` : kind;
+}
+
+function pruneAutoAuthz(file, now) {
+  const store = readJsonlRows(file);
+  if (store.missing || store.bad > 0) return { rows: store.rows.length, dropped: 0 };
+  const cutoff = new Date(toIso(now)).getTime() - AUTO_AUTHZ_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  const keep = store.rows.filter((row) => {
+    const atMs = new Date(String(row.ts ?? row.at ?? '')).getTime();
+    return !Number.isFinite(atMs) || atMs >= cutoff;
+  });
+  const dropped = store.rows.length - keep.length;
+  if (dropped > 0) {
+    const tmp = `${file}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, keep.map((row) => `${JSON.stringify(row)}\n`).join(''), 'utf8');
+    fs.renameSync(tmp, file);
+  }
+  return { rows: keep.length, dropped };
+}
+
+function rotateAutoAuthzIfNeeded(file, now) {
+  const store = readJsonlRows(file);
+  if (store.missing) return;
+  const pruned = pruneAutoAuthz(file, now);
+  if (pruned.rows < AUTO_AUTHZ_MAX_ROWS) return;
+  const rotated = `${file}.1`;
+  try {
+    fs.rmSync(rotated, { force: true });
+  } catch {
+    /* 旧归档删不掉就覆盖写 */
+  }
+  fs.renameSync(file, rotated);
+}
+
+/**
+ * accept 一条冲突边：校验双卡存在 + type 白名单 + 幂等去重；
+ * append 恰 1 条边到 `.longlive/recall/edges.jsonl`；
+ * append 恰 1 行 kind=conflict-accept 审计到 `.longlive/hardgate/auto-authz.jsonl`。
+ * 返回 {ok,edge,auditPath,edgePath,auditRow,beforeSha,afterSha}；
+ * 非法 → E_HG_EDGE_INVALID，重复 → E_HG_EDGE_DUP（都写 hg.d14.fail 事件）。
+ */
+export function appendConflictEdge(memoryRoot, input = {}, options = {}) {
+  let root;
+  const fail = (code, detail) => {
+    const message = `${code}${detail ? `: ${detail}` : ''}`;
+    if (typeof root === 'string' && root !== '') conflictGateFail(root, D14_GATE_EVENT, code, { detail: String(detail ?? '') });
+    const error = new Error(message);
+    error.code = code;
+    error.detail = detail;
+    throw error;
+  };
+  try {
+    root = resolveMemoryRoot(memoryRoot);
+  } catch {
+    fail('E_HG_EDGE_INVALID', 'memoryRoot required');
+  }
+  const from = conflictCardRel(input?.from ?? input?.aCard, root);
+  const to = conflictCardRel(input?.to ?? input?.bCard, root);
+  if (from === '' || to === '') fail('E_HG_EDGE_INVALID', 'from/to required');
+  if (from === to) fail('E_HG_EDGE_INVALID', 'self edge is not a conflict');
+  const type = typeof input?.type === 'string' && input.type.trim() !== '' ? input.type.trim() : 'conflicts_with';
+  if (!CONFLICT_EDGE_TYPES.includes(type)) fail('E_HG_EDGE_INVALID', `type not allowed: ${type} (allowed: ${CONFLICT_EDGE_TYPES.join(', ')})`);
+  const confidence = input?.confidence === undefined || input?.confidence === null ? 1 : Number(input.confidence);
+  if (!Number.isFinite(confidence) || confidence < 0 || confidence > 1) fail('E_HG_EDGE_INVALID', `confidence out of range: ${input?.confidence}`);
+  for (const rel of [from, to]) {
+    const abs = path.resolve(root, rel);
+    const inside = path.relative(root, abs);
+    if (inside.startsWith('..') || path.isAbsolute(inside)) fail('E_HG_EDGE_INVALID', `outside memoryRoot: ${rel}`);
+    let stat = null;
+    try {
+      stat = fs.statSync(abs);
+    } catch {
+      stat = null;
+    }
+    if (!stat || !stat.isFile()) fail('E_HG_EDGE_INVALID', `card missing: ${rel}`);
+  }
+  const source = typeof input?.source === 'string' && input.source.trim() !== '' ? input.source.trim() : 'conflict-candidates';
+  const evidence = input?.evidence === undefined || input?.evidence === null ? null : normalizeEvidence(input.evidence);
+  const edgesFile = path.join(root, ...EDGES_REL.split('/'));
+  const existing = readJsonlRows(edgesFile);
+  const symmetric = SYMMETRIC_EDGE_TYPES.has(type);
+  const wantedKey = symmetric ? conflictPairKey(from, to) : `${from}\u0000${to}`;
+  const duplicate = existing.rows.find((row) => {
+    if (row?.type !== type) return false;
+    const a = conflictCardRel(row.from, root);
+    const b = conflictCardRel(row.to, root);
+    if (a === '' || b === '') return false;
+    return (symmetric ? conflictPairKey(a, b) : `${a}\u0000${b}`) === wantedKey;
+  });
+  if (duplicate) {
+    fail('E_HG_EDGE_DUP', `edge already exists: ${from} -> ${to} (${type})`);
+  }
+  const now = options?.now ?? input?.now ?? new Date();
+  const at = toIso(now);
+  const beforeSha = sha256OfFileIfPresent(edgesFile);
+  const edge = {
+    from,
+    to,
+    type,
+    evidence,
+    confidence,
+    source,
+    created_at: at,
+  };
+  try {
+    appendJsonlLines(edgesFile, [edge]);
+  } catch (error) {
+    fail('E_HG_EDGE_WRITE', String(error?.message ?? error));
+  }
+  const afterSha = sha256OfFileIfPresent(edgesFile);
+  let auditPath = null;
+  let auditRow = null;
+  if (options?.audit !== false) {
+    auditPath = path.join(root, ...AUTO_AUTHZ_REL.split('/'));
+    const actorLabel = actorLabelOf(options?.actor ?? input?.actor);
+    auditRow = {
+      schema: AUTO_AUTHZ_SCHEMA,
+      ts: at,
+      kind: CONFLICT_ACCEPT_KIND,
+      actor: actorLabel,
+      target: `${from} -> ${to}`,
+      from,
+      to,
+      type,
+      confidence,
+      source,
+      paramsSha: sha256OfText(JSON.stringify({ from, to, type, confidence, source, evidence })),
+      verdict: 'accepted',
+      ruleHits: [],
+      reason: 'memory_conflicts.accept',
+      beforeSha,
+      afterSha,
+      result: 'appended',
+      edgeId: conflictCandidateId(from, to),
+    };
+    try {
+      rotateAutoAuthzIfNeeded(auditPath, at);
+      appendJsonlLines(auditPath, [auditRow]);
+    } catch (error) {
+      fail('E_HG_EDGE_AUDIT', `audit row not written (fail-closed): ${String(error?.message ?? error)}`);
+    }
+  }
+  return { ok: true, edge, edgePath: edgesFile, auditPath, auditRow, beforeSha, afterSha };
+}
+
+/** d14 夹具/旧调用名：acceptConflict 与 appendConflictEdge 同实现。 */
+export function acceptConflict(memoryRoot, input = {}, options = {}) {
+  return appendConflictEdge(memoryRoot, input, options);
+}
+
+// ---- memory_conflicts action：list / accept / reject -------------------------
+
+function resolveConflictTarget(args, memoryRoot) {
+  const ledger = readConflictCandidates({ memoryRoot });
+  const id = typeof args?.id === 'string' && args.id.trim() !== '' ? args.id.trim() : '';
+  if (id !== '') {
+    const row = ledger.rows.find((candidate) => candidate.id === id);
+    if (row) return { id, aCard: row.aCard, bCard: row.bCard, sharedTerms: Array.isArray(row.sharedTerms) ? row.sharedTerms : [], row };
+  }
+  const aCard = conflictCardRel(args?.from ?? args?.aCard, memoryRoot);
+  const bCard = conflictCardRel(args?.to ?? args?.bCard, memoryRoot);
+  if (aCard === '' || bCard === '') {
+    const error = new Error('E_HG_EDGE_INVALID: accept/reject needs id or from/to');
+    error.code = 'E_HG_EDGE_INVALID';
+    throw error;
+  }
+  return { id: id !== '' ? id : conflictCandidateId(aCard, bCard), aCard, bCard, sharedTerms: [], row: null };
+}
+
+/**
+ * memory_conflicts 的 action 实现（工具壳只做 root 校验与转发）。
+ * - list：统一冲突视图 + 当前候选（对/边两口径）+ pending 账本计数；只读。
+ * - accept：appendConflictEdge（1 边 + 1 auto-authz 行），并把候选置 accepted。
+ * - reject：不写边、不写审计，只把候选置 rejected。
+ */
+export function memoryConflicts(args = {}) {
+  const root = resolveMemoryRoot(args?.memoryRoot);
+  const action = typeof args?.action === 'string' && args.action.trim() !== '' ? args.action.trim() : 'list';
+  const config = args?.config && typeof args.config === 'object' ? args.config : {};
+  if (action === 'list') {
+    const view = unifiedConflicts({ memoryRoot: root, includeLifecycle: args?.includeLifecycle === true });
+    const detected = detectConflictCandidates({ memoryRoot: root, config });
+    const ledger = readConflictCandidates({ memoryRoot: root, config });
+    return {
+      ok: true,
+      action: 'list',
+      ...view,
+      candidates: detected.candidates ?? [],
+      counts: detected.counts ?? emptyConflictCounts(),
+      pairView: detected.pairView ?? null,
+      edgeView: detected.edgeView ?? null,
+      skippedReasons: detected.skippedReasons ?? {},
+      limits: detected.limits ?? null,
+      pending: { rows: ledger.pendingCount, cap: conflictCfgOf(config).maxPending, retentionDays: conflictCfgOf(config).retentionDays },
+      ledger: { file: ledger.file, missing: ledger.missing, bad: ledger.bad, rows: ledger.rows.length },
+    };
+  }
+  if (action === 'accept') {
+    const target = resolveConflictTarget(args, root);
+    const accepted = appendConflictEdge(
+      root,
+      {
+        from: target.aCard,
+        to: target.bCard,
+        type: 'conflicts_with',
+        evidence: args?.evidence,
+        confidence: args?.confidence,
+        source: args?.source ?? 'conflict-candidates',
+      },
+      { actor: args?.actor, audit: args?.audit !== false, now: args?.now },
+    );
+    const ledger = appendConflictCandidates({
+      memoryRoot: root,
+      candidates: [{ id: target.id, aCard: target.aCard, bCard: target.bCard, sharedTerms: target.sharedTerms, confidence: accepted.edge.confidence }],
+      config,
+      now: args?.now ?? new Date(),
+      state: 'accepted',
+      reason: 'memory_conflicts.accept',
+      actor: actorLabelOf(args?.actor),
+    });
+    return {
+      ok: true,
+      action: 'accept',
+      accepted: true,
+      id: target.id,
+      aCard: target.aCard,
+      bCard: target.bCard,
+      edge: accepted.edge,
+      auditPath: accepted.auditPath,
+      edgePath: accepted.edgePath,
+      ledger: { file: ledger.file, written: ledger.written, pending: ledger.pending, state: 'accepted' },
+    };
+  }
+  if (action === 'reject') {
+    const target = resolveConflictTarget(args, root);
+    const ledger = appendConflictCandidates({
+      memoryRoot: root,
+      candidates: [{ id: target.id, aCard: target.aCard, bCard: target.bCard, sharedTerms: target.sharedTerms }],
+      config,
+      now: args?.now ?? new Date(),
+      state: 'rejected',
+      reason: typeof args?.reason === 'string' && args.reason.trim() !== '' ? args.reason.trim() : 'rejected-by-user',
+      actor: actorLabelOf(args?.actor),
+    });
+    return {
+      ok: true,
+      action: 'reject',
+      rejected: true,
+      id: target.id,
+      aCard: target.aCard,
+      bCard: target.bCard,
+      ledger: { file: ledger.file, written: ledger.written, pending: ledger.pending, state: 'rejected' },
+    };
+  }
+  const error = new Error(`E_HG_CONFLICT_ACTION: unknown action ${action}`);
+  error.code = 'E_HG_CONFLICT_ACTION';
+  throw error;
 }

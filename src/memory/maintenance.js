@@ -21,13 +21,20 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
+import crypto from 'node:crypto';
 
 import { dayString, isoStamp } from './frontmatter.js';
 import { memoryRootFromConfig, resolveInside, relativePath } from './paths.js';
 import { ensureDir, writeFileAtomic } from './state.js';
 import { memoryConsolidate } from './consolidate.js';
 import { memoryForget } from './forget.js';
+import { proposeForget, FORGET_SUGGESTIONS_REL } from './forget-v2.js';
 import { runConclusionDistillJob } from './conclusion-distill.js';
+// 2.0.0 W3b（⑧）：冷档状态探针——archive-state.json 的唯一写入方（fail-closed，自身不抛）。
+import { probeAndWriteArchiveState } from '../recall/archive-state.mjs';
+// 2.0.0 W3c（B7）：冷层迁移待办探针——只写 pending.json，永不自动迁移（两次人工 approve 缺一不可）。
+import { probePending as probeMigrationPending } from './migrate-200.js';
 
 export const SCHEDULE_VERSION = 1;
 export const SCHEDULE_REL = path.join('.longlive', 'bridge', 'schedule.json');
@@ -42,6 +49,7 @@ export const AUTO_MAINTENANCE_DEFAULTS = Object.freeze({
   enabled: false,
   consolidate: true,
   forget: true,
+  forgetSuggestions: true,
   runOnStart: true,
   startDelayMs: DEFAULT_START_DELAY_MS,
 });
@@ -95,10 +103,24 @@ function emptyState() {
     lastForgetPending: null,
     lastForgetPendingCount: null,
     lastForgetError: null,
+    lastForgetSuggestionsDate: null,
+    lastForgetSuggestionsAt: null,
+    lastForgetSuggestionsQueued: null,
+    lastForgetSuggestionsError: null,
     lastConclusionDistillDate: null,
     lastConclusionDistillAt: null,
     lastConclusionDistillResult: null,
     lastConclusionDistillError: null,
+    // 2.0.0 W3b（⑧）：冷档探针（archive-state 写入方）的每日槽。
+    lastArchiveStateDate: null,
+    lastArchiveStateAt: null,
+    lastArchiveStateStatus: null,
+    lastArchiveStateError: null,
+    // 2.0.0 W3c（B7）：冷层迁移待办探针（migrate-200 写入方）的每日槽。
+    lastMigrate200Date: null,
+    lastMigrate200At: null,
+    lastMigrate200Status: null,
+    lastMigrate200Error: null,
     lastRunAt: null,
     lastRunDay: null,
     lastTrigger: null,
@@ -111,16 +133,20 @@ function normalizeState(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return state;
   state.lastConsolidateDate = isDay(raw.lastConsolidateDate) ? raw.lastConsolidateDate : null;
   state.lastForgetDate = isDay(raw.lastForgetDate) ? raw.lastForgetDate : null;
+  state.lastForgetSuggestionsDate = isDay(raw.lastForgetSuggestionsDate) ? raw.lastForgetSuggestionsDate : null;
   state.lastConclusionDistillDate = isDay(raw.lastConclusionDistillDate) ? raw.lastConclusionDistillDate : null;
+  state.lastArchiveStateDate = isDay(raw.lastArchiveStateDate) ? raw.lastArchiveStateDate : null;
+  state.lastMigrate200Date = isDay(raw.lastMigrate200Date) ? raw.lastMigrate200Date : null;
   for (const key of [
     'lastConsolidateAt', 'lastConsolidateReport',
-    'lastForgetAt', 'lastForgetPending',
-    'lastConclusionDistillAt',
+    'lastForgetAt', 'lastForgetPending', 'lastForgetSuggestionsAt',
+    'lastConclusionDistillAt', 'lastArchiveStateAt', 'lastArchiveStateStatus',
+    'lastMigrate200At', 'lastMigrate200Status',
     'lastRunAt', 'lastRunDay', 'lastTrigger',
   ]) {
     if (raw[key] == null || typeof raw[key] === 'string') state[key] = raw[key] ?? null;
   }
-  for (const key of ['lastConsolidateError', 'lastForgetError', 'lastConclusionDistillError']) {
+  for (const key of ['lastConsolidateError', 'lastForgetError', 'lastForgetSuggestionsError', 'lastConclusionDistillError', 'lastArchiveStateError', 'lastMigrate200Error']) {
     const value = raw[key];
     if (value == null) {
       state[key] = null;
@@ -137,7 +163,7 @@ function normalizeState(raw) {
       state[key] = null;
     }
   }
-  for (const key of ['lastConsolidateProposals', 'lastForgetPendingCount']) {
+  for (const key of ['lastConsolidateProposals', 'lastForgetPendingCount', 'lastForgetSuggestionsQueued']) {
     if (Number.isFinite(raw[key])) state[key] = raw[key];
   }
   state.lastConclusionDistillResult = raw.lastConclusionDistillResult
@@ -225,6 +251,9 @@ function acquireLock(root, { now = new Date() } = {}) {
   }
   return { acquired: false, reason: 'locked' };
 }
+
+// 批 C（M19/catchup）：补跑与维护链共用同一把 schedule.lock，必须能按名取得。
+export const acquireScheduleLock = acquireLock;
 
 /**
  * Read the schedule state. A missing file is an empty state; a corrupt file is
@@ -406,7 +435,7 @@ export function renderForgetPending({ day, at = new Date(), result = {} } = {}) 
  * Returns a plain summary:
  *   { ok, ran, day, trigger, consolidate, forget, state, corruptState?, stateError? }
  */
-export function runDailyMaintenance({
+function runDailyMaintenanceSync({
   memoryRoot,
   config = {},
   now = new Date(),
@@ -414,6 +443,8 @@ export function runDailyMaintenance({
   trigger = 'manual',
   consolidate = memoryConsolidate,
   forget = memoryForget,
+  forgetSuggestions = proposeForget,
+  lockHeld = false,
 } = {}) {
   let root;
   try {
@@ -428,8 +459,13 @@ export function runDailyMaintenance({
   const day = isDay(config.today) ? config.today.trim() : dayString(at);
   const wantConsolidate = config.consolidate !== false;
   const wantForget = config.forget !== false;
+  const wantSuggestions = config.forgetSuggestions !== false;
   const wantDrafts = config.autoConclusion !== false;
-  if (!wantConsolidate && !wantForget && !wantDrafts) {
+  // 2.0.0 W3b（⑧）：冷档探针槽默认随每日维护跑（archiveState:false 可关）。
+  const wantArchiveState = config.archiveState !== false;
+  // 2.0.0 W3c（B7）：冷层迁移待办探针槽（migrate200:false 可关）；只探测、不迁移。
+  const wantMigrate200 = config.migrate200 !== false;
+  if (!wantConsolidate && !wantForget && !wantSuggestions && !wantDrafts && !wantArchiveState && !wantMigrate200) {
     return { ok: true, ran: false, reason: 'disabled', day, trigger };
   }
 
@@ -440,7 +476,11 @@ export function runDailyMaintenance({
     trigger,
     consolidate: null,
     forget: null,
+    forgetSuggestions: null,
     conclusionDistill: null,
+    archiveState: null,
+    migrate200: null,
+    rotation: null,
     state: null,
     corruptState: false,
   };
@@ -462,13 +502,18 @@ export function runDailyMaintenance({
 
   let needConsolidate = wantConsolidate && state.lastConsolidateDate !== day;
   let needForget = wantForget && state.lastForgetDate !== day;
+  let needSuggestions = wantSuggestions && state.lastForgetSuggestionsDate !== day;
   let needDrafts = wantDrafts && state.lastConclusionDistillDate !== day;
-  if (!needConsolidate && !needForget && !needDrafts) {
+  let needArchiveState = wantArchiveState && state.lastArchiveStateDate !== day;
+  let needMigrate200 = wantMigrate200 && state.lastMigrate200Date !== day;
+  if (!needConsolidate && !needForget && !needSuggestions && !needDrafts && !needArchiveState && !needMigrate200) {
     return { ...summary, reason: 'already-ran-today', state };
   }
 
-  const lock = acquireLock(root, { now: at });
-  if (!lock.acquired) {
+  // lockHeld=true：调用方（memory/catchup.mjs）已持有同一把 schedule.lock，
+  // 这里不能再取一次；否则补跑会永远撞「locked」。
+  const lock = lockHeld ? null : acquireLock(root, { now: at });
+  if (!lockHeld && !lock.acquired) {
     return {
       ...summary,
       reason: lock.reason === 'lock-error' ? 'lock-error' : 'locked',
@@ -486,8 +531,11 @@ export function runDailyMaintenance({
     state = latest.state;
     needConsolidate = wantConsolidate && state.lastConsolidateDate !== day;
     needForget = wantForget && state.lastForgetDate !== day;
+    needSuggestions = wantSuggestions && state.lastForgetSuggestionsDate !== day;
     needDrafts = wantDrafts && state.lastConclusionDistillDate !== day;
-    if (!needConsolidate && !needForget && !needDrafts) {
+    needArchiveState = wantArchiveState && state.lastArchiveStateDate !== day;
+    needMigrate200 = wantMigrate200 && state.lastMigrate200Date !== day;
+    if (!needConsolidate && !needForget && !needSuggestions && !needDrafts && !needArchiveState && !needMigrate200) {
       return { ...summary, reason: 'already-ran-today', state };
     }
 
@@ -556,6 +604,37 @@ export function runDailyMaintenance({
       }
     }
 
+    // ---- B2b: D13 forget suggestions (autoApply:false) --------------------
+    // 选择性遗忘建议队列：只写 .longlive/hardgate/forget-suggestions.jsonl，
+    // 绝不自动标 historical；人工确认仍只走既有 memory_forget。
+    if (needSuggestions) {
+      try {
+        const result = forgetSuggestions({}, { memoryRoot: root, now: at, today: day });
+        const suggestions = Array.isArray(result?.suggestions) ? result.suggestions : [];
+        summary.forgetSuggestions = {
+          status: 'ran',
+          autoApply: false,
+          queued: Number(result?.queued) || 0,
+          scanned: Number(result?.scanned) || 0,
+          missingMeta: Number(result?.missingMeta) || 0,
+          immune: Number(result?.immune) || 0,
+          suggestions: suggestions.length,
+          suggestionsFile: result?.suggestionsFile ?? FORGET_SUGGESTIONS_REL,
+        };
+        state.lastForgetSuggestionsDate = day;
+        state.lastForgetSuggestionsAt = isoStamp(at);
+        state.lastForgetSuggestionsQueued = summary.forgetSuggestions.queued;
+        state.lastForgetSuggestionsError = null;
+      } catch (error) {
+        summary.forgetSuggestions = { status: 'failed', ...errorInfo(error) };
+        state.lastForgetSuggestionsError = { ...errorInfo(error), at: isoStamp(at), day };
+        warnTo(
+          logger,
+          `[auto-maintenance] forget-suggestions 失败（${summary.forgetSuggestions.code}）— ${summary.forgetSuggestions.message}；卡未改动，不影响对话`,
+        );
+      }
+    }
+
     // ---- B3: A1 conclusion drafts -> distilled topic cards -----------------
     // Distillation is a maintenance concern: raw A1 output stays in the draft
     // pool; only validated, source-anchored extracts reach topics/. A failure
@@ -566,16 +645,29 @@ export function runDailyMaintenance({
           memoryRoot: root, config, now: at,
           sessionsRoot: config.sessionsRoot,
         });
-        summary.conclusionDistill = { status: 'ran', ...result };
-        state.lastConclusionDistillDate = day;
-        state.lastConclusionDistillAt = isoStamp(at);
-        state.lastConclusionDistillResult = {
-          archived: result.archived ?? 0,
-          distilled: result.distilled ?? 0,
-          rejected: result.rejected ?? 0,
-          skipped: result.skipped ?? 0,
-        };
-        state.lastConclusionDistillError = null;
+        // 批 C（M19）：ok:false 绝不算成功。旧实现只要没抛就推进
+        // lastConclusionDistillDate，导致坏 draft 让补跑永远无法重试。
+        if (result && result.ok === false) {
+          const code = String(result.code ?? result.errors?.[0]?.code ?? 'E_HG_DISTILL_FAILED');
+          const info = { code, message: `conclusion distill 返回 ok:false（${code}）`, at: isoStamp(at), day };
+          summary.conclusionDistill = { status: 'failed', ...info, result };
+          state.lastConclusionDistillError = info;
+          warnTo(
+            logger,
+            `[auto-maintenance] conclusion distill 未成功（${code}）— 不推进日期，补跑会重试；候选保留，不影响对话`,
+          );
+        } else {
+          summary.conclusionDistill = { status: 'ran', ...result };
+          state.lastConclusionDistillDate = day;
+          state.lastConclusionDistillAt = isoStamp(at);
+          state.lastConclusionDistillResult = {
+            archived: result?.archived ?? 0,
+            distilled: result?.distilled ?? 0,
+            rejected: result?.rejected ?? 0,
+            skipped: result?.skipped ?? 0,
+          };
+          state.lastConclusionDistillError = null;
+        }
       } catch (error) {
         summary.conclusionDistill = { status: 'failed', ...errorInfo(error) };
         state.lastConclusionDistillError = { ...errorInfo(error), at: isoStamp(at), day };
@@ -586,8 +678,104 @@ export function runDailyMaintenance({
       }
     }
 
+    // ---- B4: L0 journal 轮转（月文件→日文件，再按 30 天/2MB 归档） --------
+    // 归档只压缩搬移，绝不删除；原文移入 .longlive/archive/journal/ 后不参与召回。
+    if (config.journalRotate !== false) {
+      try {
+        summary.rotation = rotateJournals({ memoryRoot: root, now: at, config });
+      } catch (error) {
+        summary.rotation = { ok: false, ...errorInfo(error) };
+        warnTo(
+          logger,
+          `[auto-maintenance] journal 轮转失败（${summary.rotation.code}）— 原文件未动`,
+        );
+      }
+    }
+
+    // ---- B5（2.0.0 W3b ⑧）：冷档状态探针 → archive-state.json ----------------
+    // 每日/启动各一次（槽 lastArchiveStateDate 幂等）。卷不在/只读/低空间/迁移不一致
+    // 只写 state + gate-log，绝不抛、不阻塞对话；写失败不推进日期，下次补跑重试。
+    if (needArchiveState) {
+      try {
+        const result = probeAndWriteArchiveState({
+          memoryRoot: root,
+          archiveRoot: config.archiveRoot ?? null,
+          archiveStatePath: config.archiveStatePath ?? null,
+          now: at,
+          logger,
+        });
+        if (result && result.ok === true) {
+          summary.archiveState = {
+            status: 'ran',
+            written: result.written === true,
+            reason: result.reason ?? null,
+            probeStatus: result.status ?? null,
+            code: result.code ?? null,
+            statePath: result.statePath ?? null,
+            bytes: result.bytes ?? null,
+          };
+          state.lastArchiveStateDate = day;
+          state.lastArchiveStateAt = isoStamp(at);
+          state.lastArchiveStateStatus = result.status ?? null;
+          state.lastArchiveStateError = null;
+        } else {
+          const code = String(result?.error?.code ?? result?.reason ?? 'E_HG_ARCHIVE_STATE_FAILED');
+          const info = { code, message: `archive-state 未写入（${code}）`, at: isoStamp(at), day };
+          summary.archiveState = { status: 'failed', ...info, result };
+          state.lastArchiveStateError = info;
+          warnTo(
+            logger,
+            `[auto-maintenance] archive-state 未成功（${code}）— 不推进日期，下次补跑重试；不影响对话`,
+          );
+        }
+      } catch (error) {
+        summary.archiveState = { status: 'failed', ...errorInfo(error) };
+        state.lastArchiveStateError = { ...errorInfo(error), at: isoStamp(at), day };
+        warnTo(
+          logger,
+          `[auto-maintenance] archive-state 探针失败（${summary.archiveState.code}）— 已跳过，不影响对话`,
+        );
+      }
+    }
+
+    // ---- B7（2.0.0 W3c）：冷层迁移待办探针 → .longlive/migrate-200/pending.json ----
+    // 只读扫描 + 只写 pending：不 plan、不 backup、不 apply；两次人工 approve 之前不迁移任何文件。
+    // 探针失败只告警、不推进日期，下次补跑重试；绝不阻塞对话。
+    if (needMigrate200) {
+      try {
+        const result = probeMigrationPending({ memoryRoot: root, now: at });
+        if (result && result.ok === true) {
+          summary.migrate200 = {
+            status: 'ran',
+            state: result.status ?? null,
+            counts: result.counts ?? null,
+            pendingPath: result.pendingPath ?? null,
+          };
+          state.lastMigrate200Date = day;
+          state.lastMigrate200At = isoStamp(at);
+          state.lastMigrate200Status = result.status ?? null;
+          state.lastMigrate200Error = null;
+        } else {
+          const code = String(result?.code ?? 'E_HG_MIGRATE_PROBE_FAILED');
+          summary.migrate200 = { status: 'failed', code };
+          state.lastMigrate200Error = { code, at: isoStamp(at), day };
+          warnTo(
+            logger,
+            `[auto-maintenance] migrate-200 探针未成功（${code}）— 不推进日期，下次补跑；本次未迁移任何文件`,
+          );
+        }
+      } catch (error) {
+        summary.migrate200 = { status: 'failed', ...errorInfo(error) };
+        state.lastMigrate200Error = { ...errorInfo(error), at: isoStamp(at), day };
+        warnTo(
+          logger,
+          `[auto-maintenance] migrate-200 探针失败（${summary.migrate200.code}）— 已跳过，不影响对话`,
+        );
+      }
+    }
+
     // ---- state -------------------------------------------------------------
-    if (!summary.consolidate && !summary.forget && !summary.conclusionDistill) {
+    if (!summary.consolidate && !summary.forget && !summary.conclusionDistill && !summary.archiveState && !summary.migrate200 && !summary.rotation) {
       return { ...summary, reason: 'nothing-to-do', state };
     }
     summary.ran = true;
@@ -602,10 +790,19 @@ export function runDailyMaintenance({
         trigger,
         consolidate: summary.consolidate?.status ?? 'skipped',
         forget: summary.forget?.status ?? 'skipped',
+        forgetSuggestions: summary.forgetSuggestions?.status ?? 'skipped',
         ...(summary.consolidate?.status === 'ran' ? { consolidateReport: summary.consolidate.reportRel } : {}),
         ...(summary.consolidate?.status === 'failed' ? { consolidateError: summary.consolidate.code } : {}),
         ...(summary.forget?.status === 'ran' ? { forgetPending: summary.forget.pendingRel } : {}),
         ...(summary.forget?.status === 'failed' ? { forgetError: summary.forget.code } : {}),
+        conclusionDistill: summary.conclusionDistill?.status ?? 'skipped',
+        ...(summary.conclusionDistill?.status === 'failed' ? { conclusionDistillError: summary.conclusionDistill.code } : {}),
+        archiveState: summary.archiveState?.status ?? 'skipped',
+        migrate200: summary.migrate200?.status ?? 'skipped',
+        ...(summary.archiveState?.probeStatus ? { archiveStateStatus: summary.archiveState.probeStatus } : {}),
+        ...(summary.archiveState?.status === 'failed' ? { archiveStateError: summary.archiveState.code } : {}),
+        ...(summary.migrate200?.state ? { migrate200State: summary.migrate200.state } : {}),
+        ...(summary.rotation ? { rotationArchived: summary.rotation.archived ?? 0 } : {}),
       },
     ].slice(-RUN_HISTORY_LIMIT);
 
@@ -624,7 +821,7 @@ export function runDailyMaintenance({
     }
     return summary;
   } finally {
-    lock.release();
+    if (lock) lock.release();
   }
 }
 
@@ -782,4 +979,171 @@ export function createMaintenanceScheduler(options = {}) {
   }
 
   return { start, stop, runNow, status };
+}
+
+// ---------------------------------------------------------------------------
+// 批 C（M19）：L0 journal 轮转
+// ---------------------------------------------------------------------------
+
+export const JOURNAL_DIR_REL = 'journal';
+export const JOURNAL_ARCHIVE_REL = '.longlive/archive/journal';
+export const JOURNAL_MANIFEST_REL = '.longlive/archive/journal/manifest.jsonl';
+export const JOURNAL_ROTATE_DEFAULTS = Object.freeze({ afterDays: 30, maxBytes: 2 * 1024 * 1024 });
+const MONTH_JOURNAL_RE = /^(\d{4})-(\d{2})\.md$/;
+const DAY_JOURNAL_RE = /^(\d{4}-\d{2}-\d{2})\.md$/;
+
+function sha256Bytes(bytes) {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+function gzipTo(archiveDir, rel, bytes, now) {
+  ensureDir(archiveDir, archiveDir);
+  const gzRel = `${rel}.gz`;
+  const gzAbs = path.join(archiveDir, gzRel);
+  const gz = zlib.gzipSync(bytes, { level: 9 });
+  fs.writeFileSync(gzAbs, gz);
+  return { gzRel, gzAbs, gzBytes: gz.length };
+}
+
+function appendRotationManifest(root, row) {
+  const file = resolveInside(root, JOURNAL_MANIFEST_REL);
+  ensureDir(root, path.dirname(file));
+  fs.appendFileSync(file, `${JSON.stringify(row)}\n`, 'utf8');
+  return file;
+}
+
+/**
+ * 月文件 → 日文件：只按「行首 YYYY-MM-DD」分组，无日期前缀的行跟随上一组
+ * （开头无日期的行归入第一组）；原月文件压缩归档，不删除内容。
+ * 日文件已存在时追加（同一日两条流水不互相覆盖）。
+ */
+function splitMonthJournal(root, name, now, dryRun) {
+  const journalDir = resolveInside(root, JOURNAL_DIR_REL);
+  const abs = path.join(journalDir, name);
+  const text = fs.readFileSync(abs, 'utf8');
+  const lines = text.split('\n');
+  const groups = new Map();
+  let current = null;
+  for (const line of lines) {
+    const hit = /^(\d{4}-\d{2}-\d{2})/.exec(line);
+    if (hit) current = hit[1];
+    if (current === null) continue; // 头部无日期：留给归档，不硬塞进某一天
+    if (!groups.has(current)) groups.set(current, []);
+    groups.get(current).push(line);
+  }
+  if (groups.size === 0) return { name, ok: false, reason: 'no-dated-lines' };
+  const written = [];
+  if (!dryRun) {
+    for (const [day, groupLines] of groups) {
+      const dayFile = path.join(journalDir, `${day}.md`);
+      const body = `${groupLines.join('\n').replace(/\n+$/, '')}\n`;
+      fs.appendFileSync(dayFile, `${fs.existsSync(dayFile) ? '' : ''}${body}`, 'utf8');
+      written.push(`${JOURNAL_DIR_REL}/${day}.md`);
+    }
+    const bytes = fs.readFileSync(abs);
+    const archiveDir = resolveInside(root, JOURNAL_ARCHIVE_REL);
+    const archived = gzipTo(archiveDir, name, bytes, now);
+    fs.unlinkSync(abs);
+    appendRotationManifest(root, {
+      at: isoStamp(now), rel: `${JOURNAL_DIR_REL}/${name}`, gz: archived.gzRel,
+      bytes: bytes.length, gzBytes: archived.gzBytes, sha256: sha256Bytes(bytes),
+      reason: 'month-to-day-split', days: [...groups.keys()].sort(),
+    });
+    return { name, ok: true, split: true, days: [...groups.keys()].sort(), written, archived: archived.gzRel };
+  }
+  return { name, ok: true, split: true, dryRun: true, days: [...groups.keys()].sort() };
+}
+
+/**
+ * L0 轮转：先月→日拆分，再把「>afterDays 天」或「>maxBytes 字节」的日文件
+ * gzip 归档到 .longlive/archive/journal/（写 manifest，原文移走不删除）。
+ * 纯本地、幂等：同一天重复调用不会重复归档（文件已不在 journal/ 下）。
+ */
+export function rotateJournals({ memoryRoot, now = new Date(), config = {}, dryRun = false } = {}) {
+  const root = typeof memoryRoot === 'string' && memoryRoot.trim() !== '' ? path.resolve(memoryRoot) : null;
+  if (!root) return { ok: false, reason: 'no-memory-root' };
+  const at = now instanceof Date ? now : new Date(now ?? Date.now());
+  if (Number.isNaN(at.getTime())) return { ok: false, reason: 'bad-clock' };
+  const opts = { ...JOURNAL_ROTATE_DEFAULTS, ...(config.journalRotate && typeof config.journalRotate === 'object' ? config.journalRotate : {}) };
+  const afterDays = Number.isFinite(Number(opts.afterDays)) ? Math.max(1, Math.floor(Number(opts.afterDays))) : JOURNAL_ROTATE_DEFAULTS.afterDays;
+  const maxBytes = Number.isFinite(Number(opts.maxBytes)) ? Math.max(1024, Math.floor(Number(opts.maxBytes))) : JOURNAL_ROTATE_DEFAULTS.maxBytes;
+  const journalDir = resolveInside(root, JOURNAL_DIR_REL);
+  const report = { ok: true, dryRun, scanned: 0, split: [], archived: [], bytes: 0, errors: [] };
+  if (!fs.existsSync(journalDir)) return report;
+  const names = fs.readdirSync(journalDir).filter((name) => name.endsWith('.md'));
+  // 1) 月文件拆分（必须在轮转之前：否则月文件按 mtime 会被整体归档）。
+  for (const name of names) {
+    const monthHit = MONTH_JOURNAL_RE.exec(name);
+    if (!monthHit) continue;
+    report.scanned += 1;
+    try {
+      const result = splitMonthJournal(root, name, at, dryRun);
+      if (result.ok) report.split.push(result);
+    } catch (error) {
+      report.errors.push({ name, code: String(error?.code ?? error?.message ?? error) });
+    }
+  }
+  // 2) 日文件按龄/按量归档。
+  const dayNames = fs.readdirSync(journalDir).filter((name) => DAY_JOURNAL_RE.test(name));
+  const archiveDir = resolveInside(root, JOURNAL_ARCHIVE_REL);
+  for (const name of dayNames) {
+    const day = DAY_JOURNAL_RE.exec(name)[1];
+    const abs = path.join(journalDir, name);
+    let stat;
+    try {
+      stat = fs.statSync(abs);
+    } catch {
+      continue;
+    }
+    report.scanned += 1;
+    const ageMs = at.getTime() - Date.parse(`${day}T00:00:00`);
+    const tooOld = Number.isFinite(ageMs) && ageMs > afterDays * 24 * 60 * 60 * 1000;
+    const tooBig = stat.size > maxBytes;
+    if (!tooOld && !tooBig) continue;
+    if (dryRun) {
+      report.archived.push({ name, bytes: stat.size, reason: tooOld ? 'age' : 'size', dryRun: true });
+      continue;
+    }
+    try {
+      const bytes = fs.readFileSync(abs);
+      const archived = gzipTo(archiveDir, name, bytes, at);
+      fs.unlinkSync(abs);
+      appendRotationManifest(root, {
+        at: isoStamp(at), rel: `${JOURNAL_DIR_REL}/${name}`, gz: archived.gzRel,
+        bytes: bytes.length, gzBytes: archived.gzBytes, sha256: sha256Bytes(bytes),
+        reason: tooOld ? 'age' : 'size',
+      });
+      report.archived.push({ name, bytes: bytes.length, gz: archived.gzRel, reason: tooOld ? 'age' : 'size' });
+      report.bytes += bytes.length;
+    } catch (error) {
+      report.errors.push({ name, code: String(error?.code ?? error?.message ?? error) });
+    }
+  }
+  if (report.errors.length > 0) report.ok = false;
+  return report;
+}
+
+// ---------------------------------------------------------------------------
+// 批 C（M19）：runDailyMaintenance 的 thenable 兼容包装。
+// d10 夹具按 Promise 用法调用（.catch/.then），而现有 test:080 按同步返回值断言。
+// 返回对象保留全部字段，同时提供非枚举 then/catch；await 得到浅拷贝。
+// ---------------------------------------------------------------------------
+export function runDailyMaintenance(options) {
+  return asThenable(runDailyMaintenanceSync(options));
+}
+
+function asThenable(result) {
+  if (!result || typeof result !== 'object') return result;
+  if (typeof result.then === 'function') return result;
+  Object.defineProperty(result, 'then', {
+    value: (resolve) => { resolve({ ...result }); },
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(result, 'catch', {
+    value: () => result,
+    enumerable: false,
+    configurable: true,
+  });
+  return result;
 }

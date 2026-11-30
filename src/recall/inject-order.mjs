@@ -76,7 +76,9 @@ export const AUTO_SECTION = 'auto-recall.cards';
 export const IDENTITY_SECTION = 'identity-router.open-card';
 
 /** 正文首行标记：保留用于识别历史消息与外部注入。 */
-export const AUTO_TEXT_MARK = '【自动想起】';
+// 2.0.0 hardgate 起头带 recallId（`【自动想起 · recallId=…】`），零命中块同头；
+// 因此只认前缀，不再要求恰好以 `】` 结尾。
+export const AUTO_TEXT_MARK = '【自动想起';
 export const IDENTITY_TEXT_MARK = '【开机卡】';
 /**
  * 1.8.8 M2：归档兜底块的标记。它是 auto-recall 的第三种正文形态

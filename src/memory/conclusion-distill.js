@@ -19,9 +19,13 @@ import { buildDistillRecord } from './distill.js';
 import { normalizeForMatch } from './l2-gate.js';
 import { privacyScan } from '../recall/privacy.mjs';
 import { serializeFrontmatter, dayString } from './frontmatter.js';
+import { appendEdge, assertNoDirectTopicsWrite } from './archive.mjs';
 import {
   archiveExpiredDrafts, listDrafts, readDrafts, transitionDraft, DRAFT_DEFAULT_TTL_DAYS,
 } from './conclusion-drafts.js';
+// B7b（lead m00501 裁决）：staging 过期 >7 天清退的调用点就是本 job，catchup 不直接调归档。
+// 清退目标是 DESIGN 明文 `.longlive/archive/staging-expired/`（不是 topics/archive）。
+import { archiveExpiredStagingJob, STAGING_TTL_DAYS } from './archive-staging.mjs';
 
 export const DISTILL_CARD_TAG = 'auto-conclusion';
 export const DISTILL_SECONDARY_TAG = 'distilled';
@@ -175,6 +179,8 @@ function createOrAppendCard(root, draft, distill, anchor) {
     return { ...result, card: rel, matched: true };
   }
   fs.mkdirSync(path.dirname(abs), { recursive: true });
+  // 批 C（M18）：蒸馏产卡只允许落 staging；直写 topics/ 一律当场失败。
+  assertNoDirectTopicsWrite(rel.replace(/\\/g, '/'));
   const at = new Date();
   const fields = {
     title: `自动回流：${String(draft.title || draft.excerpt).slice(0, 80)}`,
@@ -216,9 +222,11 @@ export function runConclusionDistillJob({
   const distillCfg = config.conclusionDistill && typeof config.conclusionDistill === 'object' ? config.conclusionDistill : {};
   const ttlDays = Number.isFinite(Number(draftCfg.ttlDays)) && Number(draftCfg.ttlDays) > 0
     ? Number(draftCfg.ttlDays) : DRAFT_DEFAULT_TTL_DAYS;
+  const stagingTtlDays = Number.isFinite(Number(draftCfg.stagingTtlDays)) && Number(draftCfg.stagingTtlDays) > 0
+    ? Number(draftCfg.stagingTtlDays) : STAGING_TTL_DAYS;
   const summary = {
-    ok: true, schema: DISTILL_RESULT_SCHEMA, ttlDays,
-    archived: 0, processed: 0, distilled: 0, rejected: 0, skipped: 0, errors: [],
+    ok: true, schema: DISTILL_RESULT_SCHEMA, ttlDays, stagingTtlDays,
+    archived: 0, stagingArchived: 0, processed: 0, distilled: 0, rejected: 0, skipped: 0, edges: 0, errors: [],
   };
   try {
     const preflight = preflightA1Legacy(root);
@@ -246,6 +254,27 @@ export function runConclusionDistillJob({
   } catch (error) {
     summary.errors.push({ stage: 'expire', code: String(error?.code ?? error), message: String(error?.message ?? error) });
     audit(root, 'conclusion_distill_expire', null, 'error', { now });
+  }
+  // B7b（lead m00501 裁决）：staging 过期 > stagingTtlDays（默认 7 天未批）→ 清退到
+  // `.longlive/archive/staging-expired/` 并降级不召回（DESIGN.v0.3:120 / v0.4:89）。
+  // 放在蒸馏前：先清走上一轮遗留的过期 staging 卡，本轮新产卡不会被误归档；
+  // 与 TTL/forgetting 同属独立生命周期层，distill disabled 时仍执行。
+  try {
+    const staging = archiveExpiredStagingJob({ memoryRoot: root, now, ttlDays: stagingTtlDays, dryRun: false });
+    summary.stagingArchived = staging.archived?.length ?? 0;
+    summary.stagingSweep = {
+      ok: staging.ok !== false,
+      archiveRel: staging.archiveRel ?? null,
+      scanned: staging.scanned ?? 0,
+      expired: staging.expired ?? 0,
+      archived: (staging.archived ?? []).map((row) => ({ rel: row.rel, to: row.to, alreadyArchived: row.alreadyArchived === true })),
+      failed: staging.failed ?? [],
+    };
+    if (staging.ok === false) {
+      summary.errors.push({ stage: 'staging', code: String(staging.code ?? staging.failed?.[0]?.code ?? 'E_HG_ARCHIVE_FAILED'), message: String(staging.message ?? staging.failed?.[0]?.message ?? '') });
+    }
+  } catch (error) {
+    summary.errors.push({ stage: 'staging', code: String(error?.code ?? error), message: String(error?.message ?? error).slice(0, 300) });
   }
   if (distillCfg.enabled === false) {
     return { ...summary, enabled: false, reason: 'distillation-disabled' };
@@ -303,6 +332,26 @@ export function runConclusionDistillJob({
         now,
       });
       const result = createOrAppendCard(root, draft, distilled, anchor);
+      // 批 C（M18）：写边——只走 appendEdge（edges.jsonl 只追加），不直写 topics/。
+      try {
+        const cardRel = String(result?.card ?? '').replace(/\\/g, '/');
+        if (cardRel !== '') {
+          appendEdge({
+            memoryRoot: root,
+            now,
+            edge: {
+              from: `draft:${draft.id}`,
+              to: cardRel,
+              type: 'derived_from',
+              evidence: [String(draft.excerpt ?? draft.text ?? '').slice(0, 400), `turn:${draft.sessionId}:${draft.turn}`],
+              source: 'conclusion-distill',
+            },
+          });
+          summary.edges = (summary.edges ?? 0) + 1;
+        }
+      } catch (error) {
+        summary.errors.push({ id: draft.id, stage: 'edge', code: String(error?.code ?? error) });
+      }
       if (!result.written && result.reason === 'card-full') {
         summary.skipped += 1;
         transitionDraft(root, draft.id, 'rejected', { reason: 'card-full:20', now });

@@ -61,7 +61,9 @@ function recallMessage(text) {
   return {
     role: 'user',
     source: { kind: 'auto' },
-    content: [{ type: 'text', text: `${AUTO_TEXT_MARK} ${text}` }],
+    // 2.0.0 生产块头是 `【自动想起 · recallId=…】`；探针必须用真实生产形状，
+    // 否则会掩盖 inject-position/working-frame 对生产块头的识别回归。
+    content: [{ type: 'text', text: `${AUTO_TEXT_MARK} · recallId=probe】 ${text}` }],
   };
 }
 

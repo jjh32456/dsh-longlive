@@ -17,9 +17,32 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { RETENTION_DEFAULTS, normalizeRetentionConfig } from './config.js';
+import { createRequire } from 'node:module';
+import { RETENTION_DEFAULTS, normalizeRetentionConfig, retentionLayerEnabled, retentionZeroLimitLayers } from './config.js';
+// B7b 草案：冷档门禁 / 三键归一化 / 审计事件。
+import { normalizeArchiveConfig } from '../recall/archive-config.mjs';
+import { evaluateRetentionColdGate } from './cold-gate.mjs';
+import { appendGateLog } from '../recall/gate-log.mjs';
 
 export { RETENTION_DEFAULTS, normalizeRetentionConfig } from './config.js';
+
+// 2.0.0 W3c（B7）：冷层迁移二次 approve 账本（只读校验，不写）。
+// archive-reconcile §0-3：migrate-200.js 只在 B7a 落地后存在（已装 2.0.0 没有该文件），
+// 顶层静态 import 会在未迁移环境直接 ERR_MODULE_NOT_FOUND、拖垮整个插件。这里改为
+// 惰性能力探测：函数缺失（或旧 Node 不支持 require(ESM)）返回 null，调用点 fail-closed
+//（handoff 层拒删 + 审计事件），不让整轮 retention 崩。
+const requireCjs = createRequire(import.meta.url);
+let coldMoveApprovedLoader = null;
+function loadIsColdMoveApproved() {
+  if (typeof coldMoveApprovedLoader === 'function') return coldMoveApprovedLoader;
+  try {
+    const mod = requireCjs('../memory/migrate-200.js');
+    if (typeof mod?.isColdMoveApproved === 'function') coldMoveApprovedLoader = mod.isColdMoveApproved;
+  } catch {
+    coldMoveApprovedLoader = null;
+  }
+  return coldMoveApprovedLoader;
+}
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const RETENTION_SCHEMA = 'dsh-retention/v1';
@@ -476,6 +499,25 @@ export function runRetention(options = {}) {
   if (!cfg.enabled && options.force !== true) {
     return { ok: true, enabled: false, dryRun, skipped: 'disabled', audit };
   }
+  // 批 C（M25）：零上限 = 删光整层。fail-closed：报错并拒绝执行，绝不删任何文件。
+  const zeroLayers = retentionZeroLimitLayers(cfg);
+  if (zeroLayers.length > 0) {
+    for (const layer of zeroLayers) {
+      audit.errors.push({ layer, code: 'E_HG_RETENTION_ZERO_LIMIT', reason: 'zero-limit' });
+    }
+    audit.status = 'partial';
+    audit.warnings.push(`[retention] zero limit refused: ${zeroLayers.join(',')}`);
+    return {
+      ok: false,
+      enabled: true,
+      dryRun,
+      error: 'E_HG_RETENTION_ZERO_LIMIT',
+      code: 'E_HG_RETENTION_ZERO_LIMIT',
+      skipped: 'zero-limit',
+      zeroLimitLayers: zeroLayers,
+      audit,
+    };
+  }
   if (!memoryRoot) {
     return { ok: false, enabled: true, dryRun, error: 'memory-root-missing', audit };
   }
@@ -484,40 +526,140 @@ export function runRetention(options = {}) {
     audit.warnings.push(`[retention] .longlive health=${audit.health.state} ${audit.health.totalBytes}/${audit.health.budgetBytes} bytes`);
   }
 
-  const layers = [];
-  const hot = planHotTruncate(memoryRoot, cfg.hotTruncate, now);
-  const hotAudit = runLayer('hotTruncate', () => hot, hot.root, audit, { dryRun, errors: audit.errors });
-  layers.push(hotAudit);
-
-  const tool = planToolOutput(memoryRoot, cfg.toolOutput, now);
-  const toolAudit = runLayer('toolOutput', () => tool, tool.root, audit, { dryRun, errors: audit.errors });
-  layers.push(toolAudit);
-
-  const index = planIndexArtifacts(memoryRoot, cfg.indexArtifacts);
-  const indexAudit = runLayer('indexArtifacts', () => index, index.root, audit, { dryRun, errors: audit.errors });
-  layers.push(indexAudit);
-
-  const handoff = planHandoff(memoryRoot, cfg.handoff, now);
-  const paths = dryRun ? null : retentionPaths(memoryRoot, now);
-  if (!dryRun && handoff.plan.length > 0) {
-    // Archive the exact list BEFORE any handoff file is removed. A release
-    // evidence file must remain recoverable from the manifest even after the
-    // source file is pruned.
-    writeJson(paths.handoffArchivePath, {
-      schema: RETENTION_SCHEMA,
-      at: now.toISOString(),
-      reason: 'handoff-retention-archive-before-delete',
-      files: handoff.plan.map((item) => ({
-        rel: item.rel,
-        size: item.size,
-        mtimeMs: item.mtimeMs,
-        releaseEvidence: Boolean(item.releaseEvidence),
-      })),
-    });
-    audit.handoffArchive = paths.handoffArchivePath;
+  // B7b（P5/P6）：冷档门禁——已配置冷档但未 migrated / 离线 / 状态坏 → hotTruncate/toolOutput
+  // 整层跳过，绝不把"未冷档"的原件当垃圾删掉；缺省未配置冷档 → 保持 2.0.0 legacy 行为。
+  const recallRaw = options.recallConfig ?? options.config?.recall ?? {};
+  const coldGate = evaluateRetentionColdGate({
+    memoryRoot,
+    config: { recall: recallRaw },
+    now,
+    online: options.archiveOnline,
+  });
+  audit.coldArchive = {
+    configured: coldGate.configured,
+    allowDeleting: coldGate.allowDeleting,
+    migrated: coldGate.migrated,
+    phase: coldGate.phase,
+    code: coldGate.code,
+    reason: coldGate.reason,
+    failOpen: coldGate.failOpen,
+    online: coldGate.online,
+    manifestSha: coldGate.manifestSha,
+  };
+  const coldSkip = coldGate.configured && coldGate.allowDeleting !== true;
+  if (coldSkip) {
+    audit.errors.push({ layer: 'cold', code: coldGate.code, reason: coldGate.reason, event: 'retention.skip.unmigrated' });
   }
-  const handoffAudit = runLayer('handoff', () => handoff, handoff.root, audit, { dryRun, errors: audit.errors });
-  layers.push(handoffAudit);
+
+  const layers = [];
+  if (retentionLayerEnabled(cfg, 'hotTruncate') && !coldSkip) {
+    const hot = planHotTruncate(memoryRoot, cfg.hotTruncate, now);
+    const hotAudit = runLayer('hotTruncate', () => hot, hot.root, audit, { dryRun, errors: audit.errors });
+    layers.push(hotAudit);
+  }
+
+  if (retentionLayerEnabled(cfg, 'toolOutput') && !coldSkip) {
+    const tool = planToolOutput(memoryRoot, cfg.toolOutput, now);
+    const toolAudit = runLayer('toolOutput', () => tool, tool.root, audit, { dryRun, errors: audit.errors });
+    layers.push(toolAudit);
+  }
+
+  if (retentionLayerEnabled(cfg, 'indexArtifacts')) {
+    const index = planIndexArtifacts(memoryRoot, cfg.indexArtifacts);
+    const indexAudit = runLayer('indexArtifacts', () => index, index.root, audit, { dryRun, errors: audit.errors });
+    layers.push(indexAudit);
+  }
+
+  // 批 C（M25/M26 相邻）：冷档门禁。没 approve / 清单不可验 → handoff 层整层拒删。
+  const cold = cfg.coldArchive && typeof cfg.coldArchive === 'object' ? cfg.coldArchive : null;
+  if (cold && (cold.requireApprove === true || cold.manifest !== '')) {
+    const approvalFile = cold.approvalFile === '' ? '.longlive/archive/cold-approval.json' : cold.approvalFile;
+    const approvalAbs = path.isAbsolute(approvalFile) ? approvalFile : path.resolve(memoryRoot, approvalFile);
+    if (!fs.existsSync(approvalAbs)) {
+      audit.errors.push({ layer: 'handoff', code: 'E_HG_ARCHIVE_APPROVAL_REQUIRED', reason: 'cold-archive-approval-missing' });
+    } else if (cold.manifest !== '') {
+      const manifestAbs = path.isAbsolute(cold.manifest) ? cold.manifest : path.resolve(memoryRoot, cold.manifest);
+      let manifestOk = false;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(manifestAbs, 'utf8'));
+        manifestOk = Boolean(parsed && (parsed.digestSha256 || parsed.manifestSha256 || parsed.entries));
+      } catch {
+        manifestOk = false;
+      }
+      if (!manifestOk) {
+        audit.errors.push({ layer: 'handoff', code: 'E_HG_RETENTION_COLD_MISMATCH', reason: 'cold-manifest-unverifiable' });
+      }
+    }
+  }
+  // 2.0.0 W3c（B7）：二次 approve 门（默认关闭）。配置 approveLedger 或 requireMigrateApprovals=true 时，
+  // 要求 migrate-200 账本里 plan 阶段（数据计划）与 apply 阶段（备份 sha 绑定）两次 approve 齐备，
+  // 且 plan 指纹仍新鲜；缺任一次 → handoff 层整层拒删（不迁移、不删除）。
+  if (cold && (cold.requireMigrateApprovals === true || cold.approveLedger !== '')) {
+    let approved = { approved: false, reason: 'migrate-200-approval-missing' };
+    const isColdMoveApproved = loadIsColdMoveApproved();
+    if (typeof isColdMoveApproved !== 'function') {
+      // fail-closed：账本能力不可用（B7a 未落/旧装）→ 视为无 approve，handoff 层拒删。
+      approved = { approved: false, reason: 'migrate-200-unavailable' };
+    } else {
+      try {
+        approved = isColdMoveApproved({ memoryRoot, checkFresh: true });
+      } catch (error) {
+        approved = { approved: false, reason: error?.code ?? 'E_HG_MIGRATE_200_APPROVAL_ERROR' };
+      }
+    }
+    if (!approved || approved.approved !== true) {
+      audit.errors.push({
+        layer: 'handoff',
+        code: 'E_HG_MIGRATE_200_APPROVAL_REQUIRED',
+        reason: approved?.reason ?? 'migrate-200-approval-missing',
+      });
+    }
+  }
+  const handoffBlocked = coldSkip || audit.errors.some((item) => item.layer === 'handoff'
+    && (item.code === 'E_HG_ARCHIVE_APPROVAL_REQUIRED'
+      || item.code === 'E_HG_RETENTION_COLD_MISMATCH'
+      || item.code === 'E_HG_MIGRATE_200_APPROVAL_REQUIRED'));
+  // P7：handoff 层移出 janitor 默认射程——只有显式 layers.handoff=true 才跑
+  //（真交接卡路径永不进清单；release evidence 由 planHandoff 只标记不保护的口径不动）。
+  // lead 裁决（2026-11-30，B7b 条款 b）：janitor 永不删 handoff 层卡片。显式 opt-in 也不够，
+  // 还必须 (1) 冷档已配置 (2) 冷档门禁放行（migrated + 冷副本 sha 全部匹配）；未配置冷档的
+  // legacy 模式只允许其它层（hotTruncate/toolOutput/indexArtifacts 等非 handoff 文件）按旧规则删。
+  const handoffOptIn = cfg.layers !== null && typeof cfg.layers === 'object' && cfg.layers.handoff === true;
+  const handoffColdReady = coldGate.configured === true && coldGate.allowDeleting === true;
+  if (handoffOptIn && !handoffBlocked && handoffColdReady) {
+    const handoff = planHandoff(memoryRoot, cfg.handoff, now);
+    const paths = dryRun ? null : retentionPaths(memoryRoot, now);
+    if (!dryRun && handoff.plan.length > 0) {
+      // Archive the exact list BEFORE any handoff file is removed. A release
+      // evidence file must remain recoverable from the manifest even after the
+      // source file is pruned.
+      writeJson(paths.handoffArchivePath, {
+        schema: RETENTION_SCHEMA,
+        at: now.toISOString(),
+        reason: 'handoff-retention-archive-before-delete',
+        files: handoff.plan.map((item) => ({
+          rel: item.rel,
+          size: item.size,
+          mtimeMs: item.mtimeMs,
+          releaseEvidence: Boolean(item.releaseEvidence),
+        })),
+      });
+      audit.handoffArchive = paths.handoffArchivePath;
+    }
+    const handoffAudit = runLayer('handoff', () => handoff, handoff.root, audit, { dryRun, errors: audit.errors });
+    layers.push(handoffAudit);
+  } else if (handoffOptIn && !handoffBlocked && !handoffColdReady) {
+    // 未配置冷档（legacy）或冷档门禁未放行 → handoff 卡片一律不删；audit 明示 configured=false。
+    audit.handoffSkipped = {
+      layer: 'handoff',
+      reason: coldGate.configured === true ? 'cold-gate-denied' : 'cold-archive-not-configured',
+      configured: coldGate.configured,
+      allowDeleting: coldGate.allowDeleting === true,
+      code: coldGate.configured === true ? (coldGate.code ?? null) : 'E_HG_ARCHIVE_NOT_CONFIGURED',
+      event: 'retention.skip.handoff',
+    };
+    audit.warnings.push(`[retention] handoff layer skipped: ${audit.handoffSkipped.reason} (configured=${coldGate.configured})`);
+  }
 
   const backup = planBackup(cfg);
   for (const name of ['sessions', 'profiles']) {
@@ -553,8 +695,10 @@ export function runRetention(options = {}) {
     };
   }
 
+  if (audit.errors.length > 0) audit.status = 'partial';
+  // B7b T3：dry-run 也要留账（P4）——写 .dryrun 审计，绝不覆盖真审计/状态。
+  const paths = retentionPaths(memoryRoot, now);
   if (!dryRun) {
-    const paths = retentionPaths(memoryRoot, now);
     writeJson(paths.auditPath, audit);
     writeJson(paths.statusPath, {
       schema: RETENTION_SCHEMA,
@@ -565,9 +709,23 @@ export function runRetention(options = {}) {
     });
     audit.auditPath = paths.auditPath;
     audit.statusPath = paths.statusPath;
+  } else {
+    audit.dryRunPath = `${paths.auditPath}.dryrun`;
+    writeJson(audit.dryRunPath, audit);
+  }
+  // B7b/T6：每次 run（含 dry-run）都留一行 gate-log，作为"跨日补跑恰好一次"的判据。
+  try {
+    appendGateLog(memoryRoot, {
+      gate: 'retention.run',
+      decision: dryRun ? 'skip' : 'ok',
+      reason: `dryRun=${dryRun} status=${audit.status} cold=${coldGate.configured ? coldGate.phase : 'not-configured'}`,
+      evidence: [dryRun ? 'dryRun' : 'apply', `deleted=${audit.actions.length}`],
+      code: audit.errors[0]?.code ?? null,
+    });
+  } catch {
+    /* gate-log 写失败不影响删除结论；审计文件已写 */
   }
 
-  if (audit.errors.length > 0) audit.status = 'partial';
   return { ok: audit.errors.length === 0, enabled: true, dryRun, audit, plans: layers };
 }
 

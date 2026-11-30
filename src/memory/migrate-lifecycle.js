@@ -223,7 +223,7 @@ export function defaultPlanPath() {
 }
 
 /**
- * 1.8.12 隐私修复：npm 包不再随附 lifecycle-plan.json（它逐字包含真实记忆内容）。
+ * 1.8.13 隐私修复：npm 包不再随附 lifecycle-plan.json（它逐字包含真实记忆内容）。
  * 默认计划解析顺序：显式 --plan > <memoryRoot>/.longlive/lifecycle-plan.json > 包内默认（仅仓库内存在）。
  */
 export function resolveDefaultPlanPath({ memoryRoot = '', planPath = null } = {}) {
@@ -1418,7 +1418,7 @@ function plannedTouchList(preview) {
 }
 
 /** 下游四入口：memory_index → memory_recall → memory_reinforce → memory_consolidate。 */
-export function runDownstreamLifecycleChecks({ memoryRoot, query = '六轨 分轨 现在用什么', reinforcePath = null, now = new Date() } = {}) {
+export function runDownstreamLifecycleChecks({ memoryRoot, query = '', reinforcePath = null, now = new Date() } = {}) {
   const root = memoryRootFromConfig({ memoryRoot });
   const steps = [];
   let index = null;
@@ -1737,7 +1737,7 @@ export function verifyAppliedMigration(root, plan, options = {}) {
  * dry-run：真库只读 → 选择性复制到临时根 → 在副本上 plan/apply/验证/下游四入口 →
  * 校验真库所有相关文件 sha256 未变。返回副本路径供检查，默认不删。
  */
-export function dryRunLifecycleMigration({ memoryRoot, plan, planPath = null, planSha256 = null, now = new Date(), copyRoot = null, query = '六轨 分轨 现在用什么', cleanup = false } = {}) {
+export function dryRunLifecycleMigration({ memoryRoot, plan, planPath = null, planSha256 = null, now = new Date(), copyRoot = null, query = '', cleanup = false } = {}) {
   const root = memoryRootFromConfig({ memoryRoot });
   validatePlan(plan);
   const preview = planLifecycleMigration({ memoryRoot: root, plan, planSha256, planPath, now });

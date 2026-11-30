@@ -23,7 +23,9 @@
  */
 
 export const IDENTITY_TEXT_MARK = '【开机卡】';
-export const AUTO_TEXT_MARK = '【自动想起】';
+// 2.0.0 起 auto-recall 注入块头是 `【自动想起 · recallId=…】`（零命中同头），
+// 这里只保留前缀，继续兼容历史 `【自动想起】` 正文标记。
+export const AUTO_TEXT_MARK = '【自动想起';
 
 /** 本插件写入的隐藏注入 kind（宿主 MessageSourceMap 合法成员）。 */
 export const INJECTED_SOURCE_KIND = 'session-reference';

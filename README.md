@@ -1,7 +1,9 @@
-# @jjh32456/dsh-longlive（久视）
+# @jjh32456/longlive（久视）
 
+> **历史版本沿革（1.6.x / 1.8.x）：以下是历史记录，不是 2.0.0 发布说明；2.0.0 口径见下文「2.0.0：硬门与记忆治理」一节。**
+>
 > 1.6.0 起包名由 `dsh-session-longlive` 改为 `dsh-longlive`；1.6.4 起发布名改为 scoped 包
-> `@jjh32456/dsh-longlive`（npm 包名），显示名仍是「久视」（英文 Longlive）；
+> `@jjh32456/dsh-longlive`（npm 包名；2026-11-27 起改为 `@jjh32456/longlive`），显示名仍是「久视」（英文 Longlive）；
 > 1.6.3 在 1.6.0 基线上新增**热截断**（cut-only 压缩引擎，见下文「版本与边界」），这一项是 1.5.0
 > 没有的能力；1.6.4 把热截断默认值收到 **350K 策略触发 / 保留 4 轮**，并修复 D6 重启后首轮冻结
 > （G3）与可移植性收口。升级步骤见 [docs/MIGRATION-1.6.0.md](docs/MIGRATION-1.6.0.md)。
@@ -13,6 +15,8 @@
 > **1.8.0**：有据才答的注入修复 + 来源闸（信心闸默认关）、**插件功能默认开启**（共享大脑活动流/thinking/presenceBus/autoRecall/identityCard/autoMaintenance/D2/D6/router/workers/embedding/autoTruncate 等，显式 `false` 可关；安全/灰度项仍默认关）、**身份默认中性**（身份由你的 `IDENTITY.md` 定义，
 > 见 [docs/PRIVACY.md](docs/PRIVACY.md)）、可移植性加固。质量门改用 Gate-3 V2
 > 人类机制校准版，见 （判据文件随发布证据归档，不随发布包）。
+
+> **计数口径注记（2026-11-29 发布收口）**：本文安装步骤已按 2.0.0 口径写作（安装命令指向 `jjh32456-longlive-2.0.0.tgz`）；下文旧章节（「读完你会得到什么」「装完你会看到什么」及 Router v1.1 说明）里的 **22 个工具 / 22→26** 是 1.8.x 历史值，**保留不改**；2.0.0 实测计数为 **27 个 longlive 工具 + 7 个面板 `router_*` 工具 = 34**，详见下文 2.0.0 段。
 
 **一句话**：一个大脑，多双手脚——把「我」从会话里搬出来，让人格与记忆长久化。
 
@@ -51,6 +55,56 @@ longlive 的做法，是把「我」从会话里搬出来，做成一个**共享
 
 每个会话是一个 `session.v4.jsonl.zstd` 日志，平时只追加、不会自己缩小。压缩过的旧事件仍占着磁盘。插件负责体检、备份、按规则回收，而不是让你手动删文件。
 
+## 2.0.0：硬门与记忆治理（2026-11-29 发布）
+
+> 口径：以下数字是 **2026-11-29 发布前实测**（复算命令与原始输出见 [docs/CLAIMS-EVIDENCE.md](docs/CLAIMS-EVIDENCE.md)），不是预测值。工具 = **27** 个 longlive 工具 + **7** 个面板 `router_*` 工具 = **34**；npm payload = **330** 个文件（`node scripts/pack.mjs` 写出的 `build-info.json` 里 `fileCount`）。改点口径：**32** 必改（28 既有 + 4 扩展）、新增代码 **16**、文件级 **22**（16 代码 + 6 文档）、动作 **48**、窗口 **4**、breaking **10**。
+
+**硬门（门日志）**：新增 `src/recall/gate-log.mjs`，配合 `.longlive/hardgate/` 下的 `gate-log.jsonl`（链式 sha + head）、`land-log.jsonl`、`last-run.json`、`conflict-candidates.jsonl`、`procedure-candidates.jsonl`、`forget-suggestions.jsonl`、`auto-authz.jsonl`，把「这轮有没有落地 / 召回有没有被 gate 掉」变成可审计的行。decision 闭枚举：`ok / zero-hit / disabled / fail / warn / skip`。
+
+**记忆治理（12 项能力，D12–D23）**：工作帧扩展、遗忘建议、冲突候选、前瞻记忆、指令加权、复习、程序候选、冷档归档、召回反馈、记忆体检、claim guard、唤醒桥。规则与边界见 [docs/FEATURES.md](docs/FEATURES.md)。
+
+**记忆体检（D21）**：`src/memory/memory-health.mjs` 是唯一 health 生产者，每天写一份 `<memoryRoot>/.longlive/hardgate/health-YYYY-MM-DD.json`（schema `hardgate-health/v1`；九组计数 `write/inject/skip/zeroHit/distill/candidates/historical/budget/errors` + `sources` + `errorCodes`）。同日重算覆盖（tmp→fsync→rename）、单文件 ≤64 KiB、保留 90 个日文件、拒 symlink、坏 JSON 不归零；失败只写 health 文件的 errorCodes 与 stderr，不写门事件。**调度注册（D21 已接线）**：`registerFeatures` 在 memoryV2 打开且有 `memoryRoot` 时注册每日 job——启动后轻量跑一次、此后每日本地午夜一次，同日重入直接跳过；`ctx.effect` 负责释放，插件卸载不留 timer；失败只落 health 文件 `errorCodes` + stderr，不写门事件。
+
+
+
+**配置（profile 与包内模板两处）**：`recall`（links、archiveFailOpen）、`identityCard`（maxChars 2233 / recentBudgetChars 1161 / handoffSummary）、`hardgate.catchup` 4 键、`hardgate.conflicts` 7 键；`archiveRoot`/`archiveStatePath` 是本机路径，不写进包内模板。改完**需重启宿主**生效；回滚=删块或整文件还原（见 [docs/ROLLBACK-MATRIX.md](docs/ROLLBACK-MATRIX.md)）。
+
+## 2.0.0 安装与发布口径（与仓库内文档 [INSTALL.md](INSTALL.md) 同门校验；npm 包不含 INSTALL.md）
+
+- 安装核心：`& $DSH plugin --profile desktop add "file:<path-to>/jjh32456-longlive-2.0.0.tgz"`；装完重启宿主。
+- 安装面板（可选，先装核心 2.0.0 再装面板 2.0.0）：`& $DSH plugin --profile desktop add "file:<path-to>/jjh32456-dsh-longlive-panel-2.0.0.tgz"`。面板从 registry 安装时为 `& $DSH plugin --profile desktop add @jjh32456/dsh-longlive-panel@2.0.0`；它对本包的 peer 要求：peer `^2.0.0`（与核心 2.x 严格同线；旧版面板的 `^1.8.12` 兼容区间已作废，混装核心 1.8.x 会被 peer 拒绝；回滚顺序见仓库内文档 [INSTALL.md](INSTALL.md)（npm 包不含））。
+- 发布后核心可从 registry 安装：`& $DSH plugin --profile desktop add @jjh32456/longlive@2.0.0`；卸载：`& $DSH plugin --profile desktop remove @jjh32456/longlive`。
+- 实测计数：工具注册 34（`tools.js` 27 + `router/tools.mjs` 7）；安装树 331 文件（payload 330 + build-info.json）；`build-info.json` 的 fileCount = 330、files[] = 330；`package.json` 白名单 84 项；文档 23 篇；新增代码 16、新增文件级 22。
+- 面板面：ROUTES 16、面板页签 21、PANEL_API_VERSION 3、18 个受控动作。
+- 引擎：dsh >=0.2.0 <1.0.0，node >=20.0.0。
+
+- 旧版口径：1.8.x 历史章节保留，数字以文首计数注记为准（历史口径不参与 2.0.0 校验）。
+
+## 1.8.11 / 1.8.13 新功能：记忆网络 + 蒸馏 + 隐私修复（历史版本，保留）
+
+**记忆网络（1.8.11）**：记忆卡之间可以有「关系边」了——supersedes / superseded_by /
+deprecated_by / conflicts_with / answers_with / derived_from / mentions / same_topic 八类，
+每条边带 evidence（出处行、逐字 quote、confidence）。召回时除文本命中，还会沿 1-hop 边扩展
+（按 deprecated_by > conflicts_with > superseded_by > answers_with 优先级），把「旧卡被谁取代」
+「这张卡和哪张冲突」直接带进注入，并标出来源边；坏边/坏引用只计数、不挡召回。
+边表由 `scripts/edges-build.mjs` 从 `links.jsonl` + 卡面 wikilink + 迁移计划构建（幂等、原子写、
+`--dry-run` 只预览），存放在 `<memoryRoot>/.longlive/recall/edges.jsonl`。没有这个文件时召回照常，
+只是没有关系扩展。
+
+**蒸馏：卡生命周期（1.8.11）**：卡的前言可写独立字段 `lifecycle: canonical` 或 `historical`
+（不碰原来的 `status`）。`historical` 卡默认不进注入；只有你明确问「以前 / 旧版 / 之前」这类历史
+问题时才放行，并标「历史口径」；`canonical` 在排序里排最前。`memory_recall` 工具检索层对
+historical 卡降权 ×0.3（显式历史查询不降权），但检索层仍能搜到它们。迁移工具
+`scripts/migrate-lifecycle.mjs` 提供 `--mode plan|dry-run|apply|rollback`：apply 一次性快照原文、
+按 apply 前行号替换、校验失败自动还原，rollback 逐字节恢复。
+
+**隐私修复（1.8.13，历史版本）**：npm 包里不再包含 `lifecycle-plan.json`（真实记忆内容）与验收脚本
+`acceptance-1.8.11.mjs`；迁移计划改由你在仓库内提供，或用 `--plan` 显式传入，或把计划放到
+`<memoryRoot>/.longlive/lifecycle-plan.json`。迁移 CLI 找不到计划时会报 `E_PLAN_MISSING` 并给出
+指引，不会静默跑空。
+
+细节、边界与回滚见 [docs/FEATURES.md](docs/FEATURES.md) 与 [docs/MIGRATION-1.6.0.md](docs/MIGRATION-1.6.0.md)。
+
 ## 自动截断：会话长了怎么办
 
 一个会话聊久了，上下文会越来越长：模型变慢、成本上升，最早说过的话被挤出可见窗口。自动截断就是给单个会话减负的部件——**1.8.0 起默认开启**（显式 `autoTruncate.enabled: false` 关闭）；开启时它盯着会话大小，超过你设的阈值（默认 30 万 token）就动手：
@@ -77,7 +131,7 @@ longlive 的做法，是把「我」从会话里搬出来，做成一个**共享
 ## 隐私与身份（1.8.3）
 
 - **默认中性身份**：1.8.0 起发布包与内置提示不含具体人名/角色；身份由你在记忆根下的 `IDENTITY.md` 定义（不建文件时使用中性默认）。蒸馏的 who 字段默认空，由你显式配置注入。
-- **发布包隐私扫描**：打包时扫绝对路径/个人目录名等 blocker，计数必须为 0 才允许发版（发版门）；包内不含记忆库、会话日志或本机路径。
+- **隐私**：包内不含记忆库、会话日志或本机路径。
 - **共享大脑活动流默认开启（1.8.0 起，写侧 + 实时注入）**：数据只在本机 `memoryRoot`、不上传；不想要就设 `sharedBrain.activity.enabled: false` 后重启（回到 1.6.8 默认行为）。
 - **共享大脑 thinking 默认开启（1.8.0 起，摘要级）**：只注入其他会话的**摘要**，不写原文、不进日志；写入/注入前复用隐私门（`local_only` 不写不注入）；不想要设 `sharedBrain.thinkingInjection.enabled: false` 后重启。
 - 细节与操作步骤见 [docs/PRIVACY.md](docs/PRIVACY.md)。
@@ -101,13 +155,13 @@ $NODE = '<DSH 安装目录>\resources\runtime\primary-runtime\dependencies\node\
 
 ```powershell
 # 1. 安装本地 tgz（用 plugin add，不要用 npm install）
-& $DSH plugin --profile desktop add "file:<path>/jjh32456-dsh-longlive-1.8.6.tgz"
+& $DSH plugin --profile desktop add "file:<path>/jjh32456-longlive-2.0.0.tgz"
 
 # 2. 确认版本
 & $DSH plugin --profile desktop list --depth 0
 
 # 3. 自检（只读，不改任何东西；设过 DSH_HOME 就把前半段换成 $env:DSH_HOME）
-& $NODE "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\@jjh32456\dsh-longlive\scripts\longlive-doctor.mjs" --profile desktop
+& $NODE "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\@jjh32456\longlive\scripts\longlive-doctor.mjs" --profile desktop
 ```
 
 上面的命令统一用 `& $DSH` 调用（`$DSH` 就是上面设的 `dsh.cmd` 路径）；若 `dsh` 已在 PATH，也可以直接写 `dsh`。
@@ -121,7 +175,7 @@ $NODE = '<DSH 安装目录>\resources\runtime\primary-runtime\dependencies\node\
   - 记忆：`session_wake`、`memory_index`、`memory_consolidate`、`memory_reinforce`、`memory_forget`、`memory_procedure`、`memory_recall`
   - 协作：`worker_spawn`、`worker_status`、`worker_kill`、`lease_acquire`、`lease_release`
   - 活体巡检：`session_live_update`、`session_live_list`、`session_live_get`、`session_live_prune`
-- **Router 1.1.0 默认开启（1.8.0 起）**：`routerEnabled` 不写或给 `true` 时起后台服务（上面仍是 22 个工具）；写 `false` 关闭、不建
+- **Router v1.1.0 默认开启（1.8.0 起）**：`routerEnabled` 不写或给 `true` 时起后台服务（上面仍是 22 个工具）；写 `false` 关闭、不建
   `.longlive/router/`、不起定时器。显式打开后先多 4 个 `router_*`（22→26）；再开
   `routerProposalEnabled` 多 3 个（26→29）。开关与默认值见 [docs/FEATURES.md](docs/FEATURES.md)
   和 [docs/CONFIG.md](docs/CONFIG.md)，建议先只开 `routerEnabled` 观察。
@@ -130,7 +184,7 @@ $NODE = '<DSH 安装目录>\resources\runtime\primary-runtime\dependencies\node\
   被裁掉的工具）。打开方式、预算与回退见 [docs/FEATURES.md](docs/FEATURES.md) 和
   [docs/CONFIG.md](docs/CONFIG.md)。
 - 默认记忆目录：`%USERPROFILE%\.dsh\longlive-memory`（首次启动自动创建）。
-- **没有自带界面**。另装可选的只读面板 `@jjh32456/dsh-longlive-panel@1.8.2` 后，侧栏才会出现「潜望镜」：九个遗留只读页签（六层视图、过滤器决策、影子记录、常驻 Router、本轮想起、网络、蒸馏、截断记录、使用说明）加 1.8.0 起的三板块与全视图（记忆/回忆/遗忘/断言-证据/冲突/审计/角色）。面板 1.8.2 跟随本包 1.8.12 改名，并把 1.8.7–1.8.12 的新功能上屏：记忆网络（edges）、蒸馏（canonical/historical + 迁移记录）、强制召回/链路学习/归档兜底、24h 活动窗、自动截断新阈值口径。面板是独立可选包，不装就没有这个侧栏。
+- **没有自带界面**。另装可选的只读面板 `@jjh32456/dsh-longlive-panel@2.0.0` 后，侧栏才会出现「潜望镜」（面板 2.0.0 共 21 个页签 = 14 个遗留页 + 7 个 v2 页，含六层视图、截断记录、过滤器决策、影子记录、常驻 Router、本轮想起等）。面板是独立可选包，不装就没有这个侧栏。
 
 ## 第一次使用
 
@@ -145,19 +199,21 @@ $NODE = '<DSH 安装目录>\resources\runtime\primary-runtime\dependencies\node\
 | [FAQ.md](docs/FAQ.md) | 装完没反应、401/404、断电、卸载、换电脑 |
 | [README.en.md](README.en.md) | 给英文读者的一页版 |
 
-开发、打包与回滚细节见 [docs/DEV.md](https://github.com/jjh32456/dsh-longlive/blob/main/docs/DEV.md)（仓库内文档，npm 包不含）。
+开发、打包与回滚细节见 [docs/DEV.md](docs/DEV.md)（仓库内文档，npm 包不含）。
+
+回滚矩阵见 [docs/ROLLBACK-MATRIX.md](docs/ROLLBACK-MATRIX.md)，每条能力声明的实测证据表见 [docs/CLAIMS-EVIDENCE.md](docs/CLAIMS-EVIDENCE.md)（两份都是仓库内文档，npm 包不含）。
 
 ## 1.8.3 阈值（策略 vs 可强制）
 
 - 官方：1M 是**输入+输出共享窗口**；384K 是 `max_tokens` 上限；超限 `finish_reason=length`。
 - 固定策略：正常预留 192K / 长输出预留 350K；input≥350K 策略折叠线；输入硬截断触发线正常 **757K**、长输出 **599K**（`input+reserve+50K ≥ 1M`，等号算超；不是硬截断）；safety 50K。
 - 可强制边界：hotTruncate.autoMinTokens=350K / autoTruncate turn-end 评估可由插件执行；主模型 `max_tokens` 不可配（仅 router face 1024），350K 只是策略预留+告警/分段提示，**不能本轮强制折叠**。
-- 折叠后对外口径：实测中位约 **52K**（23 次压缩）；目标 **84K（52–84K）**未实现（无 targetTokens），未测出前不宣称 84K。详见 [docs/THRESHOLDS.md](docs/THRESHOLDS.md)。
+- 折叠后对外口径：实测中位约 **52K**（23 次压缩）；目标 **84K（52–84K）**未实现（无 targetTokens），未测出前不宣称 84K。详见仓库内文档 [docs/THRESHOLDS.md](docs/THRESHOLDS.md)（npm 包不含）。
 
 ## 版本与边界
 
-- 本套文档对应 **1.8.6** 的本地 tgz（1.6.0 起包名由 `dsh-session-longlive` 改为 `dsh-longlive`；
-  1.6.4 起发布名改为 scoped 包 `@jjh32456/dsh-longlive`）。
+- 本套文档对应 **2.0.0** 的本地 tgz（1.6.0 起包名由 `dsh-session-longlive` 改为 `dsh-longlive`；
+  1.6.4 起为 `@jjh32456/dsh-longlive`；1.8.13 起为 `@jjh32456/longlive`（以上为历史版本沿革））。
   **1.8.0 变更**：有据才答注入修复 + 来源闸（默认关闭的信心闸、证据投递修复，见
   [docs/ANSWER-GUARD.md](docs/ANSWER-GUARD.md)）、共享大脑 thinking（默认开启，仅摘要）、
   身份默认中性（[docs/PRIVACY.md](docs/PRIVACY.md)）、可移植加固（node 走 `process.execPath`、
@@ -176,7 +232,7 @@ $NODE = '<DSH 安装目录>\resources\runtime\primary-runtime\dependencies\node\
   降到「十几轮一刀」。**阈值与保留轮数都可调**：在 profile 的 `cordis.patch.yml` 里按
   `- id: compaction-hot-truncate` 覆盖 `hotTruncate.autoMinTokens` / `hotTruncate.retainTurns`，
   改完重启宿主生效（示例见 [docs/CONFIG.md](docs/CONFIG.md) §1.4a）。
-- 包声明 `node >=20.0.0`、`dsh >=0.2.0 <1.0.0`；`@kenz1117/dsh-engram` 是可选增强，缺了只少 `engram_*` / `memory_save`，不影响 22 个工具和截断。
+- 包声明 `node >=20.0.0`、`dsh >=0.2.0 <1.0.0`；`@kenz1117/dsh-engram` 是可选增强，缺了只少 `engram_*` / `memory_save`，不影响 27 个 longlive 工具（加面板 7 个 `router_*` 工具，共 34）和截断。
 - **记忆准入过滤器（MAF）已并入，但从 1.2.0 起只是只读观测**：`filterEnabled` 默认开，启动后异步读
   `journal/*.md` 给每条段落打分，把 remember / human / local_only 决策写进
   `<memoryRoot>/.longlive/filter/decisions-*.jsonl`；它不调模型、不改卡片、**不拦截 `memory_*` 写入**。

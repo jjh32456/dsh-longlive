@@ -104,10 +104,10 @@ const planPath = resolveDefaultPlanPath({
   planPath: typeof args.plan === 'string' ? args.plan : null,
 });
 
-// 1.8.12 隐私修复：npm 包不再随附 lifecycle-plan.json（逐字含真实记忆内容）。
+// 1.8.13 隐私修复：npm 包不再随附 lifecycle-plan.json（逐字含真实记忆内容）。
 // plan/dry-run/apply 在找不到计划时给出明确指引，而不是抽象 E_PLAN_MISSING。
 if ((mode === 'plan' || mode === 'dry-run' || mode === 'apply') && !fs.existsSync(planPath)) {
-  fail('E_PLAN_MISSING', `lifecycle 迁移映射不在 npm 包内（1.8.12 起）：${planPath}。`
+  fail('E_PLAN_MISSING', `lifecycle 迁移映射不在 npm 包内（1.8.13 起）：${planPath}。`
     + '请用 --plan 指定仓库内 src/memory/lifecycle-plan.json，或把计划放到 <memoryRoot>/.longlive/lifecycle-plan.json。', {
     planPath,
     memoryRoot: root,

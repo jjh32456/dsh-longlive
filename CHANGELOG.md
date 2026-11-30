@@ -2,9 +2,39 @@
 
 > 本文件只保留用户可读的功能与修复摘要；内部开发日志单独保存，不随发布包分发。
 
-## 1.8.12 — 2026-11-27
+
+## 2.0.0 — 2026-11-29
+
+> 本版是「硬门 + 记忆治理」大版本，配置与状态文件有 breaking 变更（**10 条**：B1–B9 接口/默认值变更 + B10 12 组能力键与新增状态文件；逐条定义见冻结计划 §4/§11）。升级前先按 [docs/ROLLBACK-MATRIX.md](docs/ROLLBACK-MATRIX.md) 建回滚点；回滚=停写 + 整文件还原 + sha 回读（不是 git reset）。
+
+**实测计数（2026-11-29 打包实测；复算命令与输出见 [docs/CLAIMS-EVIDENCE.md](docs/CLAIMS-EVIDENCE.md)，均为实测，不是预测值）**
+
+- 工具：**27** 个 longlive 工具 + 面板侧 **7** 个 `router_*` 工具 = **34**。
+- 发布 payload：**330** 个文件（`node scripts/pack.mjs` 写出的 `build-info.json` 里 `fileCount=330`）。
+- 改点口径：**32** 必改（28 既有文件 + 4 扩展）、新增代码 **16**、文件级 **22**（16 代码 + 6 文档）、动作 **48**（32+16）、窗口 **4**（W1 召回/硬门、W2 前瞻/反馈、W3 归档/程序候选、W4 体检/唤醒）。
+- 召回门预算上限：**2,000** 字符（默认值；配置值被夹取到 200..2000）。
+- 可选面板：`@jjh32456/dsh-longlive-panel@2.0.0`（独立包，核心 peer 区间 `^2.0.0`；面板侧 `ROUTES` 16 条、21 个页签、`PANEL_API_VERSION=3`、18 个受控动作）。
+
+**新增能力（12 条，D12–D23）**：工作帧扩展、遗忘建议 v2、冲突候选、前瞻记忆、指令加权、复习、程序候选、冷档归档、召回反馈、记忆体检、claim guard、唤醒桥。逐条规则与边界见 [docs/FEATURES.md](docs/FEATURES.md)。
+
+**硬门与状态目录**：新增 `.longlive/hardgate/`：`gate-log.jsonl`（链式 sha + head）、`land-log.jsonl`、`last-run.json`、`conflict-candidates.jsonl`、`procedure-candidates.jsonl`、`forget-suggestions.jsonl`、`auto-authz.jsonl`、`health-YYYY-MM-DD.json`。门 decision 闭枚举：`ok / zero-hit / disabled / fail / warn / skip`。
+
+**记忆体检（D21）**：`src/memory/memory-health.mjs` 是唯一 health 生产者：写 `<memoryRoot>/.longlive/hardgate/health-YYYY-MM-DD.json`（schema `hardgate-health/v1`；九组 counts `write/inject/skip/zeroHit/distill/candidates/historical/budget/errors` + `review/forget/sources/errorCodes`）；同日重算覆盖（tmp→fsync→rename）、单文件 ≤64 KiB、留 90 个日文件、拒 symlink、坏 JSON 不归零；失败只写 health 文件的 `errorCodes`（`E_HEALTH_WRITE_FAILED` / `E_HEALTH_READ_FAILED`）+ stderr，不写门事件。调度注册（D21 已接线）：`registerFeatures` 在 memoryV2 打开且有 `memoryRoot` 时注册每日体检 job（启动后轻量跑一次 + 每日本地午夜一次；同日重入跳过；`ctx.effect` 释放）；失败只落 health 文件 `errorCodes` + stderr，不写门事件。
+
+
+
+**配置新增（profile 与包内模板两处，改完需重启宿主生效）**：`recall`（links、archiveFailOpen）、`identityCard`（maxChars 2233 / recentBudgetChars 1161 / handoffSummary）、`hardgate.catchup` 4 键（periodHours/startupDelayMs/timeoutMs/maxAttempts）、`hardgate.conflicts` 7 键。`archiveRoot`/`archiveStatePath` 是本机路径，不写进包内模板。回滚=删块或还原原文件（见 [docs/ROLLBACK-MATRIX.md](docs/ROLLBACK-MATRIX.md)）。
+
+### 计数口径：22 为 1.8.x 历史口径，2.0.0 起 34；README 旧章节保留并标注历史
+
+- **决定**：`README.md` 旧章节里的 **22 个工具**（「读完你会得到什么」1 处、「装完你会看到什么」与 Router 1.1 说明 4 处）**保留不改**；在 README 文首保留计数口径注记，指明旧章节为 1.8.x 历史口径、2.0.0 实测计数见 2.0.0 段（**27 个 longlive 工具 + 7 个面板 `router_*` 工具 = 34**）。
+- **复算**：`node -e "import('./src/tools.js').then(m=>console.log(m.TOOLS.length))"` → 27；`node scripts/pack.mjs` → `fileCount=330`。
+
+## 1.8.13 — 2026-11-27
 
 **包名变更（2026-11-27）**：npm 包名由 `@jjh32456/dsh-longlive` 改为 `@jjh32456/longlive`；旧包已整包删除，旧版本号不可再复用；本版为新包首版。安装名、doctor 路径、profile 配置键（`@jjh32456/longlive#session-longlive`）随之变化。
+
+**1.8.12 未公开发布**：首次以新名发布时 npm 将其转为 staged 并占用 1.8.12 版本号（无法再直接发布），故本版改发 1.8.13；除版本号/文档锚点外内容与 1.8.12 相同。
 
 **发布包修复：安装包内可直接运行验收脚本；真根已迁移时验收显式拒绝。**
 
@@ -202,4 +232,4 @@
 - D5：recall-log 增加 trigger/estimatedTokens/budgetUsed/injectedCount，仅前向仪表。
 - 版本面/隐私文档/门禁统一到 1.8.2；AutoCard 冷归档说明见 docs/PRIVACY.md。
 
-> 更早版本历史已移入 CHANGELOG-INTERNAL.md（不随发布包分发）；用户可读的发布摘要以本文件 1.8.3 为当前版本。
+> 更早版本历史已在内部变更日志中归档（不随发布包分发）；用户可读的发布摘要以本文件 1.8.3 为当前版本。

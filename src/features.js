@@ -49,6 +49,8 @@ import { apply as applyAutoRecall } from './recall/index.js';
 import { startPrestepPhase } from './metrics/prestep-latency.mjs';
 import { createBus, normalizeSessionId, shouldAckOnTurnEnd } from './bus/bus.mjs';
 import { createMaintenanceScheduler } from './memory/maintenance.js';
+import { registerDailyHealth } from './memory/memory-health.mjs';
+import { registerHardgateWake } from './memory/wake-bridge.mjs';
 import { registerRetention, retentionHealth } from './retention/index.js';
 import { normalizeActivityConfig, registerActivityStream } from './activity/index.js';
 import { registerRole } from './role/index.js';
@@ -67,7 +69,15 @@ import {
 
 export const FEATURE_DEFAULTS = Object.freeze({
   autoRecall: Object.freeze({ enabled: true, topK: 3, budgetTokens: 2000, everyNTurns: 6 }),
-  identityCard: Object.freeze({ enabled: true, path: '<memoryRoot>/STATE.md', maxChars: 800 }),
+  identityCard: Object.freeze({
+    enabled: true,
+    path: '<memoryRoot>/STATE.md',
+    maxChars: 2233,
+    recentBudgetChars: 1161,
+    // M04（DESIGN §8 C / G-D7）：开机卡承接 handoff 摘要；handoff 退役前由 identityCard
+    // 承接，显式 false 时开机卡不注入交接节（HANDOVER_SUMMARY_DISABLED）。
+    handoffSummary: true,
+  }),
   presenceBus: Object.freeze({ enabled: true, pollMs: 3000 }),
   sharedBrain: Object.freeze({
     // 1.8.8 M3: 24h live window (time first, row guard second) + recap budget.
@@ -91,6 +101,10 @@ export const FEATURE_DEFAULTS = Object.freeze({
   // 02-handoff: default OFF (hard constraint ① — 1.8.3 behaviour is unchanged
   // unless the profile config row opts in with `handoff.enabled: true`).
   handoff: Object.freeze({ enabled: false, dryRun: false }),
+  // H 批 hardgate 唤醒桥（N15）：默认 OFF。这里只放「文档占位」，真正的 6 键归一化/
+  // 钳制在 src/memory/wake-bridge.mjs 的 normalizeWakeConfig（raw passthrough，与
+  // proactive/handoff 同法，不加 schemastery 节点——config schema 153 节点锁不变）。
+  hardgate: Object.freeze({ wake: Object.freeze({ enabled: false }) }),
 });
 
 function clampInt(value, fallback, min, max) {
@@ -119,8 +133,16 @@ export function normalizeFeatureConfig(config = {}) {
     ? value.autoMaintenance
     : {};
   const handoff = value.handoff && typeof value.handoff === 'object' ? value.handoff : {};
+  // H 批 hardgate 唤醒桥（N15）：只读 raw `config.hardgate?.wake`，raw 透传给
+  // wake-bridge（同 F 批 archiveRoot 三键做法：这里不归一化、不加 schemastery 节点，
+  // config schema 153 节点锁不变；6/12 键默认值与钳制仍在
+  // wake-bridge.normalizeWakeConfig，注册 registerHardgateWake 时执行）。
+  const hardgate = value.hardgate && typeof value.hardgate === 'object' ? value.hardgate : {};
+  const wake = hardgate.wake && typeof hardgate.wake === 'object' && !Array.isArray(hardgate.wake)
+    ? hardgate.wake
+    : null;
 
-  return {
+  const normalized = {
     autoRecall: {
       enabled: bool(auto.enabled),
       topK: clampInt(auto.topK, FEATURE_DEFAULTS.autoRecall.topK, 1, 10),
@@ -133,6 +155,13 @@ export function normalizeFeatureConfig(config = {}) {
       enabled: bool(identity.enabled),
       path: text(identity.path) ?? FEATURE_DEFAULTS.identityCard.path,
       maxChars: clampInt(identity.maxChars, FEATURE_DEFAULTS.identityCard.maxChars, 120, 4000),
+      recentBudgetChars: clampInt(
+        identity.recentBudgetChars,
+        FEATURE_DEFAULTS.identityCard.recentBudgetChars,
+        120,
+        4000,
+      ),
+      handoffSummary: bool(identity.handoffSummary),
       createUserMessage: typeof identity.createUserMessage === 'function' ? identity.createUserMessage : undefined,
     },
     presenceBus: {
@@ -159,6 +188,11 @@ export function normalizeFeatureConfig(config = {}) {
     // Optional block, additive only: absent → default OFF (zero hooks, zero IO).
     handoff: normalizeHandoffConfig(handoff),
   };
+  // H 批 hardgate 唤醒桥（N15，spec §5.5:314）：只有 raw config 带 `hardgate.wake`
+  // 时才追加该键（值/键原样透传，浅拷贝防外部改写）；不带该键时输出仍是上面那 6 键，
+  // 既有 defaults 快照（feature-flags deepEqual）逐字节不变。
+  if (wake) normalized.hardgate = { wake: { ...wake } };
+  return normalized;
 }
 
 /** Resolve `<memoryRoot>/STATE.md` and prove it stays inside the memory root. */
@@ -278,6 +312,8 @@ function registerIdentityCard(ctx, cfg, memoryRoot, warn) {
           memoryRoot: memoryRoot ?? undefined,
           statePath: cardPath ?? undefined,
           maxChars: cfg.maxChars,
+          recentBudgetChars: cfg.recentBudgetChars,
+          handoffSummary: cfg.handoffSummary,
         });
         state.card = typeof card?.text === 'string' ? card.text : '';
       } catch (error) {
@@ -755,9 +791,12 @@ export function registerFeatures(ctx, config = {}, options = {}) {
     }
   }
 
-  if (cfg.autoRecall.enabled) {
+  // M04：硬门 handler 恒注册（kill switch 也是注册态）。
+  // autoRecall.enabled=false 不再「不挂钩子」——apply() 里 handler 恒挂，交给 brain 走
+  // killswitch 分支：注入「硬门已被关闭（配置）」告警块 + gate-log decision=disabled。
+  {
     const recallConfig = {
-      autoRecall: true,
+      autoRecall: cfg.autoRecall.enabled !== false,
       maxItems: cfg.autoRecall.topK,
       budget: cfg.autoRecall.budgetTokens,
       everyNTurns: cfg.autoRecall.everyNTurns,
@@ -781,8 +820,23 @@ export function registerFeatures(ctx, config = {}, options = {}) {
     if (rawAutoRecall.privacyPolicy !== undefined) recallConfig.privacyPolicy = rawAutoRecall.privacyPolicy;
     const rawRecallLinks = config.recall && typeof config.recall === 'object' ? config.recall.links : null;
     if (rawRecallLinks && typeof rawRecallLinks === 'object') recallConfig.links = rawRecallLinks;
+    // 2.0.0 W3b（M31/M32）：冷档三键同走 raw 透传——archiveRoot / archiveStatePath /
+    // archiveFailOpen 只影响 recall 的归档兜底，不属于 normalizeFeatureConfig 的三块开关
+    // （feature-flags 的既有 deepEqual 锁死了那个输出形状；153 节点锁保持不变），
+    // recall 也不为它们声明 schemastery 节点。
+    const rawRecall = config.recall && typeof config.recall === 'object' ? config.recall : {};
+    if (typeof rawRecall.archiveRoot === 'string' && rawRecall.archiveRoot.trim() !== '') {
+      recallConfig.archiveRoot = rawRecall.archiveRoot;
+    }
+    if (typeof rawRecall.archiveStatePath === 'string' && rawRecall.archiveStatePath.trim() !== '') {
+      recallConfig.archiveStatePath = rawRecall.archiveStatePath;
+    }
+    if (rawRecall.archiveFailOpen !== undefined) recallConfig.archiveFailOpen = rawRecall.archiveFailOpen;
     applyAutoRecall(ctx, recallConfig);
-    enabled.push('autoRecall');
+    // The hardgate handler is always registered (kill switch is decided inside
+    // src/recall/index.js), but a killed recall is NOT an opt-in feature: the
+    // activation list and the startup log line stay byte-identical for flags-off.
+    if (cfg.autoRecall.enabled !== false) enabled.push('autoRecall');
   }
 
   if (cfg.presenceBus.enabled) {
@@ -816,6 +870,14 @@ export function registerFeatures(ctx, config = {}, options = {}) {
       warn('[longlive] autoMaintenance 已开启但没有可解析的 memoryRoot — 已跳过');
     } else {
       try {
+        // 2.0.0 W3b（⑧）：每日维护/启动探针要拿冷档根与 state 路径，同样走 raw 透传。
+        const rawRecallArchive = config.recall && typeof config.recall === 'object' ? config.recall : {};
+        const archiveRootRaw = typeof rawRecallArchive.archiveRoot === 'string' && rawRecallArchive.archiveRoot.trim() !== ''
+          ? rawRecallArchive.archiveRoot
+          : null;
+        const archiveStatePathRaw = typeof rawRecallArchive.archiveStatePath === 'string' && rawRecallArchive.archiveStatePath.trim() !== ''
+          ? rawRecallArchive.archiveStatePath
+          : null;
         const scheduler = createMaintenanceScheduler({
           memoryRoot,
           config: {
@@ -823,6 +885,9 @@ export function registerFeatures(ctx, config = {}, options = {}) {
             // Host-injected session root; never derive it from an implicit
             // memory root or the current machine's home.
             sessionsRoot: options.sessionsRoot ?? null,
+            // 冷档探针槽（archive-state 写入方）的输入；未配置则为 null → 槽 not_run。
+            archiveRoot: archiveRootRaw,
+            archiveStatePath: archiveStatePathRaw,
           },
           // Test seam only (CONFIG.md lists `now` as internal); never a
           // deployment-facing setting.
@@ -846,6 +911,33 @@ export function registerFeatures(ctx, config = {}, options = {}) {
       } catch (error) {
         warn(`[longlive] autoMaintenance 启动失败（${error?.code ?? error?.message ?? error}）— 已跳过`);
       }
+    }
+  }
+
+  // D21（§14 接线）：记忆体检每日 job —— 与 memory vault（memoryV2）同一个开关，
+  // 还要有 memoryRoot；单 timer（启动后轻量跑一次，此后每日本地午夜一次，同日重入跳过），
+  // 由 ctx.effect 释放；失败只落 health 文件 errorCodes + stderr，不写 gate 事件、不抛。
+  if (memoryV2On && memoryRoot) {
+    try {
+      const healthJob = registerDailyHealth({
+        memoryRoot,
+        now: config.now,
+        timers: config.timers,
+        logger: warn,
+      });
+      if (healthJob.enabled) {
+        healthJob.start();
+        if (typeof ctx.effect === 'function') {
+          try {
+            ctx.effect(() => () => healthJob.stop(), 'longlive.memory-health');
+          } catch {
+            /* a fake/simple ctx may not support effect; the timer still runs */
+          }
+        }
+        enabled.push('memoryHealth');
+      }
+    } catch (error) {
+      warn(`[longlive] memory-health 启动失败（${error?.code ?? error?.message ?? error}）— 已跳过`);
     }
   }
 
@@ -905,6 +997,37 @@ export function registerFeatures(ctx, config = {}, options = {}) {
       warn(`[longlive] role 装配失败（${error?.code ?? error?.message ?? error}）— 已跳过`);
     }
   }
+  // H 批 hardgate 唤醒桥（N15）：常驻钩子插在 role kernel 之后、内建 working-frame 注入之后
+  // （pre-step {prepend:false}）。它是「后台会话工厂」而不是审查器：能力探测（auto preset +
+  // 0.2.3-alpha.2）失败一律 fail-closed（0 会话 0 重试），只写 gate-log/panel 让人能看见。
+  // daily 对账 timer 由 wake-bridge 自己按 nextLocalMidnight 调度，独立于 autoMaintenance。
+  if (memoryRoot && config?.hardgate && typeof config.hardgate === 'object' && config.hardgate.wake && typeof config.hardgate.wake === 'object') {
+    try {
+      const wakeHandle = registerHardgateWake(ctx, config.hardgate.wake, {
+        memoryRoot,
+        now: typeof config.now === 'function' ? config.now : undefined,
+        timers: config.timers,
+        env: process.env,
+        warn,
+        installToolPolicy: typeof config.hardgateWakeInstallToolPolicy === 'function' ? config.hardgateWakeInstallToolPolicy : undefined,
+      });
+      if (wakeHandle && typeof wakeHandle.dispose === 'function') {
+        try {
+          ctx.effect(() => () => wakeHandle.dispose(), 'longlive.hardgate-wake');
+        } catch {
+          /* a fake/simple ctx may not support effect; the handle still disposes on demand */
+        }
+      }
+      if (wakeHandle?.enabled) enabled.push('hardgate.wake');
+      else if (wakeHandle?.registered === true) {
+        // 钩子已装但能力暂缺：可见 warning，不在下一轮静默重试（drain 自带 enabled 门）。
+        warn(`[longlive] hardgate.wake 未启用（${wakeHandle.code ?? 'capability-missing'}: ${wakeHandle.detail?.reason ?? 'unknown'}）— fail-closed`);
+      }
+    } catch (error) {
+      warn(`[longlive] hardgate.wake 装配失败（${error?.code ?? error?.message ?? error}）— 已跳过`);
+    }
+  }
+
   if (enabled.length > 0 && logger && typeof logger.info === 'function') {
     logger.info(`[longlive] opt-in features: ${enabled.join(', ')}`);
   }

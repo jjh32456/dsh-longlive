@@ -15,9 +15,11 @@ import path from 'node:path';
 
 import { appendAuditRecord, resolveAuditKey, verifyAuditChain } from './audit-records.js';
 import { memoryForget, DECAY_RULES } from './forget.js';
+import { daysBetween, dayString, isDayString, parseFrontmatter } from './frontmatter.js';
 import { memoryError, memoryRootFromConfig, relativePath, resolveInside } from './paths.js';
 import { isProtectedPath } from './retention.js';
 import { readCardAnchors } from './card-anchors.js';
+import { appendGateLog } from '../recall/gate-log.mjs';
 import {
   appendAudit, ensureDir, epochsDir, sha256File, tombstonesPath, writeFileAtomic,
 } from './state.js';
@@ -37,9 +39,277 @@ export function isPureNoisePath(relPath) {
   return PURE_NOISE_PATTERNS.some((pattern) => pattern.test(rel));
 }
 
-/** Read-only proposal (delegates to forget.js dry-run). */
+/**
+ * 选择性遗忘评分（D13 唯一公式源）：score = salience*2 + strength + 30/(30+ageDays)。
+ *
+ * 原始分、全程不四舍五入；参数缺失/非法返回 null（绝不返回 0 冒充有效分）。
+ * 阈值 7.50 的比较一律用本函数原始返回值，展示层才允许 toFixed(2)。
+ */
+export function score({ salience, strength, ageDays } = {}) {
+  const s = Number(salience);
+  const t = Number(strength);
+  const a = Number(ageDays);
+  if (!Number.isFinite(s) || !Number.isFinite(t) || !Number.isFinite(a) || a < 0) return null;
+  return s * 2 + t + 30 / (30 + a);
+}
+
+/** 计划 §4② 术语里的别名；两个名字指向同一实现。 */
+export const forgetScore = score;
+
+export const FORGET_SUGGESTIONS_REL = '.longlive/hardgate/forget-suggestions.jsonl';
+export const FORGET_SUGGESTIONS_SCHEMA = 'hardgate-forget-suggestions/v1';
+export const SCORE_THRESHOLD = 7.5;
+export const SUGGESTION_MAX_ITEMS = 200;
+export const SUGGESTION_RETENTION_DAYS = 90;
+export const SUGGESTION_AGE_DAYS_MIN = 30;
+export const SUGGESTION_SALIENCE_BELOW = 4;
+export const SUGGESTION_GATE_EVENT = 'hg.d13.fail';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function gateFail(root, code, message, extra = {}) {
+  try {
+    appendGateLog(root, {
+      gate: SUGGESTION_GATE_EVENT,
+      decision: 'fail',
+      reason: code,
+      evidence: [String(message), ...(Array.isArray(extra.evidence) ? extra.evidence : [])],
+    });
+  } catch {
+    // 门日志本身失败不能再把主流程拖垮；返回码仍是 fail-closed。
+  }
+}
+
+function suggestionFilePath(root) {
+  return path.join(root, FORGET_SUGGESTIONS_REL);
+}
+
+function readSuggestionRows(root) {
+  let text = '';
+  try {
+    text = fs.readFileSync(suggestionFilePath(root), 'utf8');
+  } catch {
+    return [];
+  }
+  const rows = [];
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed === '') continue;
+    try {
+      const row = JSON.parse(trimmed);
+      if (row && typeof row.rel === 'string') rows.push(row);
+    } catch {
+      // 坏行丢弃，不当建议使用
+    }
+  }
+  return rows;
+}
+
+function pruneSuggestionRows(rows, atMs) {
+  const cutoff = atMs - SUGGESTION_RETENTION_DAYS * DAY_MS;
+  const kept = rows.filter((row) => {
+    const stamp = Date.parse(String(row.suggestedAt ?? ''));
+    return Number.isFinite(stamp) && stamp >= cutoff;
+  });
+  kept.sort((left, right) => {
+    const l = Date.parse(String(left.suggestedAt ?? '')) || 0;
+    const r = Date.parse(String(right.suggestedAt ?? '')) || 0;
+    if (l !== r) return l - r;
+    return String(left.rel).localeCompare(String(right.rel));
+  });
+  return kept.slice(-SUGGESTION_MAX_ITEMS);
+}
+
+function writeSuggestionRows(root, rows, at) {
+  const file = suggestionFilePath(root);
+  const pruned = pruneSuggestionRows(rows, at.getTime());
+  const content = pruned.map((row) => JSON.stringify(row)).join('\n') + (pruned.length > 0 ? '\n' : '');
+  ensureDir(root, path.dirname(file));
+  writeFileAtomic(root, file, content, { now: at });
+  return { rows: pruned, file, rel: FORGET_SUGGESTIONS_REL };
+}
+
+function listTopicCards(root) {
+  const topics = path.join(root, 'topics');
+  const found = [];
+  const walk = (dir) => {
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const abs = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === 'archive') continue;
+        walk(abs);
+        continue;
+      }
+      if (!entry.isFile() || !entry.name.endsWith('.md')) continue;
+      found.push(abs);
+    }
+  };
+  walk(topics);
+  found.sort((left, right) => left.localeCompare(right));
+  return found.map((abs) => ({ abs, rel: relativePath(root, abs).replace(/\\/g, '/') }));
+}
+
+function cardMeta(abs) {
+  const text = fs.readFileSync(abs, 'utf8');
+  const parsed = parseFrontmatter(text);
+  const fields = parsed.fields ?? {};
+  return {
+    fields,
+    status: typeof fields.status === 'string' ? fields.status : 'active',
+    salience: Number(fields.salience),
+    strength: Number(fields.strength),
+    lastUsed: fields.last_used,
+    missingMeta: !Number.isFinite(Number(fields.salience))
+      || !Number.isFinite(Number(fields.strength))
+      || !isDayString(fields.last_used),
+  };
+}
+
+/**
+ * 选择性遗忘建议（D13）。
+ *
+ * 计划 §4② 口径：autoApply:false（默认）——只写 forget-suggestions.jsonl
+ * （≤200 条 / 90 天），绝不自动标 historical；人工确认后只走既有 memory_forget。
+ * 显式传 autoApply:true 视为越权，fail-closed 抛 E_HG_D13_AUTOAPPLY_UNSUPPORTED。
+ *
+ * 判据：score<7.50（原始分不四舍五入）∧ salience<4 ∧ ageDays>30 ∧ 非 missing_meta；
+ * salience≥5（immune5）与 status=locked 永不进建议队列。
+ */
 export function proposeForget(args = {}, config = {}) {
-  return memoryForget({ ...args, confirm: undefined }, config);
+  const requestedAutoApply = args.autoApply !== undefined ? args.autoApply : config.autoApply;
+  if (requestedAutoApply !== undefined && requestedAutoApply !== false) {
+    let root = null;
+    try {
+      root = memoryRootFromConfig(config);
+    } catch {
+      root = null;
+    }
+    if (root) gateFail(root, 'E_HG_D13_AUTOAPPLY_UNSUPPORTED', '计划 §4② 只允许 autoApply:false');
+    throw memoryError(
+      'E_HG_D13_AUTOAPPLY_UNSUPPORTED',
+      '计划 v3.6.4 §4②：遗忘只写建议队列（autoApply:false），人工确认后才标 historical',
+    );
+  }
+
+  const base = memoryForget({ ...args, confirm: undefined, autoApply: undefined }, config);
+  const root = memoryRootFromConfig(config);
+  const at = config.now instanceof Date
+    ? config.now
+    : new Date(config.now ?? args.now ?? Date.now());
+  const todayDay = isDayString(config.today) ? config.today : dayString(at);
+
+  let cards;
+  try {
+    if (typeof args.path === 'string' && args.path.trim() !== '') {
+      const abs = resolveInside(root, args.path);
+      cards = [{ abs, rel: relativePath(root, abs).replace(/\\/g, '/') }];
+    } else {
+      cards = listTopicCards(root);
+    }
+  } catch (error) {
+    gateFail(root, 'E_HG_D13_SCAN_FAILED', String(error?.message ?? error));
+    throw memoryError('E_HG_D13_SCAN_FAILED', `扫描卡片失败：${error?.message ?? error}`);
+  }
+
+  let missingMeta = 0;
+  let immune = 0;
+  let skipped = 0;
+  const candidates = [];
+  for (const card of cards) {
+    let meta;
+    try {
+      meta = cardMeta(card.abs);
+    } catch {
+      missingMeta += 1;
+      continue;
+    }
+    if (meta.missingMeta) {
+      missingMeta += 1;
+      continue;
+    }
+    if (meta.status === 'locked' || meta.salience >= DECAY_RULES.immuneSalience) {
+      immune += 1;
+      continue;
+    }
+    const usedMs = Date.parse(String(meta.lastUsed));
+    if (!Number.isFinite(usedMs)) {
+      missingMeta += 1;
+      continue;
+    }
+    // 与夹具/计划同口径：ageDays 是到 now 的小数天（last_used 按 UTC 零点解析）。
+    const ageDays = Math.max(0, (at.getTime() - usedMs) / DAY_MS);
+    if (ageDays == null) {
+      missingMeta += 1;
+      continue;
+    }
+    const value = score({ salience: meta.salience, strength: meta.strength, ageDays });
+    if (value == null) {
+      missingMeta += 1;
+      continue;
+    }
+    if (!(value < SCORE_THRESHOLD && meta.salience < SUGGESTION_SALIENCE_BELOW && ageDays > SUGGESTION_AGE_DAYS_MIN)) {
+      skipped += 1;
+      continue;
+    }
+    candidates.push({
+      schema: FORGET_SUGGESTIONS_SCHEMA,
+      rel: card.rel,
+      score: value,
+      threshold: SCORE_THRESHOLD,
+      salience: meta.salience,
+      strength: meta.strength,
+      ageDays,
+      missing_meta: false,
+      suggestedAt: at.toISOString(),
+      status: 'open',
+      autoApplied: false,
+    });
+  }
+
+  let queue = null;
+  try {
+    const existing = readSuggestionRows(root);
+    const openRels = new Set(existing.filter((row) => row.status !== 'closed').map((row) => String(row.rel)));
+    const added = candidates.filter((row) => !openRels.has(row.rel));
+    if (added.length > 0) {
+      queue = writeSuggestionRows(root, [...existing, ...added], at);
+    } else if (existing.length > 0) {
+      queue = writeSuggestionRows(root, existing, at);
+    } else {
+      queue = { rows: [], file: suggestionFilePath(root), rel: FORGET_SUGGESTIONS_REL };
+    }
+  } catch (error) {
+    gateFail(root, 'E_HG_D13_SUGGEST_FAILED', String(error?.message ?? error));
+    throw memoryError('E_HG_D13_SUGGEST_FAILED', `写 forget-suggestions 失败：${error?.message ?? error}`);
+  }
+
+  return {
+    ...base,
+    autoApply: false,
+    scoreThreshold: SCORE_THRESHOLD,
+    scanned: cards.length,
+    missingMeta,
+    immune,
+    skipped,
+    suggestions: (queue?.rows ?? []).map((row) => row.rel),
+    queued: candidates.length,
+    suggestionsFile: FORGET_SUGGESTIONS_REL,
+    suggestionsRel: queue?.rel ?? FORGET_SUGGESTIONS_REL,
+  };
+}
+
+/** 只读：给面板/维护链查建议队列（含 90 天窗口裁剪口径）。 */
+export function readForgetSuggestions(config = {}) {
+  const root = memoryRootFromConfig(config);
+  const at = config.now instanceof Date ? config.now : new Date(config.now ?? Date.now());
+  const rows = pruneSuggestionRows(readSuggestionRows(root), at.getTime());
+  return { ok: true, schema: FORGET_SUGGESTIONS_SCHEMA, rows, file: FORGET_SUGGESTIONS_REL, count: rows.length };
 }
 
 function sha256Hex(text) {

@@ -32,6 +32,24 @@ import { buildEvidencePackage, writeEvidencePackage } from '../memory/evidence.j
 import { fastAnswerFromRecallItems } from '../memory/recall-v2.js';
 import { buildQueryText, chooseRecall, decideTrigger, estimateTokens, renderInjection } from './recall-core.mjs';
 import { buildRecallLogRecord } from './explain.mjs';
+// B3 C6：召回车道字符账（990 = 头 60 + 卡区 750 + 程序卡 120 + 当前线 60）。
+import {
+  applyRecallLaneBudget,
+  buildRecallLaneMetrics,
+  recallLaneCapChars,
+  resolveRecallInjectionDecision,
+} from './turn-budget-inject.mjs';
+// B3 九项预算接线（P1）：每轮注入前把各车道**实际文本**合成一条 ≤2,000 字符的预算块（C1/C2/C6），
+// 并把逐车道字符账写进 gate-log evidence；before 2.0.0 这些常量与组合器只在模块里、注入链没人调用。
+import {
+  TURN_BUDGET_LANE_ORDER,
+  assertTurnBudgetMessage,
+  charLength,
+  composeTurnBlocks,
+  estimateTurnTokens,
+  getTurnBudgetCap,
+} from '../memory/turn-budget.mjs';
+import { finishPendingInjection, recordPendingFailure, recordPendingResult, renderPendingBlock, runHardGate, selectProcedures } from './brain.mjs';
 import { createEmbeddingRuntime } from './embedding.mjs';
 import { privacyScan } from './privacy.mjs';
 // 1.8.8 M2：强制触发 / 链路直连 / 在线学习 / 归档兜底。
@@ -61,6 +79,11 @@ import {
   isRealUserMessage,
   mergeInjectionOrder,
 } from './inject-order.mjs';
+// 2.0.0 D22 防编（W4）：只读复用 answer/guard.js 的判定，pre-step 扫上一轮 assistant 文本，
+// 命中 requires-source 时生成 ≤50 字提醒块并写 hg.d22.fail；不阻断本轮召回/回答。
+import { applyClaimGuard } from '../answer/claim-guard.mjs';
+// 2.0.0 W3b（M32）：冷档不可用 + 有检索需求时写唯一一行 hg.d19.fail（A6 五码族，行内带 code）。
+import { appendGateLog } from './gate-log.mjs';
 import { appendFileSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { dshHome } from '../home.js';
@@ -165,9 +188,60 @@ function firstTextOf(data) {
   return typeof data?.text === 'string' ? data.text : null;
 }
 
+/**
+ * B3 九项预算接线（P1）：把本轮**实际要注入的文本**按 9 条车道合成一条 ≤2,000 字符的预算块。
+ *
+ * 数据源口径（只填真实文本，不伪造车道内容）：
+ *   - recall           ← 本轮召回块（applyRecallLaneBudget 之后，≤990）
+ *   - antiFabrication  ← 防编提示（claim-guard 命中才非空；≤47 时并入本块承载，过长仍走独立消息）
+ *   - working/prospective/review/conflict/activity/alert ← 由各自产生者提供（D12/D15/D17… 交付前如实为 0）
+ *   - margin           ← 预算保留（不塞文本；composeTurnBlocks 不参与拼装）
+ * 返回的 lanes 是 9 车道逐条字符账（0 也列出），evidence 进 gate-log evidence 供独立复算。
+ */
+function composeInjectionTurnBudget({ recallText, claimGuardText = '', laneTexts = {} } = {}) {
+  const claim = typeof claimGuardText === 'string' ? claimGuardText : '';
+  // 车道 cap 是 50；【防编】前缀占 3 字符，只有 ≤47 的提示才能整条并入而不被裁剪。
+  const antiFabricationText = claim !== '' && charLength(claim) <= 47 ? `【防编】${claim}` : '';
+  const blocks = [];
+  if (typeof recallText === 'string' && recallText !== '') blocks.push({ lane: 'recall', text: recallText });
+  if (antiFabricationText !== '') blocks.push({ lane: 'antiFabrication', text: antiFabricationText });
+  for (const lane of TURN_BUDGET_LANE_ORDER) {
+    const text = laneTexts?.[lane];
+    const measured = lane !== 'recall' && lane !== 'antiFabrication' && lane !== 'margin'
+      && typeof text === 'string' && text !== '';
+    if (measured) blocks.push({ lane, text });
+  }
+  const composed = composeTurnBlocks(blocks);
+  // C2：整块 ≤2,000 字符；超了显式抛 E_HG_TURN_BUDGET_OVERFLOW，不静默吞掉整块。
+  assertTurnBudgetMessage(composed);
+  const lanes = {};
+  for (const lane of TURN_BUDGET_LANE_ORDER) {
+    const part = composed.parts.find((entry) => entry.lane === lane);
+    lanes[lane] = {
+      chars: part?.chars ?? 0,
+      cap: getTurnBudgetCap(lane),
+      rendered: part !== undefined,
+    };
+  }
+  const evidence = `budget=${composed.usedChars}/${composed.totalChars}`
+    + ` lanes=${TURN_BUDGET_LANE_ORDER.map((lane) => `${lane}:${lanes[lane].chars}`).join(',')}`;
+  return {
+    schema: 'turn-budget/v1',
+    text: composed.text,
+    lanes,
+    composed,
+    claimGuardFolded: antiFabricationText !== '',
+    usedChars: composed.usedChars,
+    totalChars: composed.totalChars,
+    trimmedLanes: composed.trimmedLanes,
+    evidence,
+  };
+}
+
 export function apply(ctx, config = {}) {
   const cfg = normalize(config);
-  if (cfg.autoRecall === false) return; // ← 总开关：autoRecall:false 时不注册任何钩子
+  // 2.0.0 硬门（M01/M04）：handler 恒注册；autoRecall:false 不再「不挂钩子」，
+  // 而是走 killswitch 分支注入「硬门已被关闭（配置）」告警块并记 gate-log。
 
   const warn = (...a) => {
     if (cfg.log && ctx?.logger?.warn) ctx.logger.warn('[auto-recall]', ...a);
@@ -202,6 +276,9 @@ export function apply(ctx, config = {}) {
         // 是否真的注入了要看 injected / outcome，不看 why。
         query: explain.query ?? '',
         elapsedMs: explain.elapsedMs ?? null,
+        // B3 C5：注入块的实际字符/估算 token（字符车道口径，1 token ≈ 2 字符）。
+        injectedChars: explain.injectedChars ?? null,
+        injectedTokens: explain.injectedTokens ?? null,
         forced: explain.forced === true,
         why: explain.why ?? (explain.forced === true ? 'user-task' : null),
         trigger: explain.trigger ?? (explain.forced === true ? 'forced' : null),
@@ -358,12 +435,61 @@ export function apply(ctx, config = {}) {
     const decision = await next(); // waterfall：先让下游决定
     if (!decision || decision.kind === 'reject') return decision;
     if (Number(payload?.step) !== 1) return decision;
-    if (cfg.skipSubagents && isSubagent(payload)) return decision;
 
     const key = sessionKey(payload?.agent);
     const st = stateFor(key);
     const messages = Array.isArray(decision.messages) ? decision.messages : [];
     const turn = Number.isFinite(Number(payload?.turn)) ? Number(payload.turn) : st.turn + 1;
+    // 2.0.0 硬门（M01/M04）：step1 一律先过度单一入口（brain），四类 skip 与
+    // 命中/零命中/killswitch 都由它写 gate-log。新路径未绿之前旧链保留在下面
+    // （双路由）：只有 brain 明确不接管（handled=false）才继续走旧逻辑。
+    // B3 C1/C6：每轮统一预算 2,000 字符；召回车道 ≤990 字符。硬门块（brain 的
+    // capBlock）也压到同一车道，避免旧 token 口径与字符口径混用。
+    const recallLaneChars = Math.max(200, Math.min(recallLaneCapChars(), Number(cfg.budget) || recallLaneCapChars()));
+    const hardgateCfg = { ...cfg, budget: recallLaneChars };
+    const hardgate = await runHardGate({ payload, cfg: hardgateCfg, decision, getCreateUserMessage, warn, startedAt: started });
+    if (hardgate?.handled) return hardgate.decision;
+    // 2.0.0 D22 防编（W4）：扫上一轮 assistant 文本（decision.messages 里最后一条
+    // assistant），命中 requires-source 时生成 ≤50 字提醒块并写 hg.d22.fail；异常一律
+    // 吞掉（warn），绝不阻断本轮召回；硬门 handled 早返回路径不重复扫（R6 GAP）。
+    let claimGuard = null;
+    try {
+      const prevAssistant = [...messages].reverse().find((m) => (m?.kind === 'assistant' || m?.role === 'assistant') && !isRealUserMessage(m));
+      const prevText = prevAssistant ? (firstTextOf(prevAssistant) ?? '') : '';
+      if (prevText !== '') {
+        claimGuard = await applyClaimGuard({
+          memoryRoot: cfg.memoryRoot,
+          sessionId: payload?.agent?.session?.id ?? key,
+          turn: Math.max(0, turn - 1),
+          text: prevText,
+          warn,
+        });
+      }
+    } catch (error) {
+      warn('CLAIM_GUARD_FAILED', error?.code ?? error?.message ?? error);
+    }
+    // 把防编提醒块追加到最终 decision.messages；无提醒/无工厂/异常一律原样返回。
+    // composed=true 表示防编提示已并入 B3 九项预算块（同一注入消息），不再单独追加第二条。
+    const attachClaimGuard = async (value, { composed = false } = {}) => {
+      if (composed) return value;
+      if (!claimGuard || claimGuard.ok !== true || typeof claimGuard.injectText !== 'string' || claimGuard.injectText === '') return value;
+      try {
+        const claimFactory = await getCreateUserMessage();
+        if (!claimFactory) return value;
+        const claimMessage = assertInjectionMessage(claimFactory({
+          content: [{ type: 'text', text: `【防编】${claimGuard.injectText}` }],
+          source: injectionSource(),
+        }));
+        return { ...value, messages: mergeInjectionOrder(Array.isArray(value?.messages) ? value.messages : messages, claimMessage) };
+      } catch (error) {
+        warn('CLAIM_GUARD_INJECT_FAILED', error?.code ?? error?.message ?? error);
+        return value;
+      }
+    };
+    // brain 不接管时只产出一个 pending 描述；legacy 生产链继续跑（embedding/实体
+    // 扩展/证据包/audit/recall-log 的写入都保留），尾端再用 brain 渲染的新块替换
+    // 注入文本，并补写唯一一行 gate-log（recallId 三写：recall-log/evidence/gate-log）。
+    const hardgatePending = hardgate?.pending ?? null;
     // 1.8.8 M2：触发判据用「本轮最后一条真实用户消息」。取最后一条而不是字面
     // messages.at(-1)，因为 identity-router 的开机卡会插在第一条真实 user 之后，
     // 首轮末尾可能是【开机卡】而不是用户的话；isRealUserMessage 已排除注入形态。
@@ -498,12 +624,27 @@ export function apply(ctx, config = {}) {
           options: { everyNTurns: cfg.everyNTurns },
         });
       }
+      // 2.0.0 硬门（M01）：step1 的真实用户轮一律硬召回——不看 quiet/everyNTurns，
+      // 也不因纯应答退让；gate-log 的判定行由尾端 brain 补写（每轮恰好一行）。
+      if (hardgatePending) {
+        forced = true;
+        st.forcedTurn = turn;
+        gate = { recall: true, why: 'hard', everyNTurns: cfg.everyNTurns };
+      }
       gateInfo = gate;
+      // B3 C3：每个真实用户轮都必须注入。触发判据只决定「为什么召回」，不再允许
+      // gate.recall=false 写 gate-skip 后早返回——这里把任何非召回判决升为召回
+      // （why 保留原触发原因，面板仍能区分 quiet / every-n-turns / same-as-last）。
       if (!gate.recall) {
-        notePrestepDegrade(key, turn, { kind: 'gate-skip', phase: 'recall', detail: gate.why });
-        logRecall(key, turn, null, { gate, everyNTurns: cfg.everyNTurns, forced, query: lastUserText, elapsedMs: Date.now() - started });
-        observe({ key, turn, why: gate.why, queryChars: queryText.length, tokens: 0, ms: Date.now() - started, forced });
-        return attachShared(decision);
+        notePrestepDegrade(key, turn, { kind: 'gate-forced', phase: 'recall', detail: gate.why });
+        forced = true;
+        gate = {
+          ...gate,
+          recall: true,
+          why: typeof gate.why === 'string' && gate.why !== '' ? gate.why : 'forced',
+          everyNTurns: cfg.everyNTurns,
+        };
+        gateInfo = gate;
       }
 
       const loaded = getCards();
@@ -833,7 +974,11 @@ export function apply(ctx, config = {}) {
         });
       } catch { /* recall auditing must never block injection */ }
       // 1.8.8 M2 归档兜底：常规召回 + 链路命中合计为 0 时，才去历史会话归档里找线索。
-      // 模块不存在 / 调用失败 → archiveUnavailable:true（静默回落，不算成功、不假报命中）。
+      // 2.0.0 W3b（M32）：冷档 fail-closed 门——显式 archiveRoot/archiveStatePath raw 透传，
+      // offline/坏 state → throw E_HG_ARCHIVE_OFFLINE；manifest schema/index 不符 →
+      // throw E_HG_ARCHIVE_MIGRATE_MISMATCH；READONLY/LOW_SPACE/WRONG_VOLUME 只降级不抛。
+      // 抛错时：archiveUnavailable:true + notePrestepDegrade + 唯一一行 hg.d19.fail gate event，
+      // 不注入卡正文（正文外只留一行 A6 告警给 logRecall/observe）。
       const linkStat = {
         enabled: cfg.links.enabled === true,
         matchedTerms: Array.isArray(linkResolution.matchedTerms) ? linkResolution.matchedTerms : [],
@@ -842,12 +987,16 @@ export function apply(ctx, config = {}) {
       };
       let archiveUnavailable = false;
       let archiveBlock = null;
+      let archiveCode = null;
       if (result.items.length === 0) {
         try {
           const archive = await searchArchiveFallback({
             memoryRoot: cfg.memoryRoot,
             queryText: lastUserText || queryText,
             limit: ARCHIVE_DEFAULTS.limit,
+            archiveRoot: cfg.archiveRoot ?? '',
+            archiveStatePath: cfg.archiveStatePath ?? '',
+            failOpen: cfg.archiveFailOpen === true,
           });
           if (archive.ok === true) {
             archiveBlock = renderArchiveBlock(archive.items, {
@@ -856,10 +1005,30 @@ export function apply(ctx, config = {}) {
             });
           } else {
             archiveUnavailable = true;
+            archiveCode = archive.code ?? null;
           }
         } catch (error) {
           archiveUnavailable = true;
-          warn('ARCHIVE_FALLBACK_FAILED', error?.code ?? error?.message ?? error);
+          archiveCode = typeof error?.code === 'string' && error.code !== '' ? error.code : 'E_HG_ARCHIVE_OFFLINE';
+          notePrestepDegrade(key, turn, {
+            kind: 'archive-unavailable',
+            phase: 'recall',
+            detail: `${archiveCode}:${error?.reason ?? ''}`,
+          });
+          try {
+            appendGateLog(cfg.memoryRoot, {
+              sessionId: key,
+              turn,
+              gate: 'hg.d19.fail',
+              decision: 'fail',
+              reason: archiveCode,
+              evidence: [String(error?.reason ?? ''), String(error?.manifestSha ?? '')],
+              code: archiveCode,
+            });
+          } catch (gateError) {
+            warn('ARCHIVE_GATE_EVENT_FAILED', gateError?.code ?? gateError?.message ?? gateError);
+          }
+          warn('ARCHIVE_UNAVAILABLE', `${archiveCode}${error?.reason ? `:${error.reason}` : ''}`);
         }
       }
       const archiveItems = archiveBlock && archiveBlock.items.length > 0 ? archiveBlock.items : [];
@@ -867,6 +1036,48 @@ export function apply(ctx, config = {}) {
         notePrestepDegrade(key, turn, { kind: 'zero-hit', phase: 'recall', detail: `eligible=${result.hits.eligible}` });
         st.lastQuery = queryText;
         st.compacted = false;
+        // 2.0.0 硬门零命中：先渲染零命中兜底块（recallId 头 + 记忆里没有命中卡 +
+        // scanned/dropped_by/zero-hit=1）。B3 C6 让它也走 990 字车道，度量同时进
+        // recall-log（C5）与 gate-log（C4）。
+        let zeroRendered = null;
+        let zeroLane = null;
+        let zeroProcedures = 0;
+        if (hardgatePending) {
+          let procedures = [];
+          try {
+            procedures = selectProcedures(cfg.memoryRoot, lastUserText || queryText, 2);
+          } catch (error) {
+            warn('HARDGATE_PROCEDURES_FAILED', error?.code ?? error?.message ?? error);
+          }
+          zeroProcedures = procedures.length;
+          zeroRendered = renderPendingBlock({
+            pending: hardgatePending,
+            items: [],
+            procedures,
+            scanned: result.hits.eligible,
+            droppedBy: {
+              budget: result.hits.droppedByBudget,
+              dedupe: result.hits.droppedByDedupe,
+              seen: result.hits.droppedBySeen,
+              localOnly: result.hits.droppedLocalOnly,
+              privacy: result.hits.droppedByPrivacy,
+            },
+          });
+          zeroLane = applyRecallLaneBudget(zeroRendered.block, { laneChars: recallLaneChars });
+        }
+        // B3 九项预算接线（P1）：兜底块（+ 防编提示）合成 ≤2,000 字符预算块；990 字召回
+        // 车道之外的车道这里如实带 0，逐车道字符账进 gate-log evidence。不注入时两者都为 null。
+        const zeroBudget = zeroLane === null ? null : composeInjectionTurnBudget({
+          recallText: zeroLane.text,
+          claimGuardText: claimGuard?.ok === true ? claimGuard.injectText : '',
+        });
+        const zeroMetrics = zeroLane === null ? null : {
+          ...buildRecallLaneMetrics(zeroLane, Date.now() - started),
+          ...(zeroBudget === null ? {} : {
+            injectedChars: zeroBudget.usedChars,
+            injectedTokens: estimateTurnTokens(zeroBudget.usedChars),
+          }),
+        };
         logRecall(key, turn, result, {
           gate,
           everyNTurns: cfg.everyNTurns,
@@ -876,13 +1087,16 @@ export function apply(ctx, config = {}) {
           elapsedMs: Date.now() - started,
           link: linkStat,
           archiveUnavailable,
+          archiveCode,
+          injectedChars: zeroMetrics === null ? 0 : zeroMetrics.injectedChars,
+          injectedTokens: zeroMetrics === null ? 0 : zeroMetrics.injectedTokens,
         });
         observe({
           key, turn, why: gate.why, queryChars: queryText.length,
-          eligible: result.hits.eligible, injected: [], tokens: 0, ms: Date.now() - started,
+          eligible: result.hits.eligible, injected: [], tokens: zeroMetrics === null ? 0 : zeroMetrics.injectedTokens, ms: Date.now() - started,
           forced,
           link: { matchedTerms: linkStat.matchedTerms.length, injected: 0, tokens: 0 },
-          archive: { unavailable: archiveUnavailable, injected: 0 },
+          archive: { unavailable: archiveUnavailable, injected: 0, code: archiveCode },
           dropped: {
             budget: result.hits.droppedByBudget,
             dedupe: result.hits.droppedByDedupe,
@@ -891,7 +1105,25 @@ export function apply(ctx, config = {}) {
             privacy: result.hits.droppedByPrivacy,
           },
         });
-        return attachShared(decision); // 无命中：什么都不注入（共享可见块仍可注入）
+        if (hardgatePending && zeroRendered !== null && zeroLane !== null) {
+          const zeroFactory = await getCreateUserMessage();
+          const finished = finishPendingInjection({
+            pending: hardgatePending,
+            decision,
+            messages: sharedMessage === null ? messages : mergeInjectionOrder(messages, sharedMessage),
+            block: zeroBudget === null ? zeroLane.text : zeroBudget.text,
+            hit: zeroRendered.hit,
+            factory: zeroFactory,
+            items: 0,
+            procedures: zeroProcedures,
+            scanned: result.hits.eligible,
+            extra: zeroBudget === null ? [] : [zeroBudget.evidence],
+            metrics: zeroMetrics,
+            warn,
+          });
+          return attachClaimGuard(finished.decision, { composed: zeroBudget !== null && zeroBudget.claimGuardFolded });
+        }
+        return attachClaimGuard(attachShared(decision)); // 无命中：旧链什么都不注入（共享可见块仍可注入）
       }
 
       // B3: inject phase = render + message factory + merge into decision.messages.
@@ -899,15 +1131,41 @@ export function apply(ctx, config = {}) {
       const fromArchive = archiveItems.length > 0;
       const logItems = fromArchive ? archiveToInjectedItems(archiveItems) : result.items;
       let finalText = fromArchive ? archiveBlock.text : renderInjection(result, { privacyScan });
-      // 硬顶预算：逐条从尾部裁到 ≤ budget（归档块自带 ≤800 tokens 上限，不再二次裁）。
-      if (!fromArchive) {
-        let trimResult = result;
-        while (estimateTokens(finalText) > cfg.budget && trimResult.items.length > 1) {
-          trimResult = { ...trimResult, items: trimResult.items.slice(0, -1) };
-          finalText = renderInjection(trimResult, { privacyScan });
+      // B3 C6：召回块 ≤990 字符（头 60 + 卡区 750 + 程序卡 120 + 当前线 60）。
+      // 旧的 token 口径逐条裁剪删除——最终块的字符车道是唯一裁剪依据（下方统一应用），
+      // 超限从尾裁且保留头部/防编/告警/余量；归档块同样受该车道约束。
+      // 2.0.0 硬门：legacy 生产链据实选出候选（embedding/实体/证据包/audit 均已
+      // 照常写入）后，注入文本改为 brain 的硬门块——recallId 头/卡列表/程序卡/
+      // 当前线都在块里，capBlock 保证 ≤ budget。
+      let hardgateHit = null;
+      let hardgateProcedures = 0;
+      if (hardgatePending && !fromArchive) {
+        let procedures = [];
+        try {
+          procedures = selectProcedures(cfg.memoryRoot, lastUserText || queryText, 2);
+        } catch (error) {
+          warn('HARDGATE_PROCEDURES_FAILED', error?.code ?? error?.message ?? error);
         }
-        if (trimResult !== result) result = trimResult;
+        const rendered = renderPendingBlock({ pending: hardgatePending, items: result.items, procedures });
+        finalText = rendered.block;
+        hardgateHit = rendered.hit;
+        hardgateProcedures = procedures.length;
       }
+      // B3 C6/C4：最终块（硬门块或 legacy 块）统一过 990 字车道并产出注入度量；
+      // 该度量写进 recall-log（injectedChars/injectedTokens）与 gate-log（B1/C1）。
+      const recallLane = applyRecallLaneBudget(finalText, { laneChars: recallLaneChars });
+      // B3 九项预算接线（P1）：召回块（≤990）+ 防编提示合成 ≤2,000 字符预算块；
+      // 9 条车道逐条字符账（含如实为 0 的车道）进 gate-log evidence，budget 总量进度量。
+      const turnBudget = composeInjectionTurnBudget({
+        recallText: recallLane.text,
+        claimGuardText: claimGuard?.ok === true ? claimGuard.injectText : '',
+      });
+      finalText = turnBudget.text;
+      const laneMetrics = {
+        ...buildRecallLaneMetrics(recallLane, Date.now() - started),
+        injectedChars: turnBudget.usedChars,
+        injectedTokens: estimateTurnTokens(turnBudget.usedChars),
+      };
       const factory = await getCreateUserMessage();
       if (!factory) {
         injectPhase.end();
@@ -923,7 +1181,21 @@ export function apply(ctx, config = {}) {
           elapsedMs: Date.now() - started,
           link: linkStat,
           archiveUnavailable,
+          archiveCode,
+          injectedChars: 0,
+          injectedTokens: 0,
         });
+        if (hardgatePending) {
+          // B3 P1 接线：失败判决/原因码统一由 resolveRecallInjectionDecision 给（noChannel → fail）。
+          const noChannelVerdict = resolveRecallInjectionDecision({ noChannel: true });
+          recordPendingFailure({
+            pending: hardgatePending,
+            reason: noChannelVerdict.reason,
+            evidence: ['factoryUnavailable', turnBudget.evidence],
+            metrics: { injectedChars: 0, injectedTokens: 0, elapsedMs: Date.now() - started },
+            warn,
+          });
+        }
         return decision;
       }
 
@@ -968,13 +1240,15 @@ export function apply(ctx, config = {}) {
         elapsedMs: Date.now() - started,
         link: linkStat,
         archiveUnavailable,
+        injectedChars: laneMetrics.injectedChars,
+        injectedTokens: laneMetrics.injectedTokens,
       });
       observe({
         key, turn, why: gate.why, queryChars: queryText.length, eligible: result.hits.eligible,
         injected: logItems.map((i) => i.path), tokens: logResult.tokens, budget: cfg.budget,
         ms: Date.now() - started, forced,
         link: { matchedTerms: linkStat.matchedTerms.length, injected: linkItems.length, tokens: linkTokens },
-        archive: { unavailable: archiveUnavailable, injected: archiveItems.length },
+        archive: { unavailable: archiveUnavailable, injected: archiveItems.length, code: archiveCode },
         dropped: {
           budget: result.hits.droppedByBudget,
           dedupe: result.hits.droppedByDedupe,
@@ -984,7 +1258,22 @@ export function apply(ctx, config = {}) {
         },
       });
 
-      return { ...decision, messages: mergeInjectionOrder(sharedMessage === null ? messages : mergeInjectionOrder(messages, sharedMessage), message) };
+      if (hardgatePending) {
+        recordPendingResult({
+          pending: hardgatePending,
+          hit: fromArchive ? true : hardgateHit === true,
+          items: fromArchive ? archiveItems.length : result.items.length,
+          procedures: fromArchive ? 0 : hardgateProcedures,
+          scanned: result.hits.eligible,
+          extra: [turnBudget.evidence],
+          metrics: laneMetrics,
+          warn,
+        });
+      }
+      return attachClaimGuard(
+        { ...decision, messages: mergeInjectionOrder(sharedMessage === null ? messages : mergeInjectionOrder(messages, sharedMessage), message) },
+        { composed: turnBudget.claimGuardFolded }, // 防编提示已并入九项预算块 → 不再追加第二条
+      );
     } catch (error) {
       if (!st.warned) {
         st.warned = true;
@@ -999,8 +1288,20 @@ export function apply(ctx, config = {}) {
         forced: gateInfo?.why === 'forced',
         query: lastUserText,
         elapsedMs: Date.now() - started,
+        injectedChars: 0,
+        injectedTokens: 0,
       });
-      return attachShared(decision); // 插件失败不许拖垮本轮
+      if (hardgatePending) {
+        const failedVerdict = resolveRecallInjectionDecision({ failed: true });
+        recordPendingFailure({
+          pending: hardgatePending,
+          reason: failedVerdict.reason,
+          evidence: [String(error?.code ?? error?.message ?? error)],
+          metrics: { injectedChars: 0, injectedTokens: 0, elapsedMs: Date.now() - started },
+          warn,
+        });
+      }
+      return attachClaimGuard(attachShared(decision)); // 插件失败不许拖垮本轮（防编提醒仍可独立注入）
     } finally {
       try { recallPhase.end(); } catch { /* timing only */ }
     }

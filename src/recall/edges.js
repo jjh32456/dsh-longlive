@@ -29,6 +29,8 @@ export const EXPAND_PRIORITY = Object.freeze({
   conflicts_with: 1,
   superseded_by: 2,
   answers_with: 3,
+  derived_from: 4,
+  supersedes: 5,
 });
 // 历史查询词判定统一走 src/memory/lifecycle.js 的 isHistoricalQuery（D9 单一实现）。
 
@@ -336,22 +338,31 @@ export function expandEdges(baseItems, {
   const items = [];
   const seen = new Set(basePaths);
   const dropped = [];
+  const dropCounts = { missingCard: 0, historical: 0, archived: 0, budget: 0 };
   let tokens = 0;
   let injected = 0;
   for (const candidate of candidates) {
     if (seen.has(candidate.target)) continue;
     const card = cardsByPath.get(candidate.target);
-    if (!card) { dropped.push({ path: candidate.target, reason: 'missing-card' }); continue; }
+    if (!card) { dropCounts.missingCard += 1; dropped.push({ path: candidate.target, reason: 'missing-card' }); continue; }
     const lifecycle = lifecycleOf ? lifecycleOf(candidate.target) : null;
     if (lifecycle === 'historical' && !allowHistory) {
+      dropCounts.historical += 1;
       dropped.push({ path: candidate.target, reason: 'historical' });
+      continue;
+    }
+    // M21 归档修边：archived/forgotten 目标不再注入（历史查询也不放行归档卡）。
+    const targetStatus = card?.fields?.status ?? card?.status ?? 'active';
+    if (targetStatus === 'archived' || targetStatus === 'forgotten') {
+      dropCounts.archived += 1;
+      dropped.push({ path: candidate.target, reason: 'archived' });
       continue;
     }
     const title = String(card.title ?? card.fields?.title ?? candidate.target);
     const excerpt = relationSentence(candidate.edge, card);
     const text = `- 《${title}》（${candidate.target}）\n${excerpt}`;
     const cost = estimateTokens(text);
-    if (tokens + cost > budget) { dropped.push({ path: candidate.target, reason: 'budget' }); continue; }
+    if (tokens + cost > budget) { dropCounts.budget += 1; dropped.push({ path: candidate.target, reason: 'budget' }); continue; }
     tokens += cost;
     injected += 1;
     seen.add(candidate.target);
@@ -375,5 +386,13 @@ export function expandEdges(baseItems, {
     walked: walked.size,
     injected,
     dropped,
+    counts: {
+      walked: walked.size,
+      injected,
+      droppedHistorical: dropCounts.historical,
+      droppedArchived: dropCounts.archived,
+      droppedMissingCard: dropCounts.missingCard,
+      droppedBudget: dropCounts.budget,
+    },
   };
 }

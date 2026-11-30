@@ -8,13 +8,13 @@
 
 大概率是正常的。这个插件**没有自带界面**，默认 `mode: "log"` 也只会在后台写一行评估日志，不会弹窗、不会剪东西。
 
-按顺序确认：`dsh plugin --profile desktop list --depth 0` 有 `@jjh32456/longlive@1.8.12`；doctor 没有硬错误（退出码 0，或只有 engram 缺失导致的 1）；重启后新会话里能数到 22 个工具；聊到超过阈值后，`%USERPROFILE%\.dsh\longlive-memory\.longlive\logs\auto-truncate.log` 才出现评估行（默认阈值 12000000（≈60MB 日志；默认 dryrun 不切），所以短时间内没有是正常的）。
+按顺序确认：`dsh plugin --profile desktop list --depth 0` 有 `@jjh32456/longlive@2.0.0`；doctor 没有硬错误（退出码 0，或只有 engram 缺失导致的 1）；重启后新会话里能数到 34 个工具；聊到超过阈值后，`%USERPROFILE%\.dsh\longlive-memory\.longlive\logs\auto-truncate.log` 才出现评估行（默认阈值 12000000（≈60MB 日志；默认 dryrun 不切），所以短时间内没有是正常的）。
 
 如果这四样都没有，先看宿主启动 stderr 有没有 `1 entry did not activate`。
 
 ## 2. 侧栏没有「潜望镜」？
 
-「潜望镜」不是 longlive 本体自带的，它来自独立可选包 `@jjh32456/dsh-longlive-panel@1.8.0`。不装那个包，就永远不会有这个侧栏——这不是故障。1.8.0 面板侧 `GET /api/longlive-panel/v2/state` 返回 27 条路由 / 18 个动作；「本轮想起」审计入口读 `.longlive/recall-log.jsonl`。
+「潜望镜」不是 longlive 本体自带的，它来自独立可选包 `@jjh32456/dsh-longlive-panel@2.0.0`。不装那个包，就永远不会有这个侧栏——这不是故障。2.0.0 面板侧只读状态接口（`PANEL_API_VERSION=3`；ROUTES 16、18 个受控动作）；「本轮想起」审计入口读 `.longlive/recall-log.jsonl`。
 
 装了还没有，按顺序查：
 
@@ -86,13 +86,13 @@
 & $DSH plugin --profile desktop remove @jjh32456/longlive
 ```
 
-然后重启宿主，`list` 里不再出现即成功。卸载**不会**删 `longlive-memory`、会话的 `.bak-YYYYMMDD`、`session.v4.jsonl.zstd.archive/` 和 `.longlive/` 状态文件；要清就自己确认后手动删。面板是独立可选包 `@jjh32456/dsh-longlive-panel@1.8.0`，得单独 `remove @jjh32456/dsh-longlive-panel`。
+然后重启宿主，`list` 里不再出现即成功。卸载**不会**删 `longlive-memory`、会话的 `.bak-YYYYMMDD`、`session.v4.jsonl.zstd.archive/` 和 `.longlive/` 状态文件；要清就自己确认后手动删。面板是独立可选包 `@jjh32456/dsh-longlive-panel@2.0.0`，得单独 `remove @jjh32456/dsh-longlive-panel`。
 
 ## 10. 怎么确认它真的生效了，而不是「装了个寂寞」？
 
 四个独立证据，至少看到两个：
 
-1. `plugin list` 显示 `@1.8.12`；
+1. `plugin list` 显示 `@2.0.0`；
 2. doctor 没有硬错误（0，或只有 engram 缺失导致的 1）；
 3. 新会话能调用 `session_health`，返回里有 `sessionPath` / `events` / `visibleMessages`；
 4. 聊到超过阈值后，`auto-truncate.log` 出现评估行（`action` 是 `planned` / `dryrun-planned` / `none` 都算插件在评估）。
@@ -119,7 +119,7 @@
 
 每个 `turn/end` 都会评估，但**同一个 session 在 `cooldownMinutes`（默认 60）内只评估一次**。触发要同时满足：估算 token `>= tokensThreshold`，且轮数**严格大于** `minTurns`。
 
-低于阈值也会消耗冷却窗口，所以「刚聊两句没反应」是正常的。`200000` 是手册建议的生产值（默认 `300000`），request 文件稀少很正常；判断是否生效看日志里的评估记录，不要为了「看到它动」把阈值调到 0。
+低于阈值也会消耗冷却窗口，所以「刚聊两句没反应」是正常的。`200000` 是手册建议的生产值（默认 `12000000`，≈60MB 日志），request 文件稀少很正常；判断是否生效看日志里的评估记录，不要为了「看到它动」把阈值调到 0。
 
 ## 14. runner 会自己跑吗？会不会突然把我应用关了？
 
@@ -175,9 +175,9 @@ POSIX 上探测会显示 `skipped/unverified`，也没有 `request` 的 runner�
 
 升级前先备份 `longlive-memory` 和会话 `.bak`；跨大版本时配置键可能变，升完跑一次 doctor 和 `--dump-config`。旧版的兼容性以你现场的记录为准，不要在新宿主上混用不认识的旧包。
 
-## 22. 阈值到底用 200000 还是 300000？
+## 22. 阈值到底用 200000 还是 12000000？
 
-`300000` 是 `autoTruncate.tokensThreshold` 的默认值；`200000` 是运行手册里的生产建议值，前提是真机先跑 `5000` 演练、连续三次都正常再改。
+`12000000`（≈60MB 会话日志）是 `autoTruncate.tokensThreshold` 的当前默认值（1.8.10 起；更早默认 350000 已作废）；`200000` 是运行手册里的生产建议值，前提是真机先跑 `5000` 演练、连续三次都正常再改。
 
 两个都是**估算值**（按消息 JSON 体积除以 4 近似），不是精确 token 数。`keepTurns: 12` 和 `keepTokens: 80000` 不要跟着乱动；也不建议写 `cooldownMinutes: 0`（那会每轮都评估）。
 

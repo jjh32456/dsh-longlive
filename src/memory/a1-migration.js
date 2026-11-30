@@ -40,18 +40,76 @@ function countRecovered(root) {
   return fs.existsSync(d) ? fs.readdirSync(d).filter((n) => n.endsWith('.md')).length : 0;
 }
 
-/** Read-only preflight for downgrade safety. */
-export function preflightA1Legacy(memoryRoot) {  const root = String(memoryRoot ?? '');
+/** M17：一次性迁移完成标记（=receipt 清单 sha；DESIGN §5 旧机制收编）。 */
+export const A1_MARKER_REL = '.longlive/migrations/a1-legacy.done';
+export const A1_MARKER_SCHEMA = 'a1-legacy-marker/v1';
+
+export function a1MarkerPathOf(memoryRoot) {
+  return path.join(String(memoryRoot ?? ''), ...A1_MARKER_REL.split('/'));
+}
+
+/** 读迁移标记；缺失/坏文件返回 null（坏文件不当作已迁移）。 */
+export function readA1Marker(memoryRoot) {
+  const root = String(memoryRoot ?? '');
+  if (root === '') return null;
+  const file = a1MarkerPathOf(root);
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (parsed?.schema !== A1_MARKER_SCHEMA) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeA1Marker(root, receipt) {
+  const markerPath = a1MarkerPathOf(root);
+  let receiptSha256 = null;
+  try {
+    if (receipt.receiptPath) receiptSha256 = sha(fs.readFileSync(receipt.receiptPath));
+  } catch {
+    receiptSha256 = null;
+  }
+  const marker = {
+    schema: A1_MARKER_SCHEMA,
+    migratedAt: receipt.generatedAt,
+    memoryRoot: root,
+    receiptPath: receipt.receiptPath ?? null,
+    receiptSha256,
+    moved: receipt.moved,
+    recovered: receipt.recovered,
+    totalLegacy: receipt.totalLegacy,
+  };
+  fs.mkdirSync(path.dirname(markerPath), { recursive: true });
+  fs.writeFileSync(markerPath, `${JSON.stringify(marker, null, 2)}\n`, 'utf8');
+  return marker;
+}
+
+/** Read-only preflight for downgrade safety. marker 命中时不再要求重复迁移。 */
+export function preflightA1Legacy(memoryRoot) {
+  const root = String(memoryRoot ?? '');
   if (root === '') return { ok: false, code: 'E_MEMORY_ROOT', blocking: false, legacyCount: 0, autoCount: 0 };
   const legacy = listOldDirect(root).length;
   const auto = listAutoFiles(root).length;
+  const marker = readA1Marker(root);
+  if (legacy === 0 && auto === 0) {
+    return {
+      ok: true, memoryRoot: root, legacyCount: 0, autoCount: 0,
+      blocking: false, code: null, migrated: true,
+      markerPath: a1MarkerPathOf(root), marker,
+      message: marker === null
+        ? 'A1 legacy 已迁移（无待迁移卡；无 marker）'
+        : `A1 legacy 已迁移（marker: ${marker.migratedAt ?? 'unknown'}，总计 ${marker.totalLegacy ?? 0} 张）`,
+    };
+  }
+  const blockingCode = 'E_A1_LEGACY_NOT_MIGRATED';
   return {
     ok: true, memoryRoot: root, legacyCount: legacy, autoCount: auto,
-    blocking: legacy > 0 || auto > 0,
-    code: legacy > 0 || auto > 0 ? 'E_A1_LEGACY_NOT_MIGRATED' : null,
-    message: legacy > 0 || auto > 0
+    blocking: true, code: blockingCode, migrated: false,
+    markerPath: a1MarkerPathOf(root), marker,
+    message: marker === null
       ? `检测到 ${legacy} 张 1.8.0 直写卡、${auto} 张 topics/auto 卡尚未迁移；先运行 scripts/migrate-a1-legacy.mjs --apply 再降级`
-      : 'A1 legacy 已迁移，降级安全',
+      : `检测到 ${legacy} 张 1.8.0 直写卡、${auto} 张 topics/auto 卡（marker 之后新增）尚未迁移；先运行 scripts/migrate-a1-legacy.mjs --apply 再降级`,
   };
 }
 
@@ -86,6 +144,11 @@ export function migrateLegacyA1({ memoryRoot, dryRun = true, now = new Date(), r
     receiptPath: null, indexRebuilt: false, totalLegacy: 0,
   };
   receipt.recovered = countRecovered(root);
+  const marker = readA1Marker(root);
+  // M17：marker 命中（上一次已 apply 完成）且没有新增待迁移卡 → 直接跳过，不重复迁移。
+  if (marker !== null && plan.length === 0) {
+    return { ok: true, ...receipt, skipped: 'already-migrated', marker, markerPath: a1MarkerPathOf(root), migrated: true };
+  }
   if (plan.length === 0 && receipt.recovered === 0) return { ok: true, ...receipt };
   if (!dryRun) fs.mkdirSync(path.dirname(receipt.log), { recursive: true });
   for (const item of plan) {
@@ -117,6 +180,9 @@ export function migrateLegacyA1({ memoryRoot, dryRun = true, now = new Date(), r
     if (receipt.log && fs.existsSync(receipt.log)) {
       fs.appendFileSync(receipt.log, `${JSON.stringify({ at: now.toISOString(), event: 'receipt', path: receipt.receiptPath, moved: receipt.moved, recovered: receipt.recovered, totalLegacy: receipt.totalLegacy })}\n`, 'utf8');
     }
+    // M17：落一次性 marker（=receipt 清单 sha），二次运行不再重复迁移。
+    receipt.marker = writeA1Marker(root, receipt);
+    receipt.markerPath = a1MarkerPathOf(root);
   }
   return { ok: true, ...receipt };
 }

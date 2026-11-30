@@ -18,6 +18,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+// B7b 草案：冷层门禁（P5/P6）。retention.js 只做判定，不删文件。
+import { evaluateRetentionColdGate } from '../retention/cold-gate.mjs';
+
 export const RETENTION_SCHEMA = 'retention/v1';
 export const RETENTION_LAYERS = Object.freeze(['L0', 'L1', 'L2', 'L3']);
 export const PROTECTED_MANIFEST = '.longlive/protected.json';
@@ -105,6 +108,37 @@ export function assertDeletable({ memoryRoot, relPath }) {
   error.code = 'E_PROTECTED';
   error.status = 403;
   throw error;
+}
+
+/**
+ * B7b：删除前冷档判定（只读）。返回 {allowed, code, reason, gate}；不抛。
+ * - 未配置冷档：allowed=true（2.0.0 legacy 行为），但 reason='cold-archive-not-configured'，
+ *   调用方必须写 gate-log 提示；
+ * - 已配置但未 migrated / 离线 / 状态坏：allowed=false，调用方不得删除、不得降级。
+ */
+export function isColdDeletionAllowed({ memoryRoot, relPath = null, config = null, now = new Date(), online, sha256 = null } = {}) {
+  if (relPath !== null) {
+    const gate = evaluateRetentionColdGate({ memoryRoot, config, now, online, requireConfigured: true });
+    if (gate.allowDeleting !== true) return { allowed: false, code: gate.code, reason: gate.reason, gate };
+    const check = assertDeletable({ memoryRoot, relPath });
+    return { allowed: true, code: null, reason: gate.reason, layer: check.layer, gate };
+  }
+  const gate = evaluateRetentionColdGate({ memoryRoot, config, now, online });
+  return { allowed: gate.allowDeleting === true, code: gate.code, reason: gate.reason, gate };
+}
+
+/** B7b：assertDeletable 的冷档扩展版。先 A6 保护判定，再冷档判定；不通过一律抛错。 */
+export function assertColdDeletable({ memoryRoot, relPath, config = null, now = new Date(), online } = {}) {
+  const gate = evaluateRetentionColdGate({ memoryRoot, config, now, online, requireConfigured: true });
+  if (gate.allowDeleting !== true) {
+    const error = new Error(`冷档未就绪，拒绝删除：${normRel(relPath)}（${gate.code ?? 'E_HG_RETENTION_UNMIGRATED'}）`);
+    error.code = gate.code ?? 'E_HG_RETENTION_UNMIGRATED';
+    error.status = 403;
+    error.gate = gate;
+    throw error;
+  }
+  const check = assertDeletable({ memoryRoot, relPath });
+  return { ok: true, layer: check.layer, gate };
 }
 
 /** Executed deletions always leave an audit row (action=archive) in audit/records.jsonl. */

@@ -1,4 +1,4 @@
-# 1.8.12 可选能力与开关
+# 2.0.0 可选能力与开关
 
 ## 1.8.11 记忆网络：关系边 + 1-hop 扩展（默认随数据文件生效）
 
@@ -33,10 +33,10 @@
   校验失败 `E_APPLY_VERIFY` 自动还原，二次 apply 幂等；`--mode rollback` 按 manifest 逐字节恢复
   （保留 apply 审计并追加 rollback 审计）。真根 apply/rollback 需要显式 `--allow-real-root`，
   且会拒绝 junction/符号链接别名。
-- **计划解析（1.8.12）**：显式 `--plan <file>` > `<memoryRoot>/.longlive/lifecycle-plan.json` >
+- **计划解析（1.8.13）**：显式 `--plan <file>` > `<memoryRoot>/.longlive/lifecycle-plan.json` >
   包内默认（npm 包不含，仅仓库内存在）；找不到时返回 `E_PLAN_MISSING`（exit 3）并给出指引。
 
-## 1.8.12 隐私与发布面
+## 1.8.13 隐私与发布面
 
 - npm 包不再包含 `src/memory/lifecycle-plan.json`（真实记忆内容）与 `scripts/acceptance-1.8.11.mjs`
   （个人名/真实库路径）；验收脚本改为仓库内门禁（repo-only）。
@@ -44,7 +44,7 @@
   `scripts/acceptance-1.8.11.mjs`（仓库版）；真根已迁移时脚本显式返回 `E_ALREADY_MIGRATED`（exit 2），
   不再给出误导性失败。
 - 隐私门 `scripts/check-no-personal-strings.mjs` 扫 `src/`、`lib/`；发布前还会对 tgz 解包目录做
-  绝对路径/个人目录名扫描（仓库内发版门脚本，npm 包不含）。
+  绝对路径/个人目录名扫描（仓库内开发脚本，npm 包不含）。
 
 ## 1.8.8 自动回忆指向（forced recall + link，默认开启）
 
@@ -414,7 +414,7 @@ config:
   `superseded`；每会话每日 1 次、全局每日 5 次。
 - **唤醒**：`routerWakeEnabled` 1.8.0 起默认 true（显式 false 关）；只对 idle/waiting 根会话，600s 冷却、每日
   20 次、`recentWakeIds` 去重，写 `wake-ready.jsonl` 交给外部消费。
-- **面板只读**：`@jjh32456/dsh-longlive-panel@1.8.0` 只读 status/board，不做 approve/apply/propose。
+- **面板只读**：`@jjh32456/dsh-longlive-panel@2.0.0` 只读 status/board，不做 approve/apply/propose。
 
 Router 的 50 个配置键见 [CONFIG.md](CONFIG.md)；契约测试在 `test/router-1100/` 与
 `test/router-l1-l2.contract.test.mjs`。
@@ -511,7 +511,7 @@ Router 的 50 个配置键见 [CONFIG.md](CONFIG.md)；契约测试在 `test/rou
   当默认值。
 - **配置**：`identityCard.path` 支持 `<memoryRoot>` 占位；`maxChars` 默认 800（120–4000）。
   只做开机卡注入，不启用 identity-router 的草稿回写，不创建 outbox、不改 STATE.md。
-- **隐私门**：发布包不含个人姓名/本机路径；打包隐私扫描 0 blocker 为发版门。详见
+- **隐私**：发布包不含个人姓名/本机路径；打包隐私扫描 0 blocker。详见
   [PRIVACY.md](PRIVACY.md)。
 
 ### `sharedBrain.thinkingInjection`（1.8.0，摘要级默认开启）

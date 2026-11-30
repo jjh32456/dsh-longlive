@@ -1,4 +1,4 @@
-# QUICKSTART — 五步跑通（1.8.12）
+# QUICKSTART — 五步跑通（2.0.0）
 
 目标：在一台新机器上，5 步内让 `@jjh32456/longlive` 装好、能用、能回滚、能卸干净。
 完整背景见 [README.md](README.md)，逐码排错见 [docs/ERRORS.md](docs/ERRORS.md)，
@@ -42,7 +42,7 @@ $DSH = '<DSH 安装目录>\resources\runtime\cli\bin\dsh.cmd'
 先把包放到固定目录，核对 sha256，再装进一个**新 profile**：
 
 ```powershell
-$TGZ = '<path-to>\jjh32456-longlive-1.8.12.tgz'
+$TGZ = '<path-to>\jjh32456-longlive-2.0.0.tgz'
 Get-FileHash -Algorithm SHA256 $TGZ      # 对照同目录的 .tgz.sha256
 
 $LLPROFILE = 'fresh0723b'
@@ -54,7 +54,7 @@ $LLPROFILE = 'fresh0723b'
 & $DSH plugin --profile $LLPROFILE list --depth 0
 ```
 
-`list` 应出现 `@jjh32456/longlive@1.8.12`。`dsh plugin --profile <新名字> add` 自己也会初始化
+`list` 应出现 `@jjh32456/longlive@2.0.0`。`dsh plugin --profile <新名字> add` 自己也会初始化
 profile，但那样只带 `@deepseek-ai/dsh-base`；要网页 UI 和与本文一致的验证，先用
 `--from-default-profile web` 建模板 profile。
 
@@ -67,25 +67,25 @@ profile，但那样只带 `@deepseek-ai/dsh-base`；要网页 UI 和与本文一
 ```powershell
 Set-Location <仓库根目录>
 & $NODE test\run.mjs
-# 仓库内开发脚本（npm 包不含）\n& $NODE scripts\pack.mjs --expect-version 1.8.12
-# 产物：dist\jjh32456-longlive-1.8.12.tgz（+ .sha256）
+# 仓库内开发脚本（npm 包不含）\n& $NODE scripts\pack.mjs --expect-version 2.0.0
+# 产物：dist\jjh32456-longlive-2.0.0.tgz（+ .sha256）
 ```
 
 `pack.mjs`（仓库内开发脚本，npm 包不含）只负责打包，不跑测试；`--expect-version` 会在版本不匹配时拒绝出包。
-发布前还要跑带真机 T7 的发布闸门（见 [runbook.md](runbook.md) §1.7）。
+
 
 ### 1C. 在会话里用 plugin_manager
 
 宿主正在跑、且当前 profile 就是目标 profile 时：
 
 ```
-plugin_manager action=install_bundle target="file:<path-to>/jjh32456-longlive-1.8.12.tgz"
+plugin_manager action=install_bundle target="file:<path-to>/jjh32456-longlive-2.0.0.tgz"
 ```
 
 目标必须是**绝对路径**，且需要上面说的权限。装完按宿主提示重载（或重启该 profile）。
 
 > 不要用 `npm install` 当安装方式：本包未发布到 npm registry；`file:` 必须指向刚打出来的
-> **1.8.0 tgz**，指向旧版 tgz 会装回旧行为。
+> **2.0.0 tgz**，指向旧版 tgz 会装回旧行为。
 
 ### 1D. 装完第一件事：可选依赖自检与 `--setup`
 
@@ -334,8 +334,7 @@ Remove-Item -Recurse -Force $profileDir
 - **蒸馏 who 默认空**：写入/蒸馏不会再带入内置个人称呼，who 需要你在自己的配置里显式注入。
 - **共享大脑活动流默认开启（1.8.0 起）**：写侧（turn/end 记活动）+ 实时注入（只注入其他会话新增，≤5 条 / 整条 ≤300 字）；数据只在本机 `memoryRoot`、不上传。不想开就设 `sharedBrain.activity.enabled: false` 后重启（回到 1.6.8 默认）。
 - **共享大脑 thinking 默认开启（1.8.0 起，摘要级）**：只注入其他会话的**摘要**，不写原文、不进日志，`local_only` 内容不写不注入；不想要设 `sharedBrain.thinkingInjection.enabled: false` 后重启（细节见 [docs/CONFIG.md](docs/CONFIG.md)）。
-- **发布包隐私门**：打包时仓库内脚本 `scripts/scan-abs-paths.mjs`（npm 包不含）扫绝对路径/个人目录名，blocker=0 才发版；
-  包内不含记忆库、会话日志、本机路径（说明见 [docs/PRIVACY.md](docs/PRIVACY.md)）。
+- **隐私**：包内不含记忆库、会话日志、本机路径（说明见 [docs/PRIVACY.md](docs/PRIVACY.md)）。
 - **可移植**：node 走 `process.execPath`，不依赖 PATH；干净 `DSH_HOME` 可 install/运行（Gate-4）。
 
 ### 创建自己的身份（可选，3 行）
@@ -357,7 +356,7 @@ Remove-Item -Recurse -Force $profileDir
 | `plugin_manager` 安装/卸载被自动拒绝 | 缺少 danger-full-access 或审批 | 用 CLI，或对本次调用批准（第 0 步） |
 | `node` 不是内部或外部命令 | 干净机器 PATH 没有 Node | 用 `$NODE`（第 0 步） |
 | 起会话报 `MISSING_CREDENTIAL` / `ACCOUNT_SIGN_IN_REQUIRED` | 新 profile 没有模型凭据 | 用 3A/3B 验证；这是环境问题，不是插件 |
-| 设置页找不到「久视 · 功能开关」 | 1.6.0 起才有设置页伴侣；旧宿主或没有 webServer 的 profile 不注册路由 | 确认装的是 1.8.0 且宿主 Web GUI 可用；没有路由时直接改 `cordis.patch.yml` |
+| 设置页找不到「久视 · 功能开关」 | 1.6.0 起才有设置页伴侣；旧宿主或没有 webServer 的 profile 不注册路由 | 确认装的是 2.0.0 且宿主 Web GUI 可用；没有路由时直接改 `cordis.patch.yml` |
 
 出问题先看 [docs/ERRORS.md](docs/ERRORS.md)；Windows 专属部分（PowerShell 探测、`request` 模式、
 `Stop-Process` 硬杀关闭）在非 Windows 上会降级而不是崩溃。

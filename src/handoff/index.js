@@ -21,6 +21,7 @@
 // the independent kill switch. `dryRun:true` selects/audits but never claims or
 // injects, so a first enablement can be watched before the real switch.
 
+import fs from 'node:fs';
 import path from 'node:path';
 
 import { isSubagentSession } from '../identity/index.js';
@@ -51,12 +52,14 @@ import {
   contentHashOf,
   buildCardDelta,
   cardIdOf,
+  cardSubstantive,
   hash8,
   isActiveSessionId,
   mergeLatestCard,
   renderHandoffCard,
   sanitizeCardFields,
   selectCandidate,
+  summarizeHandoffCard,
 } from './model.js';
 import {
   appendAudit,
@@ -239,6 +242,114 @@ function compactTrace(trace) {
   }));
 }
 
+// ------------------------------------------------------------------ handoffSummary (M24)
+
+function summaryFileName(atMs) {
+  const date = new Date(Number.isFinite(atMs) ? atMs : Date.now());
+  const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  return `${day}-handoff.md`;
+}
+
+/**
+ * 把最新交接卡提炼成 1–2 行，落到 `<memoryRoot>/handover/<YYYY-MM-DD>-handoff.md`。
+ * 承接链路：handoff 生产侧 → handover 卡（markdown）→ identityCard「▍交接卡」节
+ * （A 批 M04 已实装读取侧）。只写摘要，不复制卡里其它字段。
+ */
+export function writeHandoffSummary(input = {}) {
+  const root = typeof input?.memoryRoot === 'string' && input.memoryRoot.trim() !== ''
+    ? path.resolve(input.memoryRoot)
+    : '';
+  if (root === '') return { ok: false, code: 'E_HANDOFF_NO_MEMORY_ROOT', file: null, text: '' };
+  const nowMs = typeof input.now === 'number' && Number.isFinite(input.now)
+    ? input.now
+    : (input.now instanceof Date && Number.isFinite(input.now.getTime()) ? input.now.getTime() : Date.now());
+  const summary = summarizeHandoffCard(input.card);
+  if (!summary.ok) return { ok: false, code: 'E_HANDOFF_SUMMARY_EMPTY', file: null, text: '', lines: [] };
+  const dir = path.join(root, 'handover');
+  const file = path.join(dir, summaryFileName(nowMs));
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmp, `${summary.text}\n`, 'utf8');
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    return { ok: false, code: error?.code ?? 'E_HANDOFF_WRITE', file, text: summary.text, lines: summary.lines };
+  }
+  return { ok: true, file, text: summary.text, lines: summary.lines, chars: summary.chars };
+}
+
+/**
+ * 读取当前最新交接卡并返回 1–2 行 handoffSummary（只读；无卡/无实质内容如实返回空）。
+ * 主源：`<memoryRoot>/.longlive/bridge/*.handoff-card.json`；回退源：`<memoryRoot>/handover/*.json`
+ * （旧口径/夹具把卡直接落在 handover 目录；只接受 cardSubstantive 为真的卡）。
+ * 返回 { ok, code, text, summary, lines, chars, cardId, at, source }。
+ */
+export function handoffSummary(input = {}) {
+  const root = typeof input?.memoryRoot === 'string' && input.memoryRoot.trim() !== ''
+    ? path.resolve(input.memoryRoot)
+    : '';
+  if (root === '') return { ok: false, code: 'E_HANDOFF_NO_MEMORY_ROOT', text: '', lines: [] };
+  const read = readLatestCards(root, { maxFiles: 64 });
+  let cards = read.ok
+    ? (Array.isArray(read.cards) ? read.cards : []).filter((entry) => cardSubstantive(entry.card))
+    : [];
+  if (cards.length === 0) cards = readHandoverJsonCards(root);
+  if (cards.length === 0) return { ok: false, code: 'E_HANDOFF_SUMMARY_EMPTY', text: '', lines: [], cards: 0 };
+  const entry = cards[0];
+  const summary = summarizeHandoffCard(entry.card);
+  return {
+    ok: summary.ok,
+    code: summary.ok ? null : summary.code,
+    text: summary.text,
+    summary: summary.text,
+    lines: summary.lines,
+    chars: summary.chars,
+    cardId: entry.cardId,
+    at: entry.card?.at ?? null,
+    source: {
+      sessionId: entry.card?.source?.sessionId ?? null,
+      turn: entry.card?.turn ?? null,
+    },
+  };
+}
+
+/** handover 目录里的卡 JSON 回退源（mtime 降序，只留 cardSubstantive）。 */
+function readHandoverJsonCards(root) {
+  const dir = path.join(root, 'handover');
+  let entries = [];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const cards = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !/\.json$/iu.test(entry.name) || entry.name.startsWith('.')) continue;
+    const file = path.join(dir, entry.name);
+    let stat;
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      continue;
+    }
+    let card;
+    try {
+      card = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    } catch {
+      continue;
+    }
+    if (!cardSubstantive(card)) continue;
+    cards.push({
+      card,
+      cardId: cardIdOf({ sessionId: card?.source?.sessionId, turn: card?.turn }),
+      file,
+      mtimeMs: stat.mtimeMs,
+    });
+  }
+  cards.sort((left, right) => right.mtimeMs - left.mtimeMs);
+  return cards;
+}
+
 // ------------------------------------------------------------------ stream
 
 /**
@@ -285,6 +396,7 @@ export function createHandoffStream(options = {}) {
     injected: 0,
     skipped: 0,
     skippedByCode: {},
+    gateSkip: 0,
     claims: 0,
     errors: 0,
     lastError: null,
@@ -329,6 +441,21 @@ export function createHandoffStream(options = {}) {
       code,
       goalChars: charLengthOf(card?.goal ?? ''),
       goalHash: hash8(card?.goal ?? ''),
+      decidedN: Array.isArray(card?.decided) ? card.decided.length : 0,
+      substantiveChars: card?.substantiveChars ?? 0,
+    });
+  }
+
+  // M23：交接质量门。垃圾/薄卡不产卡，只记审计事件（op='gate'，code=E_HANDOFF_CARD_TOO_THIN）。
+  function auditGate(sessionId, turn, code, card) {
+    stats.gateSkip += 1;
+    return audit('gate', {
+      sessionId,
+      turn,
+      gate: 'handoff',
+      cardId: cardIdOf({ sessionId, turn }),
+      code,
+      goalChars: charLengthOf(card?.goal ?? ''),
       decidedN: Array.isArray(card?.decided) ? card.decided.length : 0,
       substantiveChars: card?.substantiveChars ?? 0,
     });
@@ -386,6 +513,8 @@ export function createHandoffStream(options = {}) {
     if (merged.empty) return auditWriteSkip(state.sessionId, turn, 'E_HANDOFF_EMPTY', merged.card);
     if (merged.trivial) return auditWriteSkip(state.sessionId, turn, 'E_HANDOFF_TRIVIAL', merged.card);
     if (!merged.changed) return auditWriteSkip(state.sessionId, turn, 'E_HANDOFF_NO_DELTA', merged.card);
+    // M23（DESIGN §2 G 行 / §3）：trivial 与薄卡一律不产卡；质量门必须先于写入。
+    if (!cardSubstantive(merged.card)) return auditGate(state.sessionId, turn, 'E_HANDOFF_CARD_TOO_THIN', merged.card);
     // Bounded maintenance rides on the write path (N3/M4).
     try { pruneCards(memoryRoot, { now: atMs, maxAgeMs }); } catch { /* best effort */ }
     try { pruneClaims(memoryRoot, { now: atMs, maxAgeMs }); } catch { /* best effort */ }
@@ -403,6 +532,10 @@ export function createHandoffStream(options = {}) {
     }
     stats.writeOk += 1;
     stats.cards = Math.max(stats.cards, 1);
+    // M24：承接 —— 卡写成后同步 1–2 行 handoffSummary，供 identityCard「▍交接卡」注入。
+    try {
+      writeHandoffSummary({ memoryRoot, card: merged.card, now: atMs });
+    } catch { /* 摘要承接是尽力而为，失败不影响卡本身 */ }
     return audit('write', {
       sessionId: state.sessionId,
       turn,

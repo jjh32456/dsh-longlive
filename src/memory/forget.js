@@ -23,6 +23,7 @@ import path from 'node:path';
 import { appendAuditRecord, resolveAuditKey } from './audit-records.js';
 import { isProtectedPath } from './retention.js';
 import { memoryRootFromConfig, resolveInside, relativePath, memoryError } from './paths.js';
+import { withWriteEvidence as landWithWriteEvidence, UNIMPLEMENTED_CODE as LAND_UNIMPLEMENTED_CODE } from './land.mjs';
 import {
   dayString, daysBetween, isoStamp, isDayString,
 } from './frontmatter.js';
@@ -241,7 +242,7 @@ export function forgetStatus(args = {}, config = {}) {
   };
 }
 
-export function memoryForget(args = {}, config = {}) {
+function memoryForgetLegacy(args = {}, config = {}) {
   if (args.status === true) return forgetStatus({}, config);
   const root = memoryRootFromConfig(config);
   const now = config.now instanceof Date ? config.now : new Date();
@@ -509,4 +510,22 @@ export function memoryForget(args = {}, config = {}) {
       `已执行：移动 ${moved.length} 张卡（立碑 ${moved.filter((item) => item.kind === 'tombstone').length}，降级 ${moved.filter((item) => item.kind === 'epochs').length}），` +
       `每卡先备份（${moved.length} 份），墓碑共 ${tombstoneLines} 行（三问齐全），audit 记 1 行，脚手架 ${created.join('/') || '已存在'}；未删除任何文件`,
   };
+}
+
+/**
+ * M12/M13/M15 出口委托：land.mjs（落盘门，批次 B）。
+ * land 未实现时如实回退旧路径（不双写、不静默吞错）；land 实现后同一入口自动切到新路径。
+ */
+function landDoubleRoute(name, legacy) {
+  try {
+    return landWithWriteEvidence(name, legacy);
+  } catch (error) {
+    if (error?.code === LAND_UNIMPLEMENTED_CODE) return legacy();
+    throw error;
+  }
+}
+
+/** 工具入口：memory_forget。委托 land 落盘门（未实现时回退旧路径）。 */
+export function memoryForget(args = {}, config = {}) {
+  return landDoubleRoute('memory_forget', () => memoryForgetLegacy(args, config));
 }

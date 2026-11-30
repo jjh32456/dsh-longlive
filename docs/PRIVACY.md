@@ -24,10 +24,10 @@
 - 说话风格：<可选>
 ```
 
-## 3. 发布包隐私扫描（发版门）
+## 3. 发布包隐私扫描
 
 - 发布包只包含 `package.json.files` 白名单内的内容（源码/文档/测试，`scripts/answer-eval/` 与 `eval/` 等 dev-only 不进包）。
-- 打包前跑仓库内发版门脚本（**npm 包不含**）`scripts/scan-abs-paths.mjs`（经 `scripts/pack-gate.mjs` 串联）扫描发布物：**绝对路径、个人目录名等 blocker 计数必须为 0**，否则阻止发版。这是 1.8.3 的发版门之一。
+- 打包前跑仓库内脚本（**npm 包不含**）`scripts/scan-abs-paths.mjs`（经 `scripts/pack-gate.mjs` 串联）扫描发布物：**绝对路径、个人目录名等 blocker 计数必须为 0**。
 - 发布包不包含任何用户的记忆库、`IDENTITY.md`、会话日志或本机路径；本机路径只在运行时由 `process.execPath` / `DSH_HOME` 解析。
 
 ## 4. 共享大脑隐私边界（活动流 + thinking 摘要级 1.8.3 起默认开启）
@@ -78,7 +78,7 @@
   blocker=0）。
 - 检查 `package.json.files` 白名单：内部文件（内部变更日志、内部隐私报告、发布清单）不在其中；
   `docs/PRIVACY.md` 在包内。
-- 以上结果写入发布证据（扫描命令、0 命中输出、白名单 diff），作为 1.8.3 发版门的一部分。
+- 以上结果写入发布证据（扫描命令、0 命中输出、白名单 diff）。
 
 > 说明：隐私扫描只覆盖发布包内容；用户运行时的记忆库/日志仍需用户自行保护（见第 6 节）。
 

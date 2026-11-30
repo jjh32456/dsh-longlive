@@ -217,6 +217,99 @@ export function compactSection(sections, wanted, maxChars) {
 }
 
 /**
+ * 「最近三件」按条渲染：先尽量放整条，预算不够时允许放一条不完整的并标 partial。
+ * 返回的 items 是完整条数；itemsStarted 是实际起笔的条数（含被截断的那条）。
+ * @param {Array<{level:number,title:string,content:string,line:number}>} sections
+ * @param {string} wanted
+ * @param {number} maxChars
+ * @returns {{text:string,chars:number,items:number,totalItems:number,itemsStarted:number,
+ *   partial:boolean,cut:boolean,truncated:boolean,budget:number,found:boolean}}
+ */
+export function renderRecentSection(sections, wanted, maxChars) {
+  const budget = Number.isFinite(maxChars) ? Math.max(0, Math.floor(maxChars)) : 0;
+  const section = findSection(sections, wanted);
+  if (!section || section.content.trim() === '') {
+    return {
+      text: MISSING_TEXT,
+      chars: charLength(MISSING_TEXT),
+      items: 0,
+      totalItems: 0,
+      itemsStarted: 0,
+      partial: false,
+      cut: false,
+      truncated: false,
+      budget,
+      found: false,
+    };
+  }
+  const cleaned = cleanMarkdown(section.content);
+  if (cleaned === '') {
+    return {
+      text: MISSING_TEXT,
+      chars: charLength(MISSING_TEXT),
+      items: 0,
+      totalItems: 0,
+      itemsStarted: 0,
+      partial: false,
+      cut: false,
+      truncated: false,
+      budget,
+      found: false,
+    };
+  }
+  const items = cleaned.split('\n');
+  const totalItems = items.length;
+  if (charLength(cleaned) <= budget) {
+    return {
+      text: cleaned,
+      chars: charLength(cleaned),
+      items: totalItems,
+      totalItems,
+      itemsStarted: totalItems,
+      partial: false,
+      cut: false,
+      truncated: false,
+      budget,
+      found: true,
+    };
+  }
+
+  let out = '';
+  let complete = 0;
+  let partial = false;
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index];
+    const separator = index === 0 ? '' : '\n';
+    const candidate = out + separator + item;
+    if (charLength(candidate) <= budget) {
+      out = candidate;
+      complete += 1;
+      continue;
+    }
+    const remaining = budget - charLength(out + separator);
+    if (remaining > 0) {
+      const piece = truncateChars(item, remaining);
+      out = out + separator + piece.text;
+      partial = true;
+    }
+    break;
+  }
+
+  return {
+    text: out,
+    chars: charLength(out),
+    items: complete,
+    totalItems,
+    itemsStarted: partial ? complete + 1 : complete,
+    partial,
+    cut: true,
+    truncated: true,
+    budget,
+    found: true,
+  };
+}
+
+/**
  * 从文件名里取日期（`YYYY-MM-DD-...`）。取不到返回 null。
  * @param {unknown} name
  * @returns {number|null}
@@ -394,7 +487,7 @@ export function resolveMemoryRoot(config = {}, env = process.env) {
  * @param {number} total
  * @returns {Record<string,number>}
  */
-function allocateBudget(parts, total) {
+export function allocateBudget(parts, total) {
   const weights = parts.reduce((sum, part) => sum + part.weight, 0);
   const budgets = {};
   let used = 0;
@@ -473,6 +566,9 @@ export function buildOpenCard(input = {}) {
   const maxChars = Number.isFinite(input.maxChars) && input.maxChars > 0
     ? Math.floor(input.maxChars)
     : DEFAULT_MAX_CHARS;
+  // M04（G-D7 承接）：handoffSummary=false 时开机卡不注入「▍交接卡」节（显式降级，
+  // 不静默）；默认 true，开机卡形状与 A-min 完全一致。
+  const handoffSummaryEnabled = input.handoffSummary !== false;
   const now = input.now instanceof Date
     ? input.now
     : new Date(input.now ?? Date.now());
@@ -495,7 +591,8 @@ export function buildOpenCard(input = {}) {
   const handoverName = typeof input.handover?.name === 'string' && input.handover.name.trim() !== ''
     ? input.handover.name.trim()
     : null;
-  if (!input.handover) warnings.push('HANDOVER_MISSING');
+  if (!handoffSummaryEnabled) warnings.push('HANDOVER_SUMMARY_DISABLED');
+  else if (!input.handover) warnings.push('HANDOVER_MISSING');
   else if (handoverText.trim() === '') warnings.push('HANDOVER_EMPTY');
 
   const ageText = stateCardAgeText(stateAgeMs);
@@ -507,29 +604,93 @@ export function buildOpenCard(input = {}) {
     handover: '▍交接卡',
   };
   const overhead = charLength(header)
-    + Object.values(headings).reduce((sum, value) => sum + charLength(value), 0)
+    + Object.entries(headings)
+      .filter(([key]) => handoffSummaryEnabled || key !== 'handover')
+      .reduce((sum, [, value]) => sum + charLength(value), 0)
     + 10;
   const usable = Math.max(80, maxChars - overhead);
-  const budgets = allocateBudget([
-    { key: 'where', weight: 1.1 },
-    { key: 'waiting', weight: 0.9 },
-    { key: 'recent', weight: 1.1 },
-    { key: 'handover', weight: 1.3 },
-  ], usable);
+
+  // 固定预算模式（A-min）：调用方显式给各节预算时不再按权重分配。
+  // 这是 DESIGN v0.5.1 §8 C 的口径：recent 1,161 / where 336 / waiting 274 / handover 397。
+  const fixed = {};
+  for (const [key, value] of Object.entries({
+    where: input.whereBudgetChars,
+    waiting: input.waitingBudgetChars,
+    recent: input.recentBudgetChars,
+    handover: input.handoverChars,
+  })) {
+    if (Number.isFinite(value) && value > 0) fixed[key] = Math.floor(value);
+  }
+  const budgetSource = Object.keys(fixed).length > 0 ? 'fixed' : 'dynamic';
+  const layout = { maxChars, overhead, usable, budgetSource };
+
+  let budgets;
+  if (budgetSource === 'fixed') {
+    if (Number.isFinite(fixed.recent)) {
+      // recent 是唯一新增的配置键，其余三节从剩余预算按权重分。
+      const rest = Math.max(72, usable - fixed.recent);
+      const restBudgets = allocateBudget([
+        { key: 'where', weight: 1.1 },
+        { key: 'waiting', weight: 0.9 },
+        { key: 'handover', weight: 1.3 },
+      ], rest);
+      budgets = {
+        where: fixed.where ?? restBudgets.where,
+        waiting: fixed.waiting ?? restBudgets.waiting,
+        recent: fixed.recent,
+        handover: fixed.handover ?? restBudgets.handover,
+      };
+    } else {
+      budgets = allocateBudget([
+        { key: 'where', weight: 1.1 },
+        { key: 'waiting', weight: 0.9 },
+        { key: 'recent', weight: 1.1 },
+        { key: 'handover', weight: 1.3 },
+      ], usable);
+      for (const key of ['where', 'waiting', 'recent', 'handover']) {
+        if (Number.isFinite(fixed[key])) budgets[key] = fixed[key];
+      }
+    }
+    const sum = budgets.where + budgets.waiting + budgets.recent + budgets.handover;
+    if (sum > usable) {
+      const overflow = sum - usable;
+      const next = budgets.handover - overflow;
+      if (next >= 24) budgets.handover = next;
+      else {
+        budgets.handover = 24;
+        warnings.push('FIXED_BUDGET_OVERFLOW');
+      }
+    }
+  } else {
+    budgets = allocateBudget([
+      { key: 'where', weight: 1.1 },
+      { key: 'waiting', weight: 0.9 },
+      { key: 'recent', weight: 1.1 },
+      { key: 'handover', weight: 1.3 },
+    ], usable);
+  }
 
   const where = compactSection(parsed.sections, STATE_SECTIONS.where, budgets.where);
   const waiting = compactSection(parsed.sections, STATE_SECTIONS.waiting, budgets.waiting);
-  const recent = compactSection(parsed.sections, STATE_SECTIONS.recent, budgets.recent);
+  const recent = renderRecentSection(parsed.sections, STATE_SECTIONS.recent, budgets.recent);
+
+  if (!handoffSummaryEnabled) {
+    budgets.handover = 0;
+  }
 
   let handoverBody;
   let handoverTitle = '';
-  if (handoverText.trim() === '') {
+  if (!handoffSummaryEnabled) {
+    // 显式关闭交接摘要：不读交接卡内容，也不产生截断警告（只有 DISABLED 一条）。
+    handoverBody = { text: '', truncated: false };
+  } else if (handoverText.trim() === '') {
     handoverBody = { text: '（没有找到交接卡）', truncated: false };
   } else {
     const summary = summarizeHandover(handoverText, budgets.handover);
     handoverTitle = summary.title.trim();
     handoverBody = { text: summary.text, truncated: summary.truncated };
   }
+  if (handoverBody.truncated) warnings.push('HANDOVER_SECTION_TRUNCATED');
 
   const lines = [
     header,
@@ -539,9 +700,13 @@ export function buildOpenCard(input = {}) {
     waiting.text,
     headings.recent,
     recent.text,
-    headings.handover,
-    handoverName && handoverTitle === '' ? `《${handoverLabel(handoverName)}》` : '',
-    handoverBody.text,
+    ...(handoffSummaryEnabled
+      ? [
+        headings.handover,
+        handoverName && handoverTitle === '' ? `《${handoverLabel(handoverName)}》` : '',
+        handoverBody.text,
+      ]
+      : []),
   ].filter((line) => line !== '');
 
   const joined = lines.join('\n');
@@ -555,9 +720,28 @@ export function buildOpenCard(input = {}) {
     chars: charLength(cut.text),
     truncated: cut.truncated || sectionTruncated,
     warnings,
-    found: { ...parsed.found, handover: handoverText.trim() !== '' },
+    found: { ...parsed.found, handover: handoffSummaryEnabled && handoverText.trim() !== '' },
     handoverName,
     stateAgeMinutes,
+    layout,
+    sections: {
+      where: { chars: charLength(where.text), cut: where.truncated, budget: budgets.where },
+      waiting: { chars: charLength(waiting.text), cut: waiting.truncated, budget: budgets.waiting },
+      recent: {
+        chars: recent.chars,
+        cut: recent.cut,
+        budget: budgets.recent,
+        items: recent.items,
+        totalItems: recent.totalItems,
+        itemsStarted: recent.itemsStarted,
+        partial: recent.partial,
+      },
+      handover: {
+        chars: handoffSummaryEnabled ? charLength(handoverBody.text) : 0,
+        cut: handoffSummaryEnabled ? handoverBody.truncated : false,
+        budget: budgets.handover,
+      },
+    },
   };
 }
 
@@ -645,6 +829,10 @@ export function collectOpenCard(options = {}) {
     statePath,
     stateMtimeMs,
     handoverPath: handoverPath ?? undefined,
+    whereBudgetChars: options.whereBudgetChars,
+    waitingBudgetChars: options.waitingBudgetChars,
+    recentBudgetChars: options.recentBudgetChars,
+    handoverChars: options.handoverChars,
   });
 
   return {

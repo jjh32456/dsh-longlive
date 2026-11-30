@@ -13,6 +13,8 @@ import { memoryError, memoryRootFromConfig } from './paths.js';
 import { memoryRecall } from './recall.js';
 import { scanCards } from './index.js';
 import { appendAuditRecord } from './audit-records.js';
+// M11: 统一召回入口（brain.mjs）——空命中时给出候选线索，不改变 hits/证据门形状。
+import { selectCards as brainSelectCards } from '../recall/brain.mjs';
 
 export const RECALL_V2_SCHEMA = 'memory-recall-v2/v1';
 export const FAST_ANSWER_MAX_CHARS = 300;
@@ -155,6 +157,16 @@ export function recallV2(args = {}, config = {}) {
     });
     if (hits.length >= topK) break;
   }
+  // M11 委托 brain.mjs：本路零命中时，用统一召回入口的选卡结果补 didYouMean（只给线索，
+  // 不伪造 hits、不放宽证据门；brain 不可用/无命中时保持空数组，输出与改造前一致）。
+  let didYouMean = [];
+  if (hits.length === 0) {
+    try {
+      const candidates = brainSelectCards(root, query, { maxItems: 5 });
+      didYouMean = (Array.isArray(candidates?.items) ? candidates.items : [])
+        .map((item) => String(item.title ?? '')).filter((title) => title !== '').slice(0, 5);
+    } catch { /* 委托失败不改写召回结论 */ }
+  }
   const gate = evidenceGate({ hits, question: query });
   // 1.8.2 D2: no auto-card read; hits are curated cards only.
   const curatedHits = hits.slice(0, Math.min(2, topK));
@@ -182,7 +194,7 @@ export function recallV2(args = {}, config = {}) {
     includeForgotten,
     confidence: finalGate.confidence,
     hits,
-    didYouMean: [],
+    didYouMean,
     slowPath: fastAnswer === null,
     fastAnswer,
     evidenceGate: finalGate,

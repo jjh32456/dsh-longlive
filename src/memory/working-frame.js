@@ -33,12 +33,24 @@ import {
   verifyProtectedFile,
   writeProtectedJson,
 } from '../role/writeprotect.js';
+import { appendGateLog } from '../recall/gate-log.mjs';
 
 export const FRAME_SCHEMA = 'working-frame/v1';
 export const FRAME_TTL_MS = 30 * 60 * 1000;
 export const TOPIC_SIMILARITY_THRESHOLD = 0.35;
 export const INJECTION_ORDER = Object.freeze(['boot', 'shared', 'working', 'recall']);
 export const CLOCK_TOLERANCE_MS = 5000;
+
+// —— D12 工作帧四字段（§4 ①；阈值只来自计划：80/80/5/80/540/300/4 KiB/256 KiB）——
+export const WORKING_FIELDS = Object.freeze(['lastUserTask', 'nextStep', 'touchedFiles', 'lastDecision']);
+export const WORKING_FIELD_MAX_CHARS = 80;
+export const WORKING_TOUCHED_FILES_MAX = 5;
+export const WORKING_TOUCHED_TOTAL_CHARS = 300;
+export const WORKING_FOCUS_TOTAL_CHARS = 540;
+export const WORKING_INJECT_MAX_CHARS = 300;
+export const WORKING_UNSET = Object.freeze({ unset: true });
+export const WORKING_AUDIT_MIGRATE_BYTES = 256 * 1024;
+export const WORKING_AUDIT_ROTATE_MAX = 3;
 
 export class WorkingFrameError extends Error {
   constructor(code, message, detail = undefined) {
@@ -140,6 +152,104 @@ export function entitiesFromText(text, limit = 8) {
 }
 
 /**
+ * D12: real-user message filter — injected blocks (auto recall / boot / shared) never
+ * become the working task. Keeps the 4-field extraction honest.
+ */
+export function isRealUserMessage(message) {
+  if (!isHumanMessage(message)) return false;
+  if (isInjectedMessage(message)) return false;
+  return !textOfMessage(message).trimStart().startsWith(AUTO_TEXT_MARK);
+}
+
+function clipWorkingText(value, max = WORKING_FIELD_MAX_CHARS) {
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
+  if (text === '') return '';
+  return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
+}
+
+const WORKING_TOOL_VERBS = 'read|write|edit|open|update|patch|apply_patch|create|delete|glob|grep|ls|stat';
+const WORKING_TOOL_RE = new RegExp(`(?:^|\\s)(?:${WORKING_TOOL_VERBS})\\s+(?:"([^"]+)"|'([^']+)'|(\\S+))`, 'gi');
+
+function looksLikePath(token) {
+  const value = String(token ?? '').trim().replace(/^[('"\[]+|[)'".,;:\]]+$/g, '');
+  if (value === '' || value.length > 200) return false;
+  return /[\\/]/.test(value) || /\.(?:js|mjs|cjs|ts|tsx|jsx|json|jsonl|md|txt|ps1|py|css|html|yml|yaml)$/i.test(value);
+}
+
+/** touchedFiles: basenames of paths passed to tool verbs, first-appearance order, ≤5, total ≤300. */
+export function touchedFilesFromMessages(messages) {
+  const out = [];
+  const seen = new Set();
+  let total = 0;
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (!message || typeof message !== 'object') continue;
+    if (message.role !== 'tool' && message.role !== 'toolResult') continue;
+    const text = textOfMessage(message);
+    if (text === '') continue;
+    WORKING_TOOL_RE.lastIndex = 0;
+    let match;
+    while ((match = WORKING_TOOL_RE.exec(text)) !== null) {
+      const target = match[1] ?? match[2] ?? match[3] ?? '';
+      if (!looksLikePath(target)) continue;
+      const base = String(target).replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+      if (!base || seen.has(base)) continue;
+      const cost = base.length + (out.length > 0 ? 1 : 0);
+      if (out.length >= WORKING_TOUCHED_FILES_MAX) break;
+      if (total + cost > WORKING_TOUCHED_TOTAL_CHARS) break;
+      seen.add(base);
+      out.push(base);
+      total += cost;
+    }
+  }
+  return out;
+}
+
+function extractWorkingLine(text, pattern) {
+  const match = pattern.exec(String(text ?? ''));
+  return match ? clipWorkingText(match[1]) : '';
+}
+
+const NEXT_STEP_RE = /(?:下一步|接下来|接着|然后)[：:，,、\s]*([^\n。；;]{1,120})/;
+const DECISION_RE = /(?:决定|决策|采用|选定|选择)[：:，,、\s]*([^\n。；;]{1,120})/;
+
+/** Pure extractor for the 4 working fields (null/absent → explicit unset marker, never ''). */
+export function extractWorkingFields(messages = []) {
+  const list = Array.isArray(messages) ? messages : [];
+  let lastUser = null;
+  let lastAssistant = null;
+  for (const message of list) {
+    if (isRealUserMessage(message)) lastUser = message;
+    const role = String(message?.role ?? '');
+    if (role === 'assistant' || role === 'ai') lastAssistant = message;
+  }
+  const userText = lastUser ? textOfMessage(lastUser) : '';
+  const assistantText = lastAssistant ? textOfMessage(lastAssistant) : '';
+  return {
+    lastUserTask: clipWorkingText(userText) || WORKING_UNSET,
+    nextStep: extractWorkingLine(assistantText, NEXT_STEP_RE) || WORKING_UNSET,
+    touchedFiles: touchedFilesFromMessages(list),
+    lastDecision: extractWorkingLine(assistantText, DECISION_RE) || WORKING_UNSET,
+  };
+}
+
+function normalizeWorkingFields(input) {
+  const source = input && typeof input === 'object' ? input : {};
+  return {
+    lastUserTask: source.lastUserTask ?? WORKING_UNSET,
+    nextStep: source.nextStep ?? WORKING_UNSET,
+    touchedFiles: Array.isArray(source.touchedFiles) ? source.touchedFiles.slice(0, WORKING_TOUCHED_FILES_MAX) : (source.touchedFiles ?? WORKING_UNSET),
+    lastDecision: source.lastDecision ?? WORKING_UNSET,
+  };
+}
+
+function workingFieldText(value) {
+  if (value === undefined || value === null) return '';
+  if (Array.isArray(value)) return value.filter((item) => item !== undefined && item !== null && item !== WORKING_UNSET).join('、');
+  if (typeof value === 'object') return value.unset === true ? '' : '';
+  return String(value).trim();
+}
+
+/**
  * EA-05: real per-turn focus updater — extracts the last human message and records
  * this turn's focus into the frame stack (so the NEXT turn can inject it).
  */
@@ -151,14 +261,16 @@ export function updateFrameFromMessages({ store, sessionId, messages, turn = 0 }
   }
   const query = human ? textOfMessage(human) : '';
   if (query.trim() === '') return { ok: false, code: 'E_NO_HUMAN_MESSAGE' };
+  const fields = extractWorkingFields(list);
   const result = store.updateFocus({
     sessionId,
     entities: entitiesFromText(query),
     anchors: [],
     turn: Number.isInteger(turn) && turn >= 0 ? turn : 0,
     query,
+    fields,
   });
-  return { ...result, query };
+  return { ...result, query, fields };
 }
 
 /**
@@ -251,8 +363,94 @@ export function createWorkingFrameStore(options = {}) {
     return bootWall + elapsed;
   }
 
+  // §4 ①：skip 事件内存级去重（同一 session+code 只落一次，防刷盘）；门事件一律走生产 gate-log。
+  const skipNotified = new Set();
+  function gateEvent(sessionId, event, decision, reason, detail = {}) {
+    try {
+      appendGateLog(memoryRoot, {
+        sessionId: sessionId ?? null,
+        turn: Number.isInteger(detail.turn) ? detail.turn : 0,
+        gate: event,
+        decision,
+        reason,
+        evidence: Array.isArray(detail.evidence) ? detail.evidence : [],
+      });
+    } catch {
+      /* gate log must never block injection */
+    }
+  }
+  function notifySkip(sessionId, code, detail = {}) {
+    const key = `${safeSessionId(sessionId)}|${code}`;
+    if (skipNotified.has(key)) return;
+    skipNotified.add(key);
+    // B3 C3：门事件不允许写 skip（gate-log 当日 skip 必须为 0）。帧过期是告警事实，
+    // 记 warn + 稳定原因码；事件名同步改成 hg.d12.frame-expired（旧名不再出现）。
+    gateEvent(sessionId, 'hg.d12.frame-expired', 'warn', String(code), { turn: detail.turn ?? 0, evidence: [] });
+  }
+
+  // §4 ①：audit.jsonl 首启迁移（>256 KiB 先复制+记录副本 sha，再按行切 ≤256 KiB 分片，rotate≤3）。
+  // 失败 fail closed：原 live 文件一字不动。
+  let auditMigrated = false;
+  function sha256Bytes(buffer) {
+    return crypto.createHash('sha256').update(buffer).digest('hex');
+  }
+  function migrateAuditOnce() {
+    if (auditMigrated) return;
+    auditMigrated = true;
+    try {
+      const stat = fs.statSync(paths.audit);
+      const liveBytes = stat.size;
+      if (!stat.isFile() || liveBytes <= WORKING_AUDIT_MIGRATE_BYTES) return;
+      const live = fs.readFileSync(paths.audit);
+      const liveSha = sha256Bytes(live);
+      const stamp = nowIso(now).replace(/[:.]/g, '-');
+      const copyFile = path.join(paths.dir, `audit.migrate-${stamp}.jsonl`);
+      fs.mkdirSync(paths.dir, { recursive: true });
+      fs.copyFileSync(paths.audit, copyFile);
+      const copyBuffer = fs.readFileSync(copyFile);
+      const copyBytes = copyBuffer.length;
+      const copySha = sha256Bytes(copyBuffer);
+      if (copySha !== liveSha) return; // fail closed: copy mismatch, keep original
+      const chunks = [];
+      let current = '';
+      let currentBytes = 0;
+      for (const line of live.toString('utf8').split('\n')) {
+        if (line === '') continue;
+        const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
+        if (current !== '' && currentBytes + lineBytes > WORKING_AUDIT_MIGRATE_BYTES) {
+          chunks.push(current);
+          current = `${line}\n`;
+          currentBytes = lineBytes;
+        } else {
+          current += `${line}\n`;
+          currentBytes += lineBytes;
+        }
+      }
+      if (current !== '') chunks.push(current);
+      if (chunks.length < 2) return;
+      const keep = chunks.slice(-WORKING_AUDIT_ROTATE_MAX);
+      for (let index = 0; index < keep.length; index += 1) {
+        const isLive = index === keep.length - 1;
+        const name = isLive ? 'audit.jsonl' : `audit.${keep.length - 1 - index}.jsonl`;
+        writeAtomic(path.join(paths.dir, name), keep[index]);
+      }
+      for (const name of fs.readdirSync(paths.dir)) {
+        const match = /^audit\.(\d+)\.jsonl$/.exec(name);
+        if (match && Number(match[1]) >= WORKING_AUDIT_ROTATE_MAX) {
+          try { fs.unlinkSync(path.join(paths.dir, name)); } catch { /* rotation cleanup best effort */ }
+        }
+      }
+      gateEvent(null, 'hg.working.audit.migrate', 'warn', 'audit-migrated', {
+        evidence: [`liveBytes=${liveBytes}`, `liveSha=${liveSha}`, `copyBytes=${copyBytes}`, `copySha=${copySha}`],
+      });
+    } catch {
+      /* migration is fail-closed: leave the original audit file untouched */
+    }
+  }
+
   function audit(event, detail) {
     try {
+      migrateAuditOnce();
       fs.mkdirSync(path.dirname(paths.audit), { recursive: true });
       fs.appendFileSync(paths.audit, `${JSON.stringify({ schema: 'working-frame-audit/v1', at: nowIso(now), event, ...detail })}\n`, 'utf8');
     } catch {
@@ -319,7 +517,7 @@ export function createWorkingFrameStore(options = {}) {
     return { ok: true, path: file, frame: value };
   }
 
-  function newFrame({ sessionId, entities = [], anchors = [], turn = 0, frameNo = 1, prevFrameId = null }) {
+  function newFrame({ sessionId, entities = [], anchors = [], turn = 0, frameNo = 1, prevFrameId = null, fields = null }) {
     const wall = nowMs(now);
     return {
       schema: FRAME_SCHEMA,
@@ -330,6 +528,7 @@ export function createWorkingFrameStore(options = {}) {
       focus: {
         entities: [...new Set(entities.filter((entity) => typeof entity === 'string' && entity.trim() !== ''))].slice(0, 30),
         anchors: Array.isArray(anchors) ? anchors.slice(0, 20) : [],
+        ...normalizeWorkingFields(fields),
       },
       ttlMs,
       lastUsedAtMs: wall,
@@ -400,7 +599,7 @@ export function createWorkingFrameStore(options = {}) {
     }
   }
 
-  function updateFocusUnlocked({ sessionId, entities = [], anchors = [], turn = 0, query = '' }) {
+  function updateFocusUnlocked({ sessionId, entities = [], anchors = [], turn = 0, query = '', fields = null }) {
     const loaded = load(sessionId);
     const wall = nowMs(now);
     // §16.8 A：帧被篡改/缺侧车 → fail closed，绝不把坏帧当有效帧继续写。
@@ -408,7 +607,7 @@ export function createWorkingFrameStore(options = {}) {
       return { ok: false, code: loaded.code ?? 'E_INTEGRITY_TAMPER', message: loaded.message ?? '帧完整性校验失败' };
     }
     if (!loaded.present) {
-      const frame = newFrame({ sessionId: safeSessionId(sessionId), entities, anchors, turn, frameNo: 1 });
+      const frame = newFrame({ sessionId: safeSessionId(sessionId), entities, anchors, turn, frameNo: 1, fields });
       save(sessionId, frame);
       return { ok: true, switched: true, reason: 'new', frame };
     }
@@ -427,16 +626,22 @@ export function createWorkingFrameStore(options = {}) {
         turn,
         frameNo: (current.frameNo ?? 1) + 1,
         prevFrameId: current.frameId ?? null,
+        fields,
       });
       save(sessionId, frame);
       return { ok: true, switched: true, reason: expired ? 'expired' : 'topic-switch', archiveFile, frame };
     }
     const mergedEntities = [...new Set([...(current.focus?.entities ?? []), ...entities])].slice(0, 30);
     const mergedAnchors = [...(current.focus?.anchors ?? []), ...anchors];
+    const fieldSource = fields ?? current.focus ?? {};
     const next = {
       ...current,
       turnRange: [current.turnRange?.[0] ?? 0, Math.max(current.turnRange?.[1] ?? 0, Number.isInteger(turn) ? turn : 0)],
-      focus: { entities: mergedEntities, anchors: mergedAnchors.slice(0, 20) },
+      focus: {
+        entities: mergedEntities,
+        anchors: mergedAnchors.slice(0, 20),
+        ...normalizeWorkingFields(fieldSource),
+      },
       lastUsedAtMs: wall,
       lastUsedAt: new Date(wall).toISOString(),
       updatedAt: new Date(wall).toISOString(),
@@ -447,22 +652,67 @@ export function createWorkingFrameStore(options = {}) {
     return { ok: true, switched: false, reason: 'merged', frame: next };
   }
 
+  /**
+   * D12 injection renderer: 4 fields on top of focus/anchors, ≤300 chars.
+   * Drop order (whole item): lastUserTask → nextStep → touchedFiles → lastDecision.
+   */
+  function renderInjectionText(frame) {
+    const focus = frame?.focus ?? {};
+    const entities = (focus.entities ?? []).slice(0, 8);
+    const turnRange = Array.isArray(frame?.turnRange) ? `${frame.turnRange[0]}-${frame.turnRange[1]}` : '?';
+    const head = `【工作帧】焦点：${entities.length > 0 ? entities.join('、') : '（无）'}（轮次 ${turnRange}）`;
+    const anchorLines = (focus.anchors ?? []).map((anchor) => anchor?.oneLine).filter(Boolean).slice(0, 4);
+    const fixed = [head];
+    if (anchorLines.length > 0) fixed.push(`锚点：${anchorLines.join('；')}`);
+    const labels = { lastUserTask: '任务', nextStep: '下一步', touchedFiles: '改动', lastDecision: '决定' };
+    const present = {};
+    for (const name of WORKING_FIELDS) {
+      const text = workingFieldText(focus[name]);
+      if (text !== '') present[name] = `${labels[name]}：${text}`;
+    }
+    const before = WORKING_FIELDS.reduce((sum, name) => sum + (present[name] ? present[name].length : 0), 0);
+    const dropOrder = [...WORKING_FIELDS];
+    const dropped = [];
+    const render = () => [...fixed, ...WORKING_FIELDS.filter((name) => present[name]).map((name) => present[name])].join('\n');
+    let text = render();
+    while (text.length > WORKING_INJECT_MAX_CHARS && dropOrder.length > 0) {
+      const name = dropOrder.shift();
+      if (present[name]) {
+        delete present[name];
+        dropped.push(name);
+        text = render();
+      }
+    }
+    if (text.length > WORKING_INJECT_MAX_CHARS) text = `${text.slice(0, WORKING_INJECT_MAX_CHARS - 1)}…`;
+    return { text, dropped, before, after: text.length };
+  }
+
   /** Injection decision: unexpired frame only; rollback fails closed; never delete. */
   function frameForInjection({ sessionId, caller = null }) {
     const loaded = load(sessionId);
-    if (!loaded.present) return { inject: false, code: 'E_NO_FRAME' };
-    if (loaded.frame === null) return { inject: false, code: loaded.code ?? 'E_INTEGRITY_TAMPER' };
+    if (!loaded.present) {
+      notifySkip(sessionId, 'E_NO_FRAME', { turn: 0 });
+      return { inject: false, code: 'E_NO_FRAME' };
+    }
+    if (loaded.frame === null) {
+      const code = loaded.code ?? 'E_INTEGRITY_TAMPER';
+      notifySkip(sessionId, code, { turn: 0 });
+      return { inject: false, code };
+    }
     const frame = loaded.frame;
+    const turn = Array.isArray(frame.turnRange) ? frame.turnRange[1] : 0;
     if (caller !== null) {
       try {
         assertFrameReadable(frame, caller);
       } catch (error) {
+        notifySkip(sessionId, error.code ?? 'E_FRAME_PRIVATE', { turn });
         return { inject: false, code: error.code ?? 'E_FRAME_PRIVATE', message: error.message };
       }
     }
     try {
       clockGuard(frame);
     } catch (error) {
+      notifySkip(sessionId, error.code, { turn });
       return { inject: false, code: error.code, message: error.message };
     }
     if (isExpired(frame)) {
@@ -474,9 +724,21 @@ export function createWorkingFrameStore(options = {}) {
         }
         audit('frame.stale', { sessionId: safeSessionId(sessionId), frameId: frame.frameId ?? null });
       }
+      notifySkip(sessionId, 'E_FRAME_EXPIRED', { turn });
       return { inject: false, code: 'E_FRAME_EXPIRED', frame };
     }
-    return { inject: true, frame, text: renderBlock(frame) };
+    const rendered = renderInjectionText(frame);
+    if (rendered.dropped.length > 0) {
+      gateEvent(sessionId, 'hg.d12.truncate', 'warn', 'field-budget', {
+        turn,
+        evidence: [
+          `dropped=${rendered.dropped.join(',')}`,
+          `before=${rendered.before}`,
+          `after=${rendered.after}`,
+        ],
+      });
+    }
+    return { inject: true, frame, text: rendered.text, dropped: rendered.dropped };
   }
 
   /** ≤300 chars block; truncated in that order: anchors → entities. */
@@ -508,6 +770,7 @@ export function createWorkingFrameStore(options = {}) {
     updateFocus,
     frameForInjection,
     renderBlock,
+    renderInjectionText,
     isExpired,
     topicChanged,
     archive,

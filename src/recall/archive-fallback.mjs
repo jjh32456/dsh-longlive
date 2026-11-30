@@ -1,22 +1,43 @@
 /**
- * 1.8.8 M2 归档兜底：常规召回 + 链路命中合计为 0 时，去历史会话归档里找线索。
+ * 1.8.8 M2 归档兜底 / 2.0.0 W3b（M32）冷档 fail-closed 门。
  *
- * 接口约定（与 archive-search.mjs 的作者对齐，**不得抛**）：
- *   `export async function searchArchive({ memoryRoot, queryText, limit = 3 })`
- *   → `{ items: [{ archivePath, sessionId, turn, seq, ts, excerpt, matchedTerms }], stats }`
+ * 接口约定：
+ *   `searchArchive({ memoryRoot, queryText, limit = 3 })`
+ *   → `{ items: [{ archivePath, sessionId, turn, seq, ts, excerpt, matchedTerms, sha256, mark }], stats }`
  *
  * 本模块职责：
- *   - 动态加载 archive-search.mjs（模块不存在/加载失败 → `archiveUnavailable`，静默回落）；
- *   - 调用 searchArchive 并吞掉一切异常（fail-open：最多这一轮不注入归档）；
+ *   - 动态加载 archive-search.mjs（模块不存在/加载失败 → 归档离线，按 fail-closed 抛）；
+ *   - 按 archive-state/v1 判定冷档是否可用（见下方五状态→五码映射）；
  *   - 把命中渲染成【自动想起·归档】块：≤3 条、≤800 tokens、每条带 session/turn/归档路径，
- *     逐条过隐私扫描（命中即整条丢弃；扫描器抛错也按命中处理）。
+ *     逐条过隐私扫描（命中即整条丢弃；扫描器抛错也按命中处理）；摘要 ≤120 字（W12）。
  *
- * 注意：动态 import 用 `new URL('./archive-search.mjs', import.meta.url)` 而不是字符串字面量，
- * 原因有两个：① 该模块由另一条线并行开发，打包时可能尚不存在，字面量 import 会被
- * packaging 测试判为「包内相对 import 解析不到」；② 运行时缺失必须能 fail-open。
+ * 2.0.0 判定序（冻结计划 v3.6.4 §4⑧ / §14 D19）：
+ *   ① 读 state（缺省 <memoryRoot>/.longlive/archive-state.json）：JSON/schema/status 非法 →
+ *      offline 归并（旧码 STATE_INVALID 只作 internal reason）；
+ *   ② configured = 显式 archiveRoot 非空 ∨ state.archiveRoot 非空；未配置 → 旧语义静默空（W10）；
+ *   ③ state.status=offline → 抛 E_HG_ARCHIVE_OFFLINE（W5）；
+ *   ④ status=wrong-volume / readonly / low-space → 只降级不抛（v1 not_run；Node 无卷 GUID API）；
+ *   ⑤ status=ok → 读 memoryRoot/.longlive/archive-digest 的 manifest，字节级复算 manifestSha，
+ *      校验 schema=archive-digest/v1 与 index size+sha：manifest 缺 → E_HG_ARCHIVE_OFFLINE；
+ *      坏/schema 不符/index 不符/state.manifestSha 过期 → E_HG_ARCHIVE_MIGRATE_MISMATCH（W6）；
+ *   ⑥ searcher 模块缺失 → E_HG_ARCHIVE_OFFLINE（reason=searcher-unavailable）；
+ *   ⑦ stats.indexReady !== true → E_HG_ARCHIVE_MIGRATE_MISMATCH；
+ *   ⑧ 可用 → { ok:true, available:true, items ≤3, stats:{...stats, manifestSha}, manifestSha }。
+ *   failOpen:true（或 failClosed:false）只用于诊断：不抛，返回 {ok:false, diagnostic:true, code}（W11）。
  */
 
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
 import { defaultPrivacyScan, estimateTokens, sanitizeDataText } from './recall-core.mjs';
+import {
+  ARCHIVE_STATE_CODES,
+  archiveStatePathFor,
+  evaluateArchiveGate,
+  readArchiveManifest,
+  readArchiveState,
+} from './archive-state.mjs';
 
 export const ARCHIVE_SOURCE = 'archive';
 export const ARCHIVE_TEXT_MARK = '【自动想起·归档】';
@@ -27,6 +48,14 @@ export const ARCHIVE_DEFAULTS = Object.freeze({
   maxExcerptTokens: 240,
   limit: 3,
 });
+/** W12：注入摘要上限 120 字；archive-search 的 EXCERPT_MAX_CHARS=400 保留作对照。 */
+export const ARCHIVE_SUMMARY_MAX_CHARS = 120;
+
+const CODE_OFFLINE = ARCHIVE_STATE_CODES[0];
+const CODE_READONLY = ARCHIVE_STATE_CODES[1];
+const CODE_LOW_SPACE = ARCHIVE_STATE_CODES[2];
+const CODE_WRONG_VOLUME = ARCHIVE_STATE_CODES[3];
+const CODE_MIGRATE = ARCHIVE_STATE_CODES[4];
 
 // 近似重复（同一片段被轻微编辑过）的大改阈值；真正的重复靠「归一化后互为子串」判。
 // 0.6 会把只共享模板前缀的不同片段误判成重复（实测：'第四条归档片段' 对
@@ -151,7 +180,10 @@ export function renderArchiveBlock(rawItems, {
     if (items.length >= capItems) break;
     const item = normalizeArchiveItem(raw);
     if (!item) { dropped.push({ reason: 'invalid' }); continue; }
-    const excerpt = sanitizeDataText(item.excerpt, maxExcerptTokens);
+    // W12：注入摘要压到 ≤120 字（sanitizeDataText 的 token 上限只是第一道闸）。
+    const excerpt = Array.from(sanitizeDataText(item.excerpt, maxExcerptTokens))
+      .slice(0, ARCHIVE_SUMMARY_MAX_CHARS)
+      .join('');
     if (excerpt === ''
       || privacyBlocked(privacyScan, excerpt)
       || privacyBlocked(privacyScan, item.archivePath)
@@ -199,26 +231,149 @@ export function renderArchiveBlock(rawItems, {
 }
 
 /**
- * 调 searchArchive（动态加载 + 全 try/catch，绝不抛）。
- * @returns {Promise<{available:boolean, ok:boolean, items:object[], stats:object|null, error:string|null, detail?:string}>}
+ * 冷档兜底门：state → 五状态/五码判定 → digest 校验 → 调用 searchArchive。
+ *
+ * fail-closed（默认）：不可用即抛 `error.code`（A6 五码族，v1 实际只抛
+ * E_HG_ARCHIVE_OFFLINE / E_HG_ARCHIVE_MIGRATE_MISMATCH 两条）；
+ * 诊断（failOpen:true 或 failClosed:false）：不抛，返回 `{ok:false, diagnostic:true, code}`。
+ * 未配置（无显式 archiveRoot 且 state 未写）→ 旧语义静默空，不抛（W10）。
+ *
+ * @returns {Promise<{ok:boolean, available:boolean, configured?:boolean, items:object[], stats:object|null, manifestSha:string|null, code?:string|null, diagnostic?:boolean, failOpen?:boolean, reason?:string}>}
  */
 export async function searchArchiveFallback({
   memoryRoot,
   queryText,
   limit = ARCHIVE_DEFAULTS.limit,
   loadModule,
+  archiveRoot = '',
+  archiveStatePath = '',
+  failOpen = false,
+  failClosed = true,
 } = {}) {
-  const loaded = await loadArchiveSearcher({ loadModule });
-  if (!loaded.ok) {
-    return { available: false, ok: false, items: [], stats: null, error: loaded.code ?? 'E_ARCHIVE_UNAVAILABLE', detail: loaded.detail ?? null };
+  const root = typeof memoryRoot === 'string' ? memoryRoot.trim() : '';
+  const declaredRoot = typeof archiveRoot === 'string' ? archiveRoot.trim() : '';
+  const explicitStatePath = typeof archiveStatePath === 'string' ? archiveStatePath.trim() : '';
+  const statePath = explicitStatePath !== '' ? explicitStatePath : (root !== '' ? archiveStatePathFor(root) : null);
+  const diagnostic = failOpen === true || failClosed === false;
+
+  const fail = (code, reason, extra = {}) => {
+    const stats = extra.stats ?? null;
+    if (diagnostic) {
+      return {
+        ok: false,
+        available: false,
+        configured: extra.configured !== false,
+        code,
+        reason,
+        diagnostic: true,
+        failOpen: true,
+        items: [],
+        stats,
+        manifestSha: extra.manifestSha ?? null,
+        error: code,
+        detail: extra.detail ?? null,
+      };
+    }
+    const error = new Error(`${code}: ${reason}`);
+    error.code = code;
+    error.reason = reason;
+    error.manifestSha = extra.manifestSha ?? null;
+    error.detail = extra.detail ?? null;
+    throw error;
+  };
+  const degrade = (code, reason, extra = {}) => ({
+    ok: false,
+    available: false,
+    configured: true,
+    code,
+    reason,
+    degraded: true,
+    diagnostic: false,
+    failOpen: diagnostic,
+    items: [],
+    stats: null,
+    manifestSha: extra.manifestSha ?? null,
+    error: code,
+    detail: extra.detail ?? null,
+  });
+
+  const stateRead = readArchiveState(statePath);
+  const state = stateRead.ok === true ? stateRead.state : null;
+  if (stateRead.ok !== true) {
+    // 坏 state（JSON/schema/status）→ offline 归并；旧码 STATE_INVALID 只留在 reason 里。
+    return fail(CODE_OFFLINE, 'state-invalid', { detail: stateRead.reason ?? null, configured: declaredRoot !== '' });
   }
+  const gate = evaluateArchiveGate(state, { archiveRoot: declaredRoot });
+  const configured = gate.configured === true || declaredRoot !== '';
+  if (configured !== true) {
+    // W10：未配置 → 旧语义静默空（不抛、不注入、不报码）。
+    return { ok: true, available: false, configured: false, items: [], stats: null, manifestSha: null, code: null, error: null };
+  }
+  if (gate.ok !== true) {
+    return fail(CODE_OFFLINE, 'state-invalid', { detail: gate.detail ?? null });
+  }
+  if (gate.code === CODE_OFFLINE) {
+    return fail(CODE_OFFLINE, 'state-offline', { detail: state?.code ?? null });
+  }
+  if (gate.code === CODE_WRONG_VOLUME) return degrade(CODE_WRONG_VOLUME, 'state-wrong-volume');
+  if (gate.code === CODE_READONLY) return degrade(CODE_READONLY, 'state-readonly');
+  if (gate.code === CODE_LOW_SPACE) return degrade(CODE_LOW_SPACE, 'state-low-space');
+
+  // state=ok：memoryRoot 上的 digest 才是检索锚；显式 archiveRoot 只决定「卷在哪」。
+  const searchRoot = root !== '' ? root : (declaredRoot !== '' ? declaredRoot : String(state?.archiveRoot ?? ''));
+  const digest = readArchiveManifest(searchRoot, { archiveRoot: declaredRoot !== '' ? declaredRoot : (state?.archiveRoot ?? null) });
+  if (digest.ok !== true) {
+    const reason = String(digest.reason ?? 'digest-unreadable');
+    const missing = reason === 'manifest-missing' || reason === 'manifest-unreadable' || reason === 'index-missing';
+    return fail(missing ? CODE_OFFLINE : CODE_MIGRATE, missing ? 'digest-missing' : reason, {
+      manifestSha: digest.manifestSha ?? null,
+    });
+  }
+  // W8/W9：manifestSha 必须由 manifest 文件字节独立复算（与 archive-search 的读锚同口径）。
+  let manifestSha = digest.manifestSha ?? null;
   try {
-    const result = await loaded.searchArchive({ memoryRoot, queryText, limit });
-    const items = Array.isArray(result?.items) ? result.items.map(normalizeArchiveItem).filter(Boolean) : [];
-    return { available: true, ok: true, items, stats: result?.stats && typeof result.stats === 'object' ? result.stats : null, error: null };
+    const rawManifest = readFileSync(digest.path);
+    const recomputed = createHash('sha256').update(rawManifest).digest('hex');
+    if (manifestSha !== null && recomputed !== manifestSha) {
+      return fail(CODE_MIGRATE, 'manifest-sha-unstable', { manifestSha: recomputed });
+    }
+    manifestSha = recomputed;
   } catch (error) {
-    return { available: true, ok: false, items: [], stats: null, error: 'E_ARCHIVE_SEARCH', detail: String(error?.message ?? error) };
+    return fail(CODE_OFFLINE, 'manifest-unreadable', { detail: String(error?.message ?? error) });
   }
+  if (digest.indexReady !== true) {
+    return fail(CODE_MIGRATE, String(digest.reason ?? 'index-not-ready'), { manifestSha });
+  }
+  if (state && typeof state.manifestSha === 'string' && state.manifestSha !== manifestSha) {
+    // 归档 index 在 state 写入之后被重建/换卷 → 迁移不一致，不能静默按旧索引召回。
+    return fail(CODE_MIGRATE, 'state-manifest-mismatch', { manifestSha });
+  }
+
+  const loaded = await loadArchiveSearcher({ loadModule });
+  if (loaded.ok !== true) {
+    return fail(CODE_OFFLINE, 'searcher-unavailable', { detail: loaded.code ?? null, manifestSha });
+  }
+  let result;
+  try {
+    result = await loaded.searchArchive({ memoryRoot: searchRoot, queryText, limit });
+  } catch (error) {
+    return fail(CODE_OFFLINE, 'searcher-error', { detail: String(error?.message ?? error), manifestSha });
+  }
+  const stats = result?.stats && typeof result.stats === 'object' ? { ...result.stats, manifestSha } : null;
+  if (stats === null || stats.indexReady !== true) {
+    return fail(CODE_MIGRATE, String(stats?.reason ?? 'index-not-ready'), { stats, manifestSha });
+  }
+  const items = Array.isArray(result?.items) ? result.items.map(normalizeArchiveItem).filter(Boolean) : [];
+  return {
+    ok: true,
+    available: true,
+    configured: true,
+    items,
+    stats,
+    manifestSha,
+    code: null,
+    error: null,
+  };
 }
 
 /** 归档条目 → recall-log 的 injected[] 形状（path 用归档文件路径，来源 source:'archive'）。 */

@@ -13,6 +13,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 import { memoryRootFromConfig, resolveInside, relativePath, memoryError } from './paths.js';
+import { withWriteEvidence as landWithWriteEvidence, UNIMPLEMENTED_CODE as LAND_UNIMPLEMENTED_CODE } from './land.mjs';
 import {
   parseFrontmatter, dayString, isoStamp, isDayString,
 } from './frontmatter.js';
@@ -608,7 +609,7 @@ export function resolveConsolidationProposal(args = {}, config = {}) {
  * every proposal of the newest scanned day is resolved, a new
  * `lastConsolidated`. No card is ever edited.
  */
-export function memoryConsolidate(args = {}, config = {}) {
+function memoryConsolidateLegacy(args = {}, config = {}) {
   if (args.apply === true) {
     throw memoryError('E_READ_ONLY', 'memory_consolidate 只出提案，不支持 apply — 请人工决定后再改卡');
   }
@@ -813,3 +814,21 @@ export function memoryConsolidate(args = {}, config = {}) {
 export {
   contentTokens, buildCardIndex, cosineScore, coverageScore, pickQuote, pickClaim, paragraphUnits,
 };
+
+/**
+ * M12/M13/M15 出口委托：land.mjs（落盘门，批次 B）。
+ * land 未实现时如实回退旧路径（不双写、不静默吞错）；land 实现后同一入口自动切到新路径。
+ */
+function landDoubleRoute(name, legacy) {
+  try {
+    return landWithWriteEvidence(name, legacy);
+  } catch (error) {
+    if (error?.code === LAND_UNIMPLEMENTED_CODE) return legacy();
+    throw error;
+  }
+}
+
+/** 工具入口：memory_consolidate。委托 land 落盘门（未实现时回退旧路径）。 */
+export function memoryConsolidate(args = {}, config = {}) {
+  return landDoubleRoute('memory_consolidate', () => memoryConsolidateLegacy(args, config));
+}

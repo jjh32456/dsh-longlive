@@ -105,3 +105,131 @@ export function readCardLifecycle(cardPath, options = {}) {
 export function lifecycleLabel(card) {
   return isHistorical(card) ? '历史口径' : null;
 }
+
+// ---------------------------------------------------------------------------
+// 批 C（M20）：historical 迁移（写生命周期轴 + 可选归档移动）
+// ---------------------------------------------------------------------------
+
+/** 把 lifecycle:historical 写进 frontmatter（只动这一行，不动正文与其它字段）。 */
+function withHistoricalFrontmatter(text) {
+  const src = typeof text === 'string' ? text : '';
+  const block = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(\r?\n|$)/.exec(src);
+  if (!block) return `---\nlifecycle: historical\n---\n\n${src}`;
+  if (/^[ \t]*lifecycle[ \t]*:/m.test(block[1])) {
+    return src.replace(/^([ \t]*lifecycle[ \t]*:[ \t]*).+$/m, '$1historical');
+  }
+  return `---\n${block[1]}\nlifecycle: historical\n---\n${src.slice(block[0].length)}`;
+}
+
+function resolveCardFile(memoryRoot, rel) {
+  if (typeof rel !== 'string' || rel.trim() === '') return null;
+  return path.isAbsolute(rel) ? rel : path.resolve(String(memoryRoot), rel);
+}
+
+/**
+ * 标记单张卡为 historical（幂等；已是 historical 则 written:false）。
+ * 绝不改 status，绝不删正文；写失败抛错，不静默成功。
+ */
+export function markCardHistorical(memoryRoot, rel, { now = new Date() } = {}) {
+  const file = resolveCardFile(memoryRoot, rel);
+  if (!file) throw Object.assign(new Error('E_LIFECYCLE_PATH'), { code: 'E_LIFECYCLE_PATH' });
+  if (readLifecycleFromText(safeRead(file)) === 'historical') {
+    return { ok: true, written: false, rel, lifecycle: 'historical' };
+  }
+  const src = safeRead(file);
+  if (src === null) throw Object.assign(new Error('E_LIFECYCLE_SOURCE_MISSING'), { code: 'E_LIFECYCLE_SOURCE_MISSING' });
+  const next = withHistoricalFrontmatter(src);
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmp, next, 'utf8');
+  fs.renameSync(tmp, file);
+  return { ok: true, written: true, rel, lifecycle: 'historical', at: (now instanceof Date ? now : new Date(now)).toISOString() };
+}
+
+function safeRead(file) {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 迁移入口（批 C）：把给定卡片或「带取代标记的卡」标为 historical。
+ *
+ * - cards: 显式相对路径列表（夹具/维护链用）
+ * - autoDetect: true 时扫描 topics/ 下 frontmatter 含 superseded_by / replaced_by 的卡
+ * - archive: true 时移动到 topics/archive/<YYYY-MM>/（不删内容；INDEX 重建由 archive.mjs 负责）
+ *
+ * 默认只写 lifecycle 字段，不动文件位置——历史过滤（默认召回/注入不含 historical）
+ * 由已有的 recall / trust 路径读取该字段生效。
+ */
+export function migrateHistorical({
+  memoryRoot,
+  now = new Date(),
+  cards = null,
+  autoDetect = true,
+  archive = false,
+} = {}) {
+  const root = typeof memoryRoot === 'string' && memoryRoot.trim() !== '' ? path.resolve(memoryRoot) : null;
+  if (!root) return { ok: false, reason: 'no-memory-root' };
+  const at = now instanceof Date ? now : new Date(now ?? Date.now());
+  const month = `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, '0')}`;
+  const candidates = new Set();
+  if (Array.isArray(cards)) {
+    for (const rel of cards) if (typeof rel === 'string' && rel.trim() !== '') candidates.add(rel.replace(/\\/g, '/'));
+  }
+  if (autoDetect === true && candidates.size === 0) {
+    const topics = path.join(root, 'topics');
+    const walk = (dir) => {
+      let entries = [];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const abs = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name === 'archive') continue;
+          walk(abs);
+        } else if (entry.name.endsWith('.md')) {
+          const text = safeRead(abs);
+          if (text === null) continue;
+          if (/^[ \t]*(superseded_by|replaced_by)[ \t]*:/m.test(text)) {
+            candidates.add(path.relative(root, abs).replace(/\\/g, '/'));
+          }
+        }
+      }
+    };
+    walk(topics);
+  }
+  const report = { ok: true, scanned: candidates.size, migrated: 0, moved: 0, written: [], moved_to: [], errors: [] };
+  for (const rel of candidates) {
+    try {
+      let targetRel = rel;
+      if (archive === true) {
+        const toRel = `topics/archive/${month}/${path.basename(rel)}`;
+        const fromAbs = path.resolve(root, rel);
+        const toAbs = path.resolve(root, toRel);
+        if (!fs.existsSync(fromAbs)) throw Object.assign(new Error('E_LIFECYCLE_SOURCE_MISSING'), { code: 'E_LIFECYCLE_SOURCE_MISSING' });
+        fs.mkdirSync(path.dirname(toAbs), { recursive: true });
+        if (fs.existsSync(toAbs)) throw Object.assign(new Error('E_LIFECYCLE_TARGET_EXISTS'), { code: 'E_LIFECYCLE_TARGET_EXISTS' });
+        // 先写历史字段，再移动：移动后不会留下未标 historical 的旧卡。
+        const marked = markCardHistorical(root, rel, { now: at });
+        fs.renameSync(fromAbs, toAbs);
+        targetRel = toRel;
+        report.moved += 1;
+        report.moved_to.push({ from: rel, to: toRel, written: marked.written });
+      } else {
+        const marked = markCardHistorical(root, rel, { now: at });
+        report.written.push({ rel, written: marked.written });
+      }
+      report.migrated += 1;
+    } catch (error) {
+      report.errors.push({ rel, code: String(error?.code ?? error?.message ?? error) });
+    }
+  }
+  if (report.errors.length > 0) report.ok = false;
+  report.at = (at instanceof Date ? at : new Date()).toISOString();
+  return report;
+}
