@@ -1,7 +1,7 @@
 {
   "name": "@jjh32456/dsh-longlive-panel",
-  "version": "1.8.2",
-  "description": "久视（longlive）共享大脑面板 1.8.2：七页签只读 + 记忆/回忆/遗忘三板块只读展示；1.8.2 修复 longlive 1.8.12 改名后的包名兜底（v2 面不再脱钩），并把 1.8.7–1.8.12 新功能上屏：记忆网络（edges）、蒸馏（canonical/historical + 迁移记录）、强制召回/链路学习/归档兜底、24h 活动窗、自动截断新阈值口径。经长活 M2-G 的受控判定动作（18 动作，能力令牌在宿主内存，不落盘）。",
+  "version": "2.0.0",
+  "description": "久视（longlive）共享大脑面板 2.0.0：20 个只读页签（13 个遗留页 + 7 个 v2 页）；2.0.0 新增硬门状态与门日志、存档盘状态、严格性指标（本地日/UTC 双口径）、召回质量（命中卡/耗卡/程序卡/body 预览）4 页，升级网络（取代/冲突计数）与蒸馏（topics/auto、staging 清退、activeCards≤300）2 页。summary 回 longliveVersion 与 panelApiVersion=3；两包主版本不一致时只读页仍可用、18 个受控动作 fail-closed（E_VERSION_MISMATCH）。动作令牌在宿主内存，不落盘。",
   "type": "module",
   "main": "src/server.js",
   "files": [
@@ -47,14 +47,19 @@
   },
   "homepage": "https://github.com/jjh32456/dsh-longlive/tree/main/panel#readme",
   "engines": {
-    "node": ">=22.13.0"
+    "node": ">=22.13.0",
+    "dsh": ">=0.2.0 <1.0.0"
   },
   "scripts": {
-    "test": "node self-test.mjs && node --test gap-fixes.test.mjs && node --test auto-procedure.test.mjs && node clean-env-smoke.mjs",
-    "smoke:clean-env": "node clean-env-smoke.mjs"
+    "test": "node -e \"const fs=require('node:fs');if(!fs.existsSync('tests')){console.error('E_TESTS_MISSING: tests/ 不存在（先打补丁 09）；测试门 fail-closed');process.exit(1)}\" && node --test tests/*.test.mjs",
+    "test:handshake": "node --test tests/panel-200-handshake.test.mjs",
+    "test:views": "node --test tests/views-200.test.mjs",
+    "test:legacy": "node --test tests/legacy-view.test.mjs",
+    "smoke:clean-env": "node --test tests/clean-env.test.mjs",
+    "test:privacy": "node --test tests/privacy-redact.test.mjs"
   },
   "peerDependencies": {
-    "@jjh32456/longlive": "^1.8.12"
+    "@jjh32456/longlive": "^2.0.0"
   },
   "peerDependenciesMeta": {
     "@jjh32456/longlive": {

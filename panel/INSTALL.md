@@ -1,147 +1,148 @@
-# 安装 · @jjh32456/dsh-longlive-panel
+# 潜望镜面板 2.0.0 · 安装与运维
 
-> 第三方通用版（1.8.2）。本文只写可复制的通用命令，不含任何本机绝对路径或用户名。
-> 面板依赖 longlive；两件按同一条发布线（1.8.x）安装。1.8.2 跟随 longlive 1.8.12 的包名改名
-> （`@jjh32456/longlive`），并上屏 1.8.7–1.8.12 的新功能：记忆网络、蒸馏（canonical/historical）、
-> 强制召回/链路学习/归档兜底、24h 活动窗、自动截断新阈值口径。
+> **PRE-IMPL 对照稿，禁止外发。** 本文是 2.0.0 INSTALL 的对照稿，命令与字段对应补丁草案；**尚未在干净机器上跑过全流程**，只用于对照实现清单与红队复核，不是发布文档。
 
 ## 0. 它是什么
 
 | 项 | 值 |
-|---|---|
+| --- | --- |
 | 包名 | `@jjh32456/dsh-longlive-panel` |
-| 版本 | 1.8.2 |
-| 类型 | Cordis 插件（宿主侧 `webServer` 路由 + Web 客户端 bundle） |
-| 入口 | `src/server.js`（宿主）、`src/client.js`（浏览器）、`src/extras.js`（1.8.2 只读扩展视图） |
-| 路由基址 | `/api/longlive-panel`（旧只读面 + 1.8.2 新增 network/distill/system）；`/api/longlive-panel/v2/*`（1.8.0 全视图） |
-| Node | `>= 22.13.0`（运行时用宿主提供的 Node：`process.execPath` / `DSH_NODE`；不依赖固定安装路径） |
-| 面板入口 | 侧栏「潜望镜」：旧 9 页签（含 1.8.2 网络/蒸馏）+ 1.8.0 视图（记忆/回忆/遗忘/断言-证据/冲突/审计/角色） |
-| summary 契约 | `panelApiVersion=2`（1.8.1 起）；新增可选只读 `autoProcedure` 块 |
-| 依赖名 | `@jjh32456/longlive`（1.8.12 起的新包名；旧名 `@jjh32456/dsh-longlive` 仅作兜底兼容） |
+| 版本 | `2.0.0`（`package.json.version`，与 tgz sha 一并记） |
+| 入口 | `src/server.js`（node 侧）、`src/client.js`（web 侧）、`src/version-handshake.js`（2.0.0 新增） |
+| 路由基址 | `/api/longlive-panel` |
+| 只读路由 | 面板 16 条（2.0.0 新增 hardgate / archive / strictness / quality / health） |
+| 契约 | `summary.panelApiVersion = 3`，`summary.longliveVersion` 为新字段 |
+| 文件数口径 | 安装树基线 12 个文件（含 `LICENSE`、`.integrity/manifest.sha256`）；2.0.0 补丁 +`src/version-handshake.js` → 13；`tests/` 7 个脚本由补丁 09 进包（运行态 13 + tests 7） |
+| Node / DSH | `node >= 22.13.0`、`dsh >= 0.2.0 < 1.0.0` |
+| 依赖 | peer `@jjh32456/longlive@^2.0.0`（严格同线：只接插件 2.x；1.8.x 装不上） |
+| 写入 | 无。不写记忆、不写日志、不建索引、不装依赖 |
 
-**定位**：只读展示为主；判定动作严格走 longlive 的 M2-G 受控动作面（18 个契约动作名，宿主签发一次性能力令牌）。
-面板本身不落盘凭据、不直连 SQLite、不写记忆正文。
-
-## 1. 前置
-
-- 一个 **web 形态**的 DSH profile（`webServer` 服务只在 web 形态存在；非 web profile 不会激活 `inject: ['webServer']`）。
-- Node `>= 22.13.0`：运行时由宿主提供（`process.execPath` 或 `DSH_NODE` 显式注入）；`dsh` 命令与自测脚本用它执行，不写死安装路径。
-- longlive 1.8.12（npm 新包名 `@jjh32456/longlive`）与面板 1.8.2 同时安装；面板通过 peerDependencies
-  `@jjh32456/longlive ^1.8.12` 声明对 longlive 的依赖（旧包名已删除，不能再装）。
-
-## 2. 安装（第三方用户步骤）
-
-在宿主的 web profile 下，用同一套 DSH CLI 安装两件（版本号以安装集清单为准）：
+## 1. 前置检查
 
 ```bash
-# 1) longlive（核心 + 面板后端 API + answer-guard + autoProcedure 数据面）
-dsh plugin add @jjh32456/longlive@1.8.12
-
-# 2) panel（本包）
-dsh plugin add @jjh32456/dsh-longlive-panel@1.8.2
+node --version                       # 期望 v22.13.0 及以上
+dsh --version                        # 期望 0.2.x 及以上
+dsh plugin --profile desktop list    # 先看当前装了什么，避免混装
 ```
 
-- 两件保持同一条发布线（1.8.x）；混装会返回 `E_VERSION_SET`（契约 §16.6）。
-- 安装后重启一次宿主（插件在启动时加载）。
-- 全新 `$DSH_HOME`（第一次装 DSH）场景：上面的命令会自动创建 `$DSH_HOME` 下的 profile 目录；
-  不需要手动拷任何文件。默认 `memoryRoot` = `$DSH_HOME/longlive-memory`，`sessionsRoot` = `$DSH_HOME/sessions`。
-- 默认 **ON**（面板装好即可用）；不上面板时 longlive 核心照常工作。
-- **kill switch**：
-  - 关面板 API/动作面：longlive 配置 `memoryV2.enabled: false`（默认关；为 true 时才注册 27 条只读路由与动作面）。
-  - 卸载面板：`dsh plugin remove @jjh32456/dsh-longlive-panel`；卸载后 `/api/longlive*` 返回 401 `E_PANEL_ABSENT`，长活核心不受影响，动作队列进入 `paused`（须人工确认恢复）。
+记忆根默认 `$DSH_HOME/longlive-memory`；要换目录改面板配置 `memoryRoot`（见第 3 节），不要求与 longlive 默认值一致。
 
-## 3. 配置（可选，全部从宿主注入/环境变量解析，面板不含默认真实路径）
-
-面板 server 的配置项（`cordis.patch.yml` 的插件 config 或宿主注入）：
-
-| 配置键 | 默认值 | 说明 |
-|---|---|---|
-| `memoryRoot` | `$DSH_HOME/longlive-memory` | 与 longlive 一致；也可用环境变量 `DSH_LONGLIVE_MEMORY_ROOT` / `DSH_MEM` 覆盖 |
-| `sessionsRoot` | `$DSH_HOME/sessions` | 只读会话目录（截断记录/备份 stat） |
-| `longliveApi` | 宿主注入 | 宿主打开 longlive 时注入的 `createPanelApi()` 实例（推荐接线；面板据此走内部通道，不自建凭据） |
-| `v2RequireOrigin` | `true` | 动作 POST 强制同源 Origin + 每面板随机 CSRF；测试环境才可显式关 |
-
-示例（通用占位，按你的 profile 实际路径替换；Windows 用正斜杠可免转义）：
-
-```yaml
-- id: session-longlive-panel
-  config:
-    memoryRoot: "$DSH_HOME/longlive-memory"   # 由宿主展开，或直接写你自己的路径
-    sessionsRoot: "$DSH_HOME/sessions"
-```
-
-**不要**在配置里写别人的家目录；插件在自己的机器上没有默认私有路径。
-
-## 4. 验证
-
-1. 重启宿主后打开 Web UI，侧栏出现「潜望镜」。
-2. 页头显示「接口已接通」与版本号。
-3. 路由自检（把 `<host>` 换成你的 Web UI 地址）：
-   - `GET <host>/api/longlive-panel/summary` → 200 JSON（旧只读面）；响应含 `panelApiVersion: 2`
-     与 `autoProcedure`（longlive 未开启自动经验时为 `{ "enabled": false }`）
-   - `GET <host>/api/longlive-panel/network?limit=5` → 200，含 `edges`（边总数/类型分布/明细）与 `links`（词→卡链路）
-   - `GET <host>/api/longlive-panel/distill` → 200，含 `cards.byLifecycle`（canonical/historical）与
-     `migrations`（迁移运行记录，只给相对路径与计数）
-   - `GET <host>/api/longlive-panel/system` → 200，含 `autoTruncate`（1.8.10 阈值口径）、
-     `recallForced`（1.8.8 强制召回/链路/归档兜底）、`activityWindow`（1.8.8 近 24h 活动窗）
-   - `GET <host>/api/longlive-panel/v2/state` → 200，含 `routes`（27 条）、`actions`（18 个）、`csrfToken`（per-session）
-4. 每个视图在无数据时显示空态（不是样例、不是崩溃）；longlive 未开启 `memoryV2` 时显示「未实装」。
-5. 只读面自检：summary 前后 `.longlive/` 文件不应有新增/改动；默认关时面板不读
-   `.longlive/staging/auto-cards/procedures/`（staging 里的候选是 longlive 的产物，面板只读 sidecar）。
-
-## 5. 测试（用宿主运行时；在包根目录执行）
+## 2. 安装 / 升级 / 混装 / 卸载
 
 ```bash
-node self-test.mjs                  # 面板 server 单测（88 项）
-node --test gap-fixes.test.mjs      # 回归测试（15 项）
-node --test auto-procedure.test.mjs # summary.autoProcedure 只读块（15 项；含默认关零 staging IO）
-node client-smoke.mjs               # 客户端渲染 smoke（120 项）
-node clean-env-smoke.mjs            # 干净环境冒烟：临时 DSH_HOME 起面板→连 longlive→27/18 路由（15 项）
-node activation-probe.mjs           # 安装态激活探针（22 项；临时 DSH_HOME + 宿主签名模拟）
+# 安装（顺序固定：先插件 2.0.0、后面板 2.0.0；面板 peer ^2.0.0 只接 2.x）
+dsh plugin --profile desktop add @jjh32456/longlive@2.0.0
+dsh plugin --profile desktop add @jjh32456/dsh-longlive-panel@2.0.0
+
+# 升级（两条都要重跑，保持同版本）
+dsh plugin --profile desktop add @jjh32456/longlive@2.0.0
+dsh plugin --profile desktop add @jjh32456/dsh-longlive-panel@2.0.0
+
+# 卸载
+dsh plugin --profile desktop remove @jjh32456/dsh-longlive-panel
+dsh plugin --profile desktop remove @jjh32456/longlive
 ```
 
-`clean-env-smoke.mjs` / `activation-probe.mjs` 只用临时目录，不碰真实 `$DSH_HOME`、不装插件、不联网；
-找不到 longlive API 时显式 SKIP（不冒充通过）。隔离源树里用环境变量 `DSH_LONGLIVE_SRC=<longlive 包根>`
-指向 longlive 源树；`auto-procedure.test.mjs` 的 1.8.0 逐字节基线用 `PANEL_180_SRC=<1.8.0 面板包根>`。
+**严格同线（peer `^2.0.0`）**：面板 2.0.0 只接 `longlive@2.x`，与 `longlive@1.8.12` 同装会被 peer 拒绝（装不上）；旧面板 1.8.2 的 peer `^1.8.12` 也拒绝 `longlive@2.0.0`。所以安装/升级只有「先插件 2.0.0、后面板 2.0.0」一条路；不要用 `--legacy-peer-deps`、不要手改 `package.json` 绕过版本语义。运行期握手仍保留只读降级（主版本不一致时只读页可用、18 个受控动作 409 `E_VERSION_MISMATCH`，5 条新路由与 `health-<date>.json` 只在插件 2.0.0 出现），用于非常规残留状态，不是正常安装路径。
 
-1.8.2 新增的只读扩展视图测试放在面板仓库 `tests/`（fixture + extras + 路由 + 客户端渲染 smoke，
-`node --test tests/*.test.mjs`）：全部使用临时 fixture 目录，不碰真实记忆库。
+**kill switch**（出问题先关面板，不动记忆数据）：
 
-### 5.1 Gate-2 面板门槛（维护者；longlive 仓库内执行）
+- 面板配置 `memoryV2.enabled: false` → 7 个 v2 页签整体停用，遗留 14 页仍只读可用；
+- 只卸载面板 → 宿主对面板路由回 `401 E_PANEL_ABSENT`，插件侧受控动作队列进 `paused`；
+- 拔掉存档卷/断网不影响面板启动（见第 7 节）。
+
+## 3. 配置
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `memoryRoot` | `$DSH_HOME/longlive-memory` | 只读根；不存在时空态/「未产生」，不自动创建 |
+| `sessionsRoot` | `$DSH_HOME/sessions` | 只读会话日志根（截断页用） |
+| `longliveApi` | 自动探测 | 一般不用填；填错显示「v2 未接通」 |
+| `v2RequireOrigin` | `true` | v2 面要求同源；跨站调试临时关，不要常开 |
+
+2.0.0 不新增配置键：5 个新页只读固定路径（`.longlive/hardgate/`、`.longlive/hardgate/health-*.json`、`.longlive/archive-*.json*`、`.longlive/recall-log.jsonl`），换根只改 `memoryRoot`。
+
+## 4. 安装后验证（6 条只读路由）
 
 ```bash
-# 1) 中心常量精确期望（27 路由 / 18 动作；未达标 FAIL，禁止 >= 下限假绿）
-node --test test/panel-readonly.test.mjs test/panel-actions.test.mjs test/recall-v2/gov-routes-actions.test.mjs
-# 期望：25 pass / 0 fail、exit 0（27/27 routes、18/18 actions、CAS/权限/集合相等断言）
-# 2) A7 脚本级 id 验证（读实际 READONLY_ROUTES/ROUTE_ID_BY_NAME + ACTION_NAMES）
-node scripts/verify-ids.mjs
-# 期望：EXIT 0，输出 `verify-ids: OK · routes 27/27 · actions 18/18 · ids 1..27 · id-map 27/27`
-# 负例（必须 EXIT≠0 且输出差异）：node scripts/verify-ids.mjs --expect-routes 26
-# 3) A7 面板真实运行证据（临时 DSH_HOME；断言 27 只读路由 / 18 动作 / 三态）
-node activation-probe.mjs
-# 期望：status=activated、22/22 checks、fiveHundreds=0、EXIT 0
-# （1.8.1 追加 summary.panelApiVersion=2 与 autoProcedure 默认关两条检查；隔离源树需 DSH_LONGLIVE_SRC）
-# 附：面板包自身
-node self-test.mjs && node --test gap-fixes.test.mjs && node --test auto-procedure.test.mjs && node client-smoke.mjs && node clean-env-smoke.mjs
+BASE="http://127.0.0.1:端口/api/longlive-panel"   # 端口以 dsh web 输出为准
+
+node -e "fetch(process.argv[1]).then(r=>r.json()).then(j=>console.log(JSON.stringify({version:j.version,panelApiVersion:j.panelApiVersion,longliveVersion:j.longliveVersion,versionMismatch:j.versionMismatch})))" "$BASE/summary"
+node -e "fetch(process.argv[1]).then(r=>r.json()).then(j=>console.log(j.verdict, j.gateLog&&j.gateLog.present))" "$BASE/hardgate"
+node -e "fetch(process.argv[1]).then(r=>r.json()).then(j=>console.log(j.state&&j.state.status, j.queue&&j.queue.total))" "$BASE/archive"
+node -e "fetch(process.argv[1]).then(r=>r.json()).then(j=>console.log(Object.keys(j.windows||{}), j.budget&&j.budget.total))" "$BASE/strictness"
+node -e "fetch(process.argv[1]).then(r=>r.json()).then(j=>console.log((j.topCards||[]).length, j.bodyNote))" "$BASE/quality"
+node -e "fetch(process.argv[1]).then(r=>r.json()).then(j=>console.log(j.present, j.file, (j.groups||[]).length, (j.errorCodes||[]).length))" "$BASE/health"
 ```
 
-> **Gate-2 三组全绿 = ① `node --test` 25/25（27/18 精确）+ ② `node scripts/verify-ids.mjs` EXIT 0（负例 `--expect-routes 26` / `--expect-actions 17` 必须 EXIT≠0）+ ③ `node activation-probe.mjs` EXIT 0（status=activated、22/22、fiveHundreds=0）。**
+通过标准：
 
-## 6. 卸载与残留
+1. `/summary` 回 `panelApiVersion: 3`，`versionMismatch` 为 `false` 或 `null`（**不许**在没有 longlive 版本时冒充 `false`）；
+2. 5 条新路由回 `ok: true` 与 `generatedAt`；
+3. 无 `.longlive/hardgate/` 时 `/hardgate.verdict === 'not-run'`（不是 `ok`、不是 `pass`）；
+4. `/archive.state.status === 'not-run'` 或五态之一，绝不出现「ok 但无卷」；
+5. 5 个新页 payload 内不出现盘符/`Users\`（覆盖 hardgate/archive/strictness/quality/health）；既有出口 `/summary`、`/filter`、`/router` 的 `root`/`sources[].path`/`designDoc`/warnings 已由补丁 13 脱敏为 `[path]`，发布包整包扫描 0 命中（见 `PATCH-FIX.md`）。
 
-- `dsh plugin remove @jjh32456/dsh-longlive-panel`，重启宿主。
-- 面板不写任何数据、不建目录，卸载后无残留；记忆库与会话目录原样不动。
-- 面板包完整性：宿主包管理器在**安装/更新时**用进程内存 key 写 `.integrity/manifest.sha256`
-  （npm tarball 不含该目录）；加载+动作前校验；不匹配 → 动作全禁用 + 401 `E_PANEL_INTEGRITY`，只读展示保留。
+## 5. 5 个新页的验收（界面）
 
-## 7. 安全边界（读者须知）
+| 页 | 看什么 | 反例（视为失败） |
+| --- | --- | --- |
+| 硬门状态 | `verdict` 芯片、gate-log 行数、`gate-skip`（目标 0）、最近决策表、land-log | 缺文件显示 `ok`/`PASS`；schema 不符却解释字段 |
+| 存档盘 | `status` 五态、可用空间、卷 GUID/卷标（脱敏）、队列、最近批次 | 显示 ok 但卷不在；回退写 C: 的影子副本 |
+| 严格性指标 | 本地日 / UTC 日**两列**分开、零命中、门跳过、注入 token | 只给一个「今日」口径；把观测值写成门槛 |
+| 召回质量 | 命中卡 top、每注入轮耗卡、程序卡 top、body 预览 | 无 body 字段却编一段预览 |
+| 记忆体检 | 最新 `health-<date>.json` 的九组计数、错误码、review/forget 计数、扫描自限说明 | 缺文件显示 0；坏 JSON/超限当 0 继续显示 |
 
-- 面板 server 不是信任边界：凭据只在长活宿主进程内存，能力令牌按请求现签、短 TTL、一次性 nonce，不落盘、不进浏览器；浏览器只有同源页面可读的 per-session CSRF。
-- 面板不直连 SQLite、不读 `.longlive/` 白名单之外的文件；已知只读来源：
-  summary 的候选 sidecar 目录 `.longlive/staging/auto-cards/procedures/*.meta.json`（只认普通文件、slug 白名单、
-  ≤20 条/单文件 ≤256 KiB/总 ≤1 MiB、非递归、拒符号链接；候选 `.md` 正文永不读取）；
-  1.8.2 的 network/distill/system 读取 `.longlive/recall/edges.jsonl`、`links.jsonl`、`links-audit.jsonl`、
-  `recall-log.jsonl`（只读尾部 ≤2 MiB / ≤5000 行）、`board/activity*.jsonl`、`auto-truncate-status.json`、
-  `lifecycle-migrations/*/manifest.json` 与卡 frontmatter——全部只读、绝对路径脱敏、坏行计数不崩。
-  新增字段必须先有生产者。
-- 动作面只允许 longlive G7 的 18 个契约动作名；panel 侧不发明动作名。
+升级页顺带验收：网络页有 `edges.replaced` / `edges.conflicts`；蒸馏页有 `cards.topicsAuto`、`staging`（>7 天未批）、`cards.activeCards{scanned,limit:300,overLimit}`。
+
+H2 折叠与唤醒面验收：23 段折叠（待确认 5 + 硬门 12 + 体检 2 + 遗忘 4），段标题「段名 · N」、缺数据「未产生」不显示 `·0`、行数 >8 默认折叠；每段先 20 行、点「显示更多 +20」，到 500 行提示改用 CLI；「展开全部/收起全部/恢复默认」只写 `localStorage["longlive.panel.folds.v1"]`（段 id→bool），无 localStorage 时降级不崩。唤醒面并入硬门页（零新路由）：读 `.longlive/wake/panel.json`、`wake-pending.jsonl`、`auto-authz.jsonl`、`runs/`，只读展示队列/待批/最近 run；批准、忽略、重跑仍走 CLI；缺文件一律「未产生」。
+
+## 6. 测试与门槛
+
+```bash
+npm test                  # 先判 tests/ 存在（缺失 rc≠0），再 node --test tests/*.test.mjs
+npm run test:handshake    # 版本三态 + 409 E_VERSION_MISMATCH
+npm run test:views        # 5 条新路由 schema/shape
+npm run test:legacy       # 16 路由 + 14 页签（9 遗留 + 5 新）不回归
+npm run test:privacy      # payload 无本机路径
+npm run smoke:clean-env   # 无网络 / 无存档卷 / 非默认 memoryRoot
+```
+
+Gate-2 面板门槛随 `panelApiVersion=3` 重定：`ROUTES.length === 16`、5 条新路由 shape 通过、握手三态正确、动作面 409、`tests/` 55/55。`tests/` 12 个脚本在源码树（含增补批 `additions-reader.test.mjs`、`archive-filter.test.mjs` 与 H2 `folds.test.mjs`）；**2.0.0 发布包不含 `tests/`**（补丁 12 已从 `files` 移除）。补丁 10 的 `scripts.test` 先判 `tests/` 存在，缺失即 `E_TESTS_MISSING` 非 0 退出（fail-closed，不再出现 rc=0/0 tests）。具体数值以发布检查单冻结值为准。
+
+## 7. 排障
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 页头「插件 版本未解析」 | longlive 未装或装在别的 profile | 两件套装同一 profile |
+| 横幅「版本不匹配」，动作 409 | 两包主版本不同 | 同 tag 升级；不要混装 |
+| 5 个新页全「未产生」 | 已装插件 1.8.12（生产者不存在）；严格 peer 下通常装不上，先确认插件已升 2.0.0 | 先把插件升到 2.0.0 再装/验面板；面板不补造数据 |
+| 存档盘 `offline` / 低空间 | 卷 GUID 或卷标不符 / 空间低 | 插回原卷；清理后重跑存档 job；面板不静默回退 |
+| 蒸馏页 `overLimit: true` | `scanCards()` 扫描面 > 300 | 等 distill 归档到 `topics/archive/YYYY-MM/`；面板只显示 |
+| 面板 401 `E_PANEL_ABSENT` | 面板已卸载、宿主残留路由 | 重装面板或重启宿主 |
+| 拔盘后页面报错 | 冷 job 想写存档卷 | 只读页应正常；写侧进 `archive-queue.jsonl`，插回后补写 |
+
+## 8. 安全边界（2.0.0）
+
+- 只读来源白名单：`<memoryRoot>/.longlive/` 下 recall-log / edges / links / lifecycle-migrations / hardgate / archive-* / board；`<memoryRoot>` 内 md 卡；`sessionsRoot` 的会话日志头尾。
+- 不读：凭据文件、环境变量里的密钥、浏览器数据、其他 profile 的 node_modules。
+- 18 个受控动作走宿主签发的能力令牌（`x-longlive-cap`，仅内存），面板侧不存 token；版本不一致时全部 409。
+- 路径脱敏**覆盖全部只读出口**：5 个新页字段与聚合 key/回显行文本过 `extras.redactMachinePaths` + `redactAggregateKey` + `clipText`（`session-<hex>` 转 `<sid>`、存档缺值归 `null`）；`/summary`（`root`/`sources[].path`/warnings）、`/filter`（`designDoc`）、`/router`（`root`）由**补丁 13** 转 `[path]`。发布包整包扫描 0 blocker/0 review（命令与输出见 `PATCH-FIX.md`）。
+- 不装依赖、不联网、不起端口。
+
+## 9. 回滚
+
+```bash
+# 回滚顺序镜像安装：先降插件 1.8.12、再降面板 1.8.2
+# （面板 2.0.0 的 peer ^2.0.0 会在插件降级前冲突；旧面板 peer ^1.8.12 拒绝插件 2.0.0）
+dsh plugin --profile desktop add @jjh32456/longlive@1.8.12
+dsh plugin --profile desktop add @jjh32456/dsh-longlive-panel@1.8.2
+```
+
+回滚后：5 个新页签消失、网络/蒸馏新字段不出现、握手字段（`longliveVersion`/`panelApiVersion=3`）不出现；其余只读页与 1.8.x 行为一致。数据侧无迁移、无残留（面板从不写盘），回滚只需换包。
+
+## 10. 未验证项与 GAP（按 FINAL-SPEC 明示，发布前清零）
+
+① 干净机全流程未跑（本机已装 1.8.12 / panel 1.8.2；补丁只在 `_work/b` 副本上验过）；② hardgate / gate-log / archive-state 生产者 0 命中（longlive 2.0.0 未发布）；③ 13 个补丁（01–11 + 12/13）+ 增补批 P12–P17（16 路由/14 页签/21 页）串行可应用、`tests/` 55/55 通过均只在副本上验证，尚未发布到 npm；④ `/summary` `/filter` `/router` 出口脱敏已落补丁 13，但未在已装实例重启验证（见第 8 节）；⑤ `E_VERSION_MISMATCH` 409 只验到代码层，未端到端；⑥ 本机无 npm：`npm test` 未实跑；peer 已改 `^2.0.0`（B8 规格），真 npm 安装的 peer 校验/ERESOLVE 未在干净机实跑；⑦ `.integrity/manifest.sha256` 由交付侧重签（无 hmac），安装侧是否重算/重签未验；⑧ 增补批 health 生产者（longlive 2.0.0 写 `health-<date>.json`）0 命中，体检页只在夹具上验证；⑨ H2 折叠 23 段与唤醒面只在夹具验证，唤醒面生产者（longlive 写 `.longlive/wake/`）0 命中，面板一律「未产生」。
+
+> 对照稿结束。冻结条件：§4 五条命令在干净机跑通、§5 反例逐条验过、§6 测试入包、第 10 节清零。

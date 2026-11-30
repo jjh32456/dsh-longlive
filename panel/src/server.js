@@ -21,13 +21,20 @@
  *   GET /api/longlive-panel/shadow?limit=20&source=&action=&reveal=1
  *   GET /api/longlive-panel/router
  *   GET /api/longlive-panel/recall?limit=20
- *   GET /api/longlive-panel/network?limit=30&type=   （1.8.2：edges/links/links-audit）
- *   GET /api/longlive-panel/distill                  （1.8.2：lifecycle/迁移）
- *   GET /api/longlive-panel/system                   （1.8.2：自动截断/强制召回/活动窗）
+ *   GET /api/longlive-panel/network?limit=30&type=   （1.8.2 起：edges/links/links-audit；2.0.0 加取代/冲突计数）
+ *   GET /api/longlive-panel/distill                  （1.8.2 起：lifecycle/迁移；2.0.0 加 topics/auto、staging、activeCards）
+ *   GET /api/longlive-panel/system                   （1.8.2 起：自动截断/强制召回/活动窗）
+ *   GET /api/longlive-panel/hardgate                 （2.0.0：gate-log 决策/原因 + land-log 落盘门）
+ *   GET /api/longlive-panel/archive                  （2.0.0：archive-state 五态 + 队列 + 迁移清单）
+ *   GET /api/longlive-panel/quality?limit=20         （2.0.0：召回质量：命中卡/耗卡/程序卡/body 预览）
+ *   GET /api/longlive-panel/strictness               （2.0.0：严格性指标：本地日/UTC 双口径、零命中、注入 token）
  *
- * 1.8.0（v2.8）：只读路由 27 条、动作面 18 个契约名（v2-core 为准）。
+ * 2.0.0（panelApiVersion=3）：面板只读路由 11→15（+hardgate/archive/quality/strictness），
+ * summary 增 longliveVersion / versionMismatch / archiveState；longlive 侧只读路由仍 27 条
+ * （V0.5 #40 实测长活 27 只读 + 5 动作 = 32）、动作面 18 个契约名（v2-core 为准）。
+ * 历史（longlive 1.8.0 的 v2.8 口径）：只读路由 27 条、动作面 18 个契约名。
  *
- * 1.8.1：summary 新增可选只读 `autoProcedure` 块（`panelApiVersion=2`），数据只来自
+ * 历史（1.8.1）：summary 新增可选只读 `autoProcedure` 块（`panelApiVersion=2`），数据只来自
  *        `.longlive/memory-state.json` 与 `.longlive/staging/auto-cards/procedures/*.meta.json`；
  *        不新增路由、不读候选正文、无写操作；默认关闭时零 staging IO。
  *
@@ -61,8 +68,25 @@ import {
   validateArchiveTarget,
   validateMergeTarget,
 } from './v2-core.js'
-// 1.8.2：longlive 1.8.7–1.8.12 新数据的只读视图（网络 / 蒸馏 / 系统增强）。
-import { buildDistill, buildNetwork, buildSystemExtras } from './extras.js'
+// 2.0.0：1.8.2 的网络/蒸馏/系统三视图升级为「网络（取代/冲突）」「蒸馏（topics/auto、staging、
+// activeCards≤300）」，并新增 4 组只读读取器：硬门 / 存档盘 / 严格性 / 召回质量。
+// 历史（1.8.2）：longlive 1.8.7–1.8.12 新数据的只读视图（网络 / 蒸馏 / 系统增强）。
+import {
+  buildAdditions,
+  buildArchive,
+  buildDistill,
+  buildHardgate,
+  buildHealth,
+  buildNetwork,
+  buildQuality,
+  buildStrictness,
+  buildSystemExtras,
+  probeAdditions,
+  readArchiveState,
+  redactMachinePaths,
+} from './extras.js'
+// 2.0.0：双版本握手（只读 package.json；不写盘、无本机路径、解析失败降级为「未校验」）。
+import { PANEL_API_VERSION_200, compareLonglive, detectInstalledLonglive } from './version-handshake.js'
 
 /**
  * 版本号的唯一权威是 package.json（运行时从包根读取，禁止手写常量）。
@@ -78,11 +102,18 @@ export const ROUTE = '/api/longlive-panel'
 /**
  * summary 的 API 契约版本（**整数**，只增不改语义；不是包版本号）。
  *
- * 1 = 1.8.0 的 summary；2 = 1.8.1：summary 新增可选 `autoProcedure` 只读块。
- * 旧客户端忽略未知字段即可继续消费 1.x 的既有字段，所以这是向后兼容的扩字段，
- * 不算新增独立契约（无新路由 / 无新数据面 / 无新配置）。
+ * 1 = 1.8.0 的 summary；2 = 1.8.1：summary 新增可选 `autoProcedure` 只读块；
+ * 3 = 2.0.0：summary 新增 `longliveVersion` / `versionMismatch` / `versionCheck` / `archiveState`
+ *     四个只读字段，并新增 4 条只读路由（hardgate / archive / quality / strictness）；
+ *     旧 11 条路由的响应结构不动（只增不改义）。
+ * 动作面契约（18 个动作名）不随 panelApiVersion 变；2.0.0 只在两包主版本不一致时 fail-closed。
+ * 旧客户端忽略未知字段即可继续消费 1.x/2.x 的既有字段，所以这是向后兼容的扩字段。
  */
-export const PANEL_API_VERSION = 2
+export const PANEL_API_VERSION = 3
+// 2.0.0：契约版本单一来源——常量必须与 version-handshake 的期望值一致，不一致就启动告警（不阻塞只读面）。
+if (PANEL_API_VERSION !== PANEL_API_VERSION_200) {
+  process.emitWarning?.(`dsh-longlive-panel: PANEL_API_VERSION=${PANEL_API_VERSION} 与 version-handshake 期望 ${PANEL_API_VERSION_200} 不一致`)
+}
 
 /** 单文件读取上限：1 MiB（契约 0.3）。 */
 export const MAX_FILE_BYTES = 1024 * 1024
@@ -938,13 +969,13 @@ async function buildSummary(cfg) {
   const sources = []
 
   const rootOk = await dirExists(root)
-  sources.push({ id: 'memoryRoot', path: root, readable: rootOk })
-  if (!rootOk) warnings.push({ code: 'W_ROOT_MISSING', message: `memoryRoot 不存在：${root}` })
+  sources.push({ id: 'memoryRoot', path: redactMachinePaths(root), readable: rootOk })
+  if (!rootOk) warnings.push({ code: 'W_ROOT_MISSING', message: `memoryRoot 不存在：${redactMachinePaths(root)}` })
 
   const sessionsRoot = resolve(cfg.sessionsRoot)
   const scan = await scanSessions(sessionsRoot)
-  sources.push({ id: 'sessionsRoot', path: sessionsRoot, readable: scan.readable })
-  if (!scan.readable) warnings.push({ code: 'W_SESSIONS_MISSING', message: `sessionsRoot 不可读：${sessionsRoot}` })
+  sources.push({ id: 'sessionsRoot', path: redactMachinePaths(sessionsRoot), readable: scan.readable })
+  if (!scan.readable) warnings.push({ code: 'W_SESSIONS_MISSING', message: `sessionsRoot 不可读：${redactMachinePaths(sessionsRoot)}` })
   if (scan.scanTruncated) warnings.push({ code: 'W_SCAN_BUDGET', message: `会话目录超过 ${SESSION_WALK_BUDGET} 个，本次只扫了前面一段` })
 
   const semantic = rootOk ? await collectCards(root, 'semantic', now) : []
@@ -1062,6 +1093,16 @@ async function buildSummary(cfg) {
   // {enabled:false}，不 stat、不 readdir、不读 staging（零新增 IO 通道）。
   const autoProcedure = await buildAutoProcedure(root, state)
 
+  // 2.0.0 握手：longliveVersion 来自 config（宿主注入）或 createPanel 时的本机探测；
+  // 解析不出来就显式 null + mismatch=null（页头显示「版本未解析」，不冒充已校验）。
+  const longliveVersion = typeof cfg.longliveVersion === 'string' && cfg.longliveVersion ? cfg.longliveVersion : null
+  const handshake = compareLonglive(VERSION, longliveVersion)
+  // 2.0.0 存档盘状态：只读 archive-state.json（≤64 KiB），不扫卷、不跑迁移。
+  const archiveState = await readArchiveState(root)
+  // 2.0.0 增补批（记忆体检）：三态探测只 stat/readdir .longlive/hardgate，不建目录、不读全量文件。
+  //   true = 生产者文件在；false = 目录在文件不在；null = 目录不存在（生产者未上线，未知≠false）。
+  const additionsPresence = await probeAdditions(root)
+
   return {
     status: 200,
     headers: {},
@@ -1070,7 +1111,14 @@ async function buildSummary(cfg) {
       readOnly: true,
       version: VERSION,
       panelApiVersion: PANEL_API_VERSION,
-      root,
+      longliveVersion,
+      versionMismatch: handshake.mismatch,
+      versionCheck: handshake,
+      archiveState,
+      additionsPresent: additionsPresence.additionsPresent,
+      healthPresent: additionsPresence.healthPresent,
+      reviewPresent: additionsPresence.reviewPresent,
+      root: redactMachinePaths(root),
       generatedAt: new Date().toISOString(),
       freshness: {
         indexBuiltAt: state?.indexBuiltAt ?? null,
@@ -1149,7 +1197,7 @@ async function buildCards(cfg, query) {
   const q = String(p.get('q') || '').trim().toLowerCase()
   const cursor = decodeCursor(p.get('cursor'))
   const root = resolve(cfg.memoryRoot)
-  if (!(await dirExists(root))) throw new PanelError('E_NOT_FOUND', `memoryRoot 不存在：${root}`)
+  if (!(await dirExists(root))) throw new PanelError('E_NOT_FOUND', `memoryRoot 不存在：${redactMachinePaths(root)}`)
   const all = await collectCards(root, layer, Date.now())
   const filtered = q
     ? all.filter((c) => `${c.title} ${c.path} ${c.excerpt}`.toLowerCase().includes(q))
@@ -1333,7 +1381,7 @@ async function buildFilter(cfg, query) {
         preview: true,
         dir: '.longlive/filter',
         reason: 'E_FILTER_NOT_INSTALLED',
-        designDoc: cfg.designDoc ?? null,
+        designDoc: cfg.designDoc ? redactMachinePaths(cfg.designDoc) : null,
         note: '过滤器设计稿未实装：这里没有真实决策记录，items 是客户端样例，用来确认实装后长什么样。',
         items: [],
         metrics: emptyMetrics(),
@@ -1375,7 +1423,7 @@ async function buildFilter(cfg, query) {
       preview: false,
       dir: '.longlive/filter',
       reason: null,
-      designDoc: cfg.designDoc ?? null,
+      designDoc: cfg.designDoc ? redactMachinePaths(cfg.designDoc) : null,
       note: items.length ? null : '过滤器已实装，但还没有决策记录',
       sourceFile,
       parseErrors,
@@ -2432,7 +2480,7 @@ async function buildRouter(cfg) {
       ok: true,
       readOnly: true,
       version: VERSION,
-      root,
+      root: redactMachinePaths(root),
       generatedAt: new Date().toISOString(),
       enabled: Boolean(statusFilePresent && rawStatus),
       present: {
@@ -2470,7 +2518,7 @@ async function buildRouter(cfg) {
 // 路由
 // ---------------------------------------------------------------------------
 
-export const ROUTES = ['summary', 'cards', 'card', 'truncations', 'filter', 'shadow', 'router', 'recall', 'network', 'distill', 'system']
+export const ROUTES = ['summary', 'cards', 'card', 'truncations', 'filter', 'shadow', 'router', 'recall', 'network', 'distill', 'system', 'hardgate', 'archive', 'quality', 'strictness', 'health']
 
 /**
  * memoryRoot 默认值：与 dsh-session-longlive 本体一致，走标准位置 ~/.dsh/longlive-memory。
@@ -2484,10 +2532,14 @@ export function defaultMemoryRoot() {
 }
 
 export function createPanel(overrides = {}) {
+  // 2.0.0 握手第一来源：宿主显式 config.longliveVersion > 本机已装 longlive 包 package.json 版本。
+  // 只读 package.json；未安装/坏 JSON 时为 null（不抛、不阻止面板挂载）。
+  const detectedLonglive = detectInstalledLonglive()
   const cfg = {
     memoryRoot: defaultMemoryRoot(),
     sessionsRoot: join(homedir(), '.dsh', 'sessions'),
     designDoc: fileURLToPath(new URL('../../DESIGN.md', import.meta.url)),
+    longliveVersion: overrides.longliveVersion || (detectedLonglive ? detectedLonglive.version : null) || null,
     ...overrides,
   }
 
@@ -2506,10 +2558,14 @@ export function createPanel(overrides = {}) {
   const getLongliveApi = typeof overrides.getLongliveApi === 'function'
     ? overrides.getLongliveApi
     : () => v2ApiHolder.api
+  // 2.0.0 握手：bridge 拿到面板版本与 longlive 版本，动作面据此 fail-closed。
   const v2Bridge = overrides.v2Bridge || createLongliveBridge({
     getLongliveApi,
     memoryRoot: cfg.memoryRoot,
     sessionNonce: v2SessionNonce,
+    panelVersion: VERSION,
+    panelApiVersion: PANEL_API_VERSION,
+    longliveVersion: cfg.longliveVersion,
   })
   const v2 = overrides.v2Service || createV2Service({ bridge: v2Bridge, csrfToken: v2CsrfToken, requireOrigin: overrides.v2RequireOrigin })
 
@@ -2678,6 +2734,31 @@ export function createPanel(overrides = {}) {
           const body = await buildSystemExtras(cfg.memoryRoot)
           return { status: 200, headers: {}, body }
         }
+        // 2.0.0 新增 4 条只读路由（只读、路径脱敏、缺文件=未产生/空态，不是 PASS）。
+        // 2.0.0 增补批：/hardgate 并入 additions 九个状态面（零新路由），另加 /health 记忆体检。
+        case 'hardgate': {
+          const gate = await buildHardgate(cfg.memoryRoot)
+          const additions = await buildAdditions(cfg.memoryRoot)
+          const body = { ...gate, additions }
+          return { status: 200, headers: {}, body }
+        }
+        case 'archive': {
+          const body = await buildArchive(cfg.memoryRoot)
+          return { status: 200, headers: {}, body }
+        }
+        case 'quality': {
+          const body = await buildQuality(cfg.memoryRoot, query)
+          return { status: 200, headers: {}, body }
+        }
+        case 'strictness': {
+          const body = await buildStrictness(cfg.memoryRoot)
+          return { status: 200, headers: {}, body }
+        }
+        // 2.0.0 增补批：记忆体检（只读最新 health-<date>.json；缺失显示「体检未产生」，不显示 0）。
+        case 'health': {
+          const body = await buildHealth(cfg.memoryRoot)
+          return { status: 200, headers: {}, body }
+        }
         default:
           throw new PanelError('E_NOT_FOUND', `未知接口：${route}`, String(route))
       }
@@ -2729,9 +2810,25 @@ export function apply(ctx, config = {}) {
   if (!config.longliveApi && typeof config.getLongliveApi !== 'function') {
     Promise.resolve()
       .then(() => loadDefaultLongliveApi(panel.config.memoryRoot))
-      .then((api) => {
-        if (api) panel.setLongliveApi(api)
-        else ctx?.logger?.warn?.('[dsh-longlive-panel] 未找到 longlive 面板 API：v2 接口将显示未实装（不影响只读页）')
+      .then((res) => {
+        if (!res || !res.api) {
+          ctx?.logger?.warn?.('[dsh-longlive-panel] 未找到 longlive 面板 API：v2 接口将显示未实装（不影响只读页）')
+          return
+        }
+        panel.setLongliveApi(res.api)
+        // 2.0.0：兜底 loader 顺带回传读到的 longlive 版本；summary 与动作面握手都用它。
+        if (res.longliveVersion) {
+          panel.config.longliveVersion = res.longliveVersion
+          if (panel.v2Bridge && typeof panel.v2Bridge.setLongliveVersion === 'function') {
+            panel.v2Bridge.setLongliveVersion(res.longliveVersion)
+          }
+          const check = compareLonglive(VERSION, res.longliveVersion)
+          if (check.mismatch) {
+            ctx?.logger?.warn?.(`[dsh-longlive-panel] longlive ${res.longliveVersion} 与面板 ${VERSION} 主版本不一致：动作面 fail-closed（E_VERSION_MISMATCH），只读页仍可用`)
+          }
+        } else {
+          ctx?.logger?.warn?.('[dsh-longlive-panel] 读到 longlive 面板 API 但版本未解析：页头显示「版本未解析」，动作面不按不匹配拦截')
+        }
       })
       .catch(() => { /* 兜底失败只降级，不阻塞面板挂载 */ })
   }
@@ -2758,6 +2855,8 @@ export const __test = {
   ROUTE,
   MAX_FILE_BYTES,
   LIMIT_MAX,
+  // 2.0.0：握手纯函数（测试也可直接 import version-handshake.js）
+  compareLonglive,
   // 1.6.9 面板 v2（M2-F/M2-G）纯逻辑与分派，供 self-test / gap-fixes 直测
   v2: {
     PANEL_ACTIONS,

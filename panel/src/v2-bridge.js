@@ -12,11 +12,16 @@
  *   2. 兜底：从已安装的 @jjh32456/dsh-longlive 包内动态 import
  *      `ui/panel-api.js` 并 createPanelApi({memoryRoot})。找不到就降级为
  *      unavailable（面板 UI 显示「未实装」，不崩）。
+ *
+ * 2.0.0：握手。兜底加载顺带回传已安装 longlive 的 package.json.version（只读、无本机路径）；
+ * 两包主版本不一致时 `action()` 直接返回 409 E_VERSION_MISMATCH（只读面仍 200）。
  */
 
 import { randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+// 2.0.0：双版本握手（只读 package.json；解析失败降级为「未校验」，不冒充已验证）。
+import { compareLonglive, mismatchError, resolveInstalledVersion } from './version-handshake.js'
 
 export const CAP_HEADER = 'x-longlive-cap'
 export const NONCE_HEADER = 'x-longlive-nonce'
@@ -41,6 +46,10 @@ function safeBody(value) {
  */
 export function createLongliveBridge(options = {}) {
   const now = typeof options.now === 'function' ? options.now : () => new Date()
+  // 2.0.0 握手状态：面板版本 / 契约版本 / longlive 版本（后者可由 server 在 loader 完成后补写）。
+  const panelVersion = typeof options.panelVersion === 'string' && options.panelVersion ? options.panelVersion : null
+  const panelApiVersion = Number.isFinite(Number(options.panelApiVersion)) ? Number(options.panelApiVersion) : null
+  let longliveVersion = typeof options.longliveVersion === 'string' && options.longliveVersion ? options.longliveVersion : null
   // P1-1：sessionNonce 必须是宿主/面板实例随机会话值；缺省留空即不签发（fail closed），
   // 不再回退到公开常量 'panel-v2'。
   const sessionNonce = text(options.sessionNonce) || ''
@@ -51,6 +60,7 @@ export function createLongliveBridge(options = {}) {
     minted: 0,
     reads: 0,
     actions: 0,
+    versionMismatch: 0,
     lastStatus: null,
   }
 
@@ -96,9 +106,27 @@ export function createLongliveBridge(options = {}) {
   }
 
   function availability() {
+    const versionCheck = compareLonglive(panelVersion, longliveVersion)
     const instance = getApi()
-    if (!instance) return { available: false, reason: loadError ? `E_BRIDGE_LOAD:${loadError.message}` : 'E_BRIDGE_UNAVAILABLE' }
-    return { available: true, reason: null, panelPresent: instance.auth ? instance.auth.panelPresent !== false : true }
+    if (!instance) {
+      return {
+        available: false,
+        reason: loadError ? `E_BRIDGE_LOAD:${loadError.message}` : 'E_BRIDGE_UNAVAILABLE',
+        panelVersion,
+        panelApiVersion,
+        longliveVersion,
+        versionCheck,
+      }
+    }
+    return {
+      available: true,
+      reason: null,
+      panelPresent: instance.auth ? instance.auth.panelPresent !== false : true,
+      panelVersion,
+      panelApiVersion,
+      longliveVersion,
+      versionCheck,
+    }
   }
 
   /**
@@ -131,6 +159,16 @@ export function createLongliveBridge(options = {}) {
    * @returns {{status:number, body:object}}
    */
   function action(method, pathWithQuery, body = {}) {
+    // 2.0.0 握手：两包主版本不一致时动作面 fail-closed（只读面仍 200，便于排查）。
+    // 版本未解析（null）不拦：面板把「未校验」如实写进 availability/summary，不冒充已校验。
+    const versionCheck = compareLonglive(panelVersion, longliveVersion)
+    if (versionCheck.verified && versionCheck.mismatch) {
+      stats.versionMismatch += 1
+      return {
+        status: 409,
+        body: mismatchError({ panelVersion, longliveVersion, panelApiVersion }),
+      }
+    }
     const instance = getApi()
     if (!instance) {
       return { status: 503, body: { ok: false, error: { code: 'E_PANEL_UNAVAILABLE', message: 'longlive 面板 API 未接通（memoryV2 未开启或未安装）。' } } }
@@ -175,6 +213,12 @@ export function createLongliveBridge(options = {}) {
     mintProbe,
     stats,
     sessionNonce,
+    /** 2.0.0：兜底 loader / 宿主回传版本后补写（只接受字符串，其余忽略）。 */
+    setLongliveVersion: (value) => {
+      longliveVersion = typeof value === 'string' && value ? value : null
+    },
+    getLongliveVersion: () => longliveVersion,
+    getPanelVersion: () => panelVersion,
     get lastCapToken() {
       return lastCapToken
     },
@@ -193,15 +237,20 @@ export async function loadDefaultLongliveApi(memoryRoot) {
   defaultLoaderInFlight = (async () => {
     try {
       let entry = null
-      for (const specifier of ['@jjh32456/longlive', '@jjh32456/dsh-longlive']) {
+      let specifier = null
+      for (const candidate of ['@jjh32456/longlive', '@jjh32456/dsh-longlive']) {
         try {
-          entry = await import.meta.resolve(specifier)
+          entry = await import.meta.resolve(candidate)
+          specifier = candidate
           break
         } catch {
           continue
         }
       }
       if (!entry) return null
+      // 2.0.0：从解析出的包根逐级向上读 package.json.version（只读、无本机路径、失败降级 null）。
+      const installed = resolveInstalledVersion(entry, specifier)
+      const longliveVersion = installed && installed.version ? installed.version : null
       const srcDir = dirname(fileURLToPath(entry))
       const panelApiHref = pathToFileURL(join(srcDir, 'ui', 'panel-api.js')).href
       const mod = await import(panelApiHref)
@@ -225,7 +274,7 @@ export async function loadDefaultLongliveApi(memoryRoot) {
       } catch {
         // 签名失败不阻塞只读面；动作面仍会按完整性 fail-closed（不会假通过）。
       }
-      return api
+      return { api, longliveVersion, longliveName: installed ? installed.name : null }
     } catch {
       return null
     }

@@ -8,11 +8,14 @@
  *
  * 挂两处：
  *   - sidebar.panellist：侧栏入口（图标 + label）
- *   - main：整页面板 = 旧 7 页签（六层视图 / 过滤器决策 / 影子记录 / 常驻 Router / 本轮想起 / 截断记录 / 使用说明）
- *     + 1.6.9 三板块（记忆 / 回忆 / 遗忘）
+ *   - main：整页面板 = 13 个遗留只读页签（六层视图 / 过滤器决策 / 影子记录 / 常驻 Router /
+ *     本轮想起 / **硬门状态** / **存档盘** / **严格性指标** / **召回质量** / 网络 / 蒸馏 /
+ *     截断记录 / 使用说明）+ 1.6.9 起的三板块（记忆 / 回忆 / 遗忘）
  *     + 1.8.0 全视图（断言-证据 / 冲突 / 审计 / 角色；内嵌 claims+evidence 版本链、信任分/Bank、帧栈）
- *     + 1.8.2 网络 / 蒸馏（longlive 1.8.8 links + 1.8.11 edges/lifecycle/迁移），并在
- *       六层视图/本轮想起/截断记录三页追加 24h 活动窗、强制召回与链路、自动截断口径
+ *     + 1.8.2 网络 / 蒸馏（longlive 1.8.8 links + 1.8.11 edges/lifecycle/迁移）
+ *     + **2.0.0**：新增硬门状态与门日志 / 存档盘 / 严格性指标 / 召回质量 4 页，升级网络页
+ *       （取代/冲突计数）与蒸馏页（topics/auto、staging 清退、activeCards≤300）；页头显示
+ *       「面板 x / 插件 y」双版本，主版本不一致时横幅告警（动作面由 server fail-closed）
  *     （三板块与 1.8.0 视图不拿 SAMPLE 顶班，未接通就显示未实装/空态）
  *
  * 数据：旧页签走 /api/longlive-panel/*（只读）；三板块走 /api/longlive-panel/v2/*。
@@ -58,11 +61,302 @@ window.__ModuleLoader__.load({
       { id: 'shadow', label: '影子记录', unit: '条' },
       { id: 'router', label: '常驻 Router', unit: '条' },
       { id: 'recall', label: '本轮想起', unit: '轮' },
+      { id: 'hardgate', label: '硬门状态', unit: '行' },
+      { id: 'health', label: '记忆体检', unit: '组' },
+      { id: 'archive', label: '存档盘', unit: '卷' },
+      { id: 'strict', label: '严格性指标', unit: '项' },
+      { id: 'quality', label: '召回质量', unit: '卡' },
       { id: 'network', label: '网络', unit: '边' },
       { id: 'distill', label: '蒸馏', unit: '卡' },
       { id: 'trunc', label: '截断记录', unit: '次' },
       { id: 'help', label: '使用说明', unit: '' },
     ]
+
+    // ------------------------------------------------------------------
+    // 折叠与长队列（PANEL-APPROVAL-SPEC §7，2.0.0 H2）
+    // 23 段固定 id：标题「段名 · N」；N>8 默认折叠、N≤8 默认展开；手动状态只存 localStorage
+    // （value 只有 {段id:bool}，白名单校验）——只作用于渲染层，不改变只读契约、不发请求、
+    // 不改动作集合；收起时不物化子树；每段每页 20 行，「显示更多 +20」，到 500 行封顶。
+    // ------------------------------------------------------------------
+    const FOLD_KEY = 'longlive.panel.folds.v1'
+    const FOLD_THRESHOLD = 8
+    const FOLD_PAGE = 20
+    const FOLD_CAP = 500
+    const FOLD_IDS = Object.freeze([
+      // A 待确认区（方案 B：并入遗忘页，段 id 不变）
+      'pending.review', 'pending.forget', 'pending.conflicts', 'pending.procedures', 'pending.claims',
+      // B 硬门页 12 段
+      'gate.decisions', 'gate.recent', 'gate.land',
+      'gate.add.working', 'gate.add.forget', 'gate.add.conflicts', 'gate.add.prospective',
+      'gate.add.emphasis', 'gate.add.review', 'gate.add.procedures', 'gate.add.feedback', 'gate.add.claims',
+      // C 记忆体检 2 段
+      'health.groups', 'health.errors',
+      // D 遗忘页 4 段
+      'v2forget.review', 'v2forget.distill', 'v2forget.archive', 'v2forget.protection',
+    ])
+    const FOLD_ID_SET = new Set(FOLD_IDS)
+    const GATE_FOLD_IDS = Object.freeze(FOLD_IDS.filter((id) => id.indexOf('gate.') === 0))
+    const HEALTH_FOLD_IDS = Object.freeze(FOLD_IDS.filter((id) => id.indexOf('health.') === 0))
+    const FORGET_FOLD_IDS = Object.freeze(FOLD_IDS.filter((id) => id.indexOf('pending.') === 0 || id.indexOf('v2forget.') === 0))
+
+    function foldStorage() {
+      try {
+        if (typeof window === 'undefined' || !window.localStorage) return null
+        return window.localStorage
+      } catch {
+        return null
+      }
+    }
+
+    /** 读折叠状态：只认 23 个白名单 id 且值为 boolean；坏 JSON / 未知 id / 无 window / 抛错 → 空表（默认）。 */
+    function loadFolds() {
+      const store = foldStorage()
+      if (!store) return {}
+      let raw = null
+      try {
+        raw = store.getItem(FOLD_KEY)
+      } catch {
+        return {}
+      }
+      if (!raw) return {}
+      let parsed = null
+      try {
+        parsed = JSON.parse(raw)
+      } catch {
+        return {}
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+      const out = {}
+      for (const [id, value] of Object.entries(parsed)) {
+        if (FOLD_ID_SET.has(id) && typeof value === 'boolean') out[id] = value
+      }
+      return out
+    }
+
+    /** 写折叠状态：只允许 23 个白名单 id → bool；不可用 / 写失败 → console.warn 后降级为不持久化。 */
+    function saveFolds(map) {
+      const store = foldStorage()
+      if (!store) return false
+      const clean = {}
+      if (map && typeof map === 'object') {
+        for (const [id, value] of Object.entries(map)) {
+          if (FOLD_ID_SET.has(id) && typeof value === 'boolean') clean[id] = value
+        }
+      }
+      try {
+        store.setItem(FOLD_KEY, JSON.stringify(clean))
+        return true
+      } catch (err) {
+        try {
+          console.warn('longlive panel: 折叠状态写 localStorage 失败，已降级为不持久化', err && err.message ? err.message : err)
+        } catch {
+          /* console 不可用时保持静默 */
+        }
+        return false
+      }
+    }
+
+    /** 「恢复默认」= 删 key：之后按 N>8 折叠 / N≤8 展开的默认规则走。 */
+    function clearFolds() {
+      const store = foldStorage()
+      if (!store) return false
+      try {
+        store.removeItem(FOLD_KEY)
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    function defaultFoldOpen(count) {
+      const n = Number(count)
+      if (!Number.isFinite(n)) return true
+      return n <= FOLD_THRESHOLD
+    }
+
+    /** 页面级折叠状态：scopeIds 只约束「展开全部 / 收起全部」；读/写始终是同一份 23 id 白名单。 */
+    function useFolds(scopeIds) {
+      const scope = Array.isArray(scopeIds) && scopeIds.length
+        ? scopeIds.filter((id) => FOLD_ID_SET.has(id))
+        : FOLD_IDS
+      const scopeKey = scope.join('|')
+      const [map, setMap] = useState(() => loadFolds())
+      const setFold = useCallback((id, open) => {
+        if (!FOLD_ID_SET.has(id)) return
+        setMap((prev) => {
+          const next = { ...prev, [id]: Boolean(open) }
+          saveFolds(next)
+          return next
+        })
+      }, [])
+      const expandAll = useCallback(() => {
+        setMap((prev) => {
+          const next = { ...prev }
+          for (const id of scopeKey.split('|')) next[id] = true
+          saveFolds(next)
+          return next
+        })
+      }, [scopeKey])
+      const collapseAll = useCallback(() => {
+        setMap((prev) => {
+          const next = { ...prev }
+          for (const id of scopeKey.split('|')) next[id] = false
+          saveFolds(next)
+          return next
+        })
+      }, [scopeKey])
+      const reset = useCallback(() => {
+        clearFolds()
+        setMap({})
+      }, [])
+      const isOpen = useCallback(
+        (id, count) => (typeof map[id] === 'boolean' ? map[id] : defaultFoldOpen(count)),
+        [map],
+      )
+      return { map, setFold, expandAll, collapseAll, reset, isOpen, scope }
+    }
+
+    /**
+     * 段外壳：标题「段名 · N」；缺数据 → 「未产生」（不显示 ·0）；N>8 默认折叠。
+     * render(limit) 只在展开时调用——收起不物化子树；每段每页 20 行，游标只在本组件 state。
+     */
+    // 段计数口径：面存在才计数（缺数据不显示 ·0）；候选字段按优先级取第一个数值。
+    function faceCount(face, keys) {
+      if (!face || face.present !== true) return 0
+      for (const key of keys) {
+        const n = Number(face[key])
+        if (Number.isFinite(n)) return n
+      }
+      return 0
+    }
+
+    function FoldSection({ id, label, count, present = true, open, onToggle, render, pageSize = FOLD_PAGE, hint }) {
+      const n = Number(count)
+      const hasCount = Number.isFinite(n)
+      const [limit, setLimit] = useState(pageSize)
+      if (!present || !hasCount) {
+        return h('section', { className: 'section', key: `fold-${id}` }, [
+          h('h2', null, [h('span', { key: 't' }, label), h('span', { className: 'chip mute', key: 'm' }, '未产生')]),
+          hint ? h('div', { className: 'snippet', key: 'h' }, hint) : null,
+        ])
+      }
+      const shown = Math.min(limit, FOLD_CAP, n)
+      const body = open
+        ? h('div', { className: 'foldbody', key: 'body' }, [
+            render ? render(shown) : null,
+            n > shown
+              ? h('div', { className: 'foldmore', key: 'more' }, shown >= FOLD_CAP
+                  ? h('span', { className: 'snippet', key: 'cap' }, `已到面板读取上限（${FOLD_CAP} 行），超出部分请用 CLI`)
+                  : h('button', { type: 'button', key: 'btn', onClick: () => setLimit((prev) => Math.min(FOLD_CAP, prev + pageSize)) }, `显示更多 +${pageSize}`))
+              : null,
+          ])
+        : null
+      return h('details', {
+        className: 'fold',
+        key: `fold-${id}`,
+        open: Boolean(open),
+        onToggle: (e) => onToggle && onToggle(id, Boolean(e && e.currentTarget && e.currentTarget.open)),
+      }, [
+        h('summary', null, [
+          h('span', { className: 'chip', key: 'c' }, `${label} · ${n}`),
+          hint ? h('span', { className: 'snippet', key: 'h' }, hint) : null,
+          n > FOLD_THRESHOLD ? h('span', { className: 'foldstate', key: 's' }, open ? '展开中' : '默认折叠（>8）') : null,
+        ]),
+        body,
+      ])
+    }
+
+    /** 页面级「展开全部 / 收起全部 / 恢复默认」：只写 localStorage，不发请求。 */
+    function FoldToolbar({ folds }) {
+      const disabled = !foldStorage()
+      return h('div', { className: 'foldbar' }, [
+        h('button', { type: 'button', key: 'e', onClick: () => folds && folds.expandAll() }, '展开全部'),
+        h('button', { type: 'button', key: 'c', onClick: () => folds && folds.collapseAll() }, '收起全部'),
+        h('button', { type: 'button', key: 'r', onClick: () => folds && folds.reset() }, '恢复默认'),
+        h('span', { className: 'snippet', key: 'n' }, disabled
+          ? '折叠状态不可持久化（localStorage 不可用）：只影响本次，刷新后回默认。'
+          : '只作用于本页；状态只存 localStorage（段 id→bool），不发请求。'),
+      ])
+    }
+
+    /**
+     * 唤醒面（只读）：横幅 + 待批队列段 + 最近 run。present:false → 「未产生」不显示 0。
+     * 数据来自 additions.wake（extras.buildWake 读 .longlive/wake/）；批准/忽略仍走 CLI。
+     */
+    function WakePanel({ wake }) {
+      const [limit, setLimit] = useState(FOLD_PAGE)
+      const w = wake && typeof wake === 'object' ? wake : null
+      if (!w || w.present !== true) {
+        return h('section', { className: 'section', key: 'wake' }, [
+          h('h2', null, ['唤醒面（只读）', h('span', { className: 'chip mute', key: 'c' }, '未产生')]),
+          h('div', { className: 'note', key: 'n' }, (w && w.note) || '唤醒面未产生（生产者未上线）：面板不显示 0，也不推测唤醒状态。'),
+          h('div', { className: 'snippet', key: 'cli' }, '唤醒计划、批准与忽略仍由 CLI 完成；面板只读展示。'),
+        ])
+      }
+      const cap = w.capability && typeof w.capability === 'object' ? w.capability : {}
+      const queue = w.queue && typeof w.queue === 'object' ? w.queue : {}
+      const pending = w.pending && typeof w.pending === 'object' ? w.pending : {}
+      const authz = w.autoAuthz && typeof w.autoAuthz === 'object' ? w.autoAuthz : {}
+      const runs = w.runs && typeof w.runs === 'object' ? w.runs : {}
+      const rows = Array.isArray(pending.recent) ? pending.recent : []
+      const shown = rows.slice(0, Math.min(limit, FOLD_CAP))
+      const byKind = queue.byKind && typeof queue.byKind === 'object' ? Object.keys(queue.byKind).sort() : []
+      const runRows = Array.isArray(runs.recent) ? runs.recent : []
+      const last = w.lastRun && typeof w.lastRun === 'object' ? w.lastRun : null
+      return h('section', { className: 'section', key: 'wake' }, [
+        h('h2', null, ['唤醒面（只读）', h('span', { className: 'chip', key: 'c' }, cap.present ? `capability ${cap.version || '—'}` : 'capability 未产生')]),
+        w.updatedAt ? h('div', { className: 'snippet', key: 'u' }, `panel.json 更新于 ${w.updatedAt}`) : null,
+        h(MetricRow, { key: 'm', items: [
+          { label: '队列总数', value: queue.total },
+          { label: '到期', value: queue.due },
+          { label: '待批', value: w.pendingCount },
+          { label: 'runs 总数', value: w.runsTotal },
+          { label: '最近 run 状态', value: last ? last.status : null },
+          { label: '自动授权行', value: authz.present === true ? authz.rows : null },
+        ] }),
+        byKind.length ? h('div', { className: 'row', key: 'k' }, byKind.map((k) => h('span', { className: 'chip', key: k }, `${k} ${queue.byKind[k]}`))) : null,
+        h('div', { className: 'note', key: 'ro' }, '只读：批准 / 忽略 / 重跑仍由 CLI 完成；面板不写 wake 目录、不发动作请求。'),
+        h('h3', { key: 'ph' }, pending.present === true ? `唤醒待批 · ${pending.rows === null ? '—' : pending.rows}` : '唤醒待批 · 未产生'),
+        pending.present === true
+          ? (rows.length
+            ? h('div', { key: 'pt' }, [
+                h('table', null, [
+                  TH(['时间', 'ticket', '码', '原因', '命中规则']),
+                  h('tbody', null, shown.map((r, i) => h('tr', { key: `wp-${i}` }, [
+                    h('td', { className: 'num', key: 'a' }, r.at || '—'),
+                    h('td', { key: 't' }, r.ticketId || '—'),
+                    h('td', { key: 'c' }, r.code || '—'),
+                    h('td', { key: 'r' }, r.reason || '—'),
+                    h('td', { key: 'h' }, (r.ruleHits || []).join('；') || '—'),
+                  ]))),
+                ]),
+                rows.length > shown.length
+                  ? h('div', { className: 'foldmore', key: 'pm' }, h('button', { type: 'button', onClick: () => setLimit((prev) => Math.min(FOLD_CAP, prev + FOLD_PAGE)) }, `显示更多 +${FOLD_PAGE}`))
+                  : null,
+              ])
+            : h('div', { className: 'snippet', key: 'pe' }, '待批日志在，但没有记录（不是 PASS，只是没有待批事件）。'))
+          : h('div', { className: 'snippet', key: 'pn' }, 'wake-pending.jsonl 未产生（生产者未上线）：不显示 0。'),
+        h('h3', { key: 'rh' }, '最近 run'),
+        runRows.length
+          ? h('table', { key: 'rt' }, [
+              TH(['runId', '状态', '开始', '结束', '轮', 'tokens', '工具调用', '自评', '升级']),
+              h('tbody', null, runRows.map((r, i) => h('tr', { key: `wr-${i}` }, [
+                h('td', { key: 'id' }, r.runId || '—'),
+                h('td', { key: 's' }, r.status || '—'),
+                h('td', { className: 'num', key: 'a' }, r.startedAt || '—'),
+                h('td', { className: 'num', key: 'f' }, r.finishedAt || '—'),
+                h('td', { className: 'num', key: 'r' }, r.rounds === null || r.rounds === undefined ? '—' : String(r.rounds)),
+                h('td', { className: 'num', key: 't' }, r.tokens === null || r.tokens === undefined ? '—' : String(r.tokens)),
+                h('td', { className: 'num', key: 'tc' }, r.toolCalls === null || r.toolCalls === undefined ? '—' : String(r.toolCalls)),
+                h('td', { className: 'num', key: 'v' }, r.verdicts === null || r.verdicts === undefined ? '—' : String(r.verdicts)),
+                h('td', { className: 'num', key: 'e' }, r.escalations === null || r.escalations === undefined ? '—' : String(r.escalations)),
+              ]))),
+            ])
+          : h('div', { className: 'snippet', key: 're' }, (runs && runs.present === true) ? 'runs/ 目录在，但还没有 run 记录（不显示 0）。' : 'runs/ 未产生（生产者未上线）。'),
+        h('div', { className: 'snippet', key: 'a' }, authz.present === true ? `自动授权日志 ${authz.rows} 行（只读；本页不展示正文）。` : 'auto-authz.jsonl 未产生（生产者未上线）。'),
+        h('div', { className: 'snippet', key: 'src' }, '数据来源：.longlive/wake/panel.json（wake-panel/v1）+ wake-pending.jsonl + auto-authz.jsonl + runs/。'),
+      ])
+    }
 
     // ------------------------------------------------------------------
     // 样例（只在接口不可用 / 尚未实装时展示，页头会挂「样例」标）
@@ -81,14 +375,14 @@ window.__ModuleLoader__.load({
         { id: 'archive', index: 6, name: '归档与封存', path: 'epochs/ · archive/ · tombstones.md', count: 0, unit: '封存卡', health: 'empty', note: '还没有被归档的条目；归档理由记在 tombstones.md' },
       ],
       live: [
-        { sessionId: 'session-9f3c1a2b4d5e6f708192', shortId: '9f3c1a2b', state: 'running', turn: 12, heartbeatAgeMs: 4200, ttlMs: 60000, goal: '做潜望镜面板原型', blockedOn: null, lastAction: { at: '2026-11-03T13:19:58.100Z', kind: 'tool', detail: 'tool/write DESIGN.md' } },
-        { sessionId: 'session-e219dedfa08a4eed9cd2ef49', shortId: 'e219dedf', state: 'running', turn: 231, heartbeatAgeMs: 12000, ttlMs: 60000, goal: '主会话示例', blockedOn: null, lastAction: { at: '2026-11-03T13:19:52.672Z', kind: 'turn', detail: 'turn/start #231' } },
+        { sessionId: '<sid>', shortId: '<sid>', state: 'running', turn: 12, heartbeatAgeMs: 4200, ttlMs: 60000, goal: '做潜望镜面板原型', blockedOn: null, lastAction: { at: '2026-11-03T13:19:58.100Z', kind: 'tool', detail: 'tool/write DESIGN.md' } },
+        { sessionId: '<sid>', shortId: '<sid>', state: 'running', turn: 231, heartbeatAgeMs: 12000, ttlMs: 60000, goal: '主会话示例', blockedOn: null, lastAction: { at: '2026-11-03T13:19:52.672Z', kind: 'turn', detail: 'turn/start #231' } },
       ],
       truncations: [
-        { id: 'session-e219dedf@2026-11-01T14:28:06.280Z', sessionId: 'session-e219dedf-a08a-4eed-9cd2-ef49cec29258', at: '2026-11-01T14:28:06.280Z', beforeBytes: 5030747, afterBytes: 3192946, beforeEvents: 12053, afterEvents: 11490, cutSeq: 0, cutTurn: 1, backup: 'session.v4.jsonl.zstd.bak-20261101-2', backupSha256: '8d9c2ed7372dfee235a9ef9d48ddb34cddffce6881e53e1cd9c488ce92ae2ebf', savedBytes: 1837801, savedRatio: 0.365 },
+        { id: '<sid>@2026-11-01T14:28:06.280Z', sessionId: '<sid>', at: '2026-11-01T14:28:06.280Z', beforeBytes: 5030747, afterBytes: 3192946, beforeEvents: 12053, afterEvents: 11490, cutSeq: 0, cutTurn: 1, backup: 'session.v4.jsonl.zstd.bak-20261101-2', backupSha256: '8d9c2ed7372dfee235a9ef9d48ddb34cddffce6881e53e1cd9c488ce92ae2ebf', savedBytes: 1837801, savedRatio: 0.365 },
       ],
       backups: [
-        { sessionId: 'session-e219dedf-a08a-4eed-9cd2-ef49cec29258', file: 'session.v4.jsonl.zstd.bak-20261101-2', size: 5030747, createdAt: '2026-11-01T14:28:05.455Z', exists: true, deletable: false },
+        { sessionId: '<sid>', file: 'session.v4.jsonl.zstd.bak-20261101-2', size: 5030747, createdAt: '2026-11-01T14:28:05.455Z', exists: true, deletable: false },
       ],
       filter: {
         implemented: false,
@@ -142,7 +436,7 @@ window.__ModuleLoader__.load({
               depth: 3,
               etaMs: 36000,
               starvation: false,
-              writer: { ticket: 'q-0042', proposalId: 'tp-20261103-a2', sessionId: 'session-9f3c1a2b4d5e6f708192', since: '2026-11-03T13:19:20.000Z' },
+              writer: { ticket: 'q-0042', proposalId: 'tp-20261103-a2', sessionId: '<sid>', since: '2026-11-03T13:19:20.000Z' },
               blocked: [{ ticket: 'q-0039', reason: '目标文件被另一个会话改过，等待重排', since: '2026-11-03T13:10:00.000Z' }],
             },
           },
@@ -159,11 +453,11 @@ window.__ModuleLoader__.load({
           generatedAt: '2026-11-03T13:19:58.000Z',
           source: { liveRows: 2, proposals: 2, scanMs: 37 },
           focus: [
-            { sessionId: 'session-e219dedfa08a4eed9cd2ef49', goal: '把只读窗口接到 v2.3 契约上', updatedAt: '2026-11-03T13:19:10.000Z' },
-            { sessionId: 'session-9f3c1a2b4d5e6f708192', goal: '等主人确认一条提案', updatedAt: '2026-11-03T13:12:00.000Z' },
+            { sessionId: '<sid>', goal: '把只读窗口接到 v2.3 契约上', updatedAt: '2026-11-03T13:19:10.000Z' },
+            { sessionId: '<sid>', goal: '等主人确认一条提案', updatedAt: '2026-11-03T13:12:00.000Z' },
           ],
           timeline: [
-            { at: '2026-11-03T13:12:00.000Z', kind: 'handover', sessionId: 'session-e219dedfa08a4eed9cd2ef49', ref: 'card-20261103-a', summary: '交接：面板只读窗口先接 status/board，提案不显示正文。' },
+            { at: '2026-11-03T13:12:00.000Z', kind: 'handover', sessionId: '<sid>', ref: 'card-20261103-a', summary: '交接：面板只读窗口先接 status/board，提案不显示正文。' },
           ],
           pulse: { active: 2, running: 1, blocked: 1, unknownSessions: 1, queuedProposals: 1, approvedProposals: 1, blockedOnUser: 1, readyProposals: 1, queueHead: 'q-0042', lease: { active: true, holder: 'q-0042', expiresAt: '2026-11-03T13:21:20.000Z' }, lastApplyAt: '2026-11-03T12:58:00.000Z' },
           warnings: ['BOARD_STALE'],
@@ -175,10 +469,10 @@ window.__ModuleLoader__.load({
           counts: { pending: 1, approved: 1, applying: 0, done: 1, conflict: 1, rejected: 0, rolled_back: 0, superseded: 0, other: 0, total: 4 },
           oldestAgeMs: 420000,
           items: [
-            { id: 'tp-20261103-a1', ticket: 'q-0040', op: 'append', status: 'pending', statusLabel: '待主人确认', tone: 'warn', priority: 2, effectivePriority: 2, attempts: 0, deadlineAt: '2026-11-03T14:00:00.000Z', originSessionId: 'session-e219dedfa08a4eed9cd2ef49', target: 'topics/panel.md', title: '补一条面板只读边界', risk: 'low', ageMs: 420000, createdAt: '2026-11-03T13:13:00.000Z', updatedAt: '2026-11-03T13:13:00.000Z' },
-            { id: 'tp-20261103-a2', ticket: 'q-0042', op: 'replace', status: 'approved', statusLabel: '已批准，等执行', tone: 'solid', priority: 1, effectivePriority: 1, attempts: 1, deadlineAt: '2026-11-03T13:40:00.000Z', originSessionId: 'session-9f3c1a2b4d5e6f708192', target: 'journal/2026-11.md', title: '记录一次共享板重建', risk: 'medium', ageMs: 90000, createdAt: '2026-11-03T13:18:30.000Z', updatedAt: '2026-11-03T13:19:00.000Z' },
-            { id: 'tp-20261103-a3', ticket: 'q-0041', op: 'append', status: 'conflict', statusLabel: '冲突', tone: 'bad', priority: 3, effectivePriority: 3, attempts: 3, deadlineAt: null, originSessionId: 'session-9f3c1a2b4d5e6f708192', target: 'topics/panel.md', title: '同一段被另一个会话改过', risk: 'medium', ageMs: 180000, createdAt: '2026-11-03T13:16:00.000Z', updatedAt: '2026-11-03T13:17:00.000Z' },
-            { id: 'tp-20261103-a4', ticket: 'q-0038', op: 'append', status: 'done', statusLabel: '已完成', tone: 'ok', priority: 2, effectivePriority: 2, attempts: 1, deadlineAt: null, originSessionId: 'session-e219dedfa08a4eed9cd2ef49', target: 'STATE.md', title: '更新状态卡', risk: 'low', ageMs: 1800000, createdAt: '2026-11-03T12:50:00.000Z', updatedAt: '2026-11-03T12:52:00.000Z' },
+            { id: 'tp-20261103-a1', ticket: 'q-0040', op: 'append', status: 'pending', statusLabel: '待主人确认', tone: 'warn', priority: 2, effectivePriority: 2, attempts: 0, deadlineAt: '2026-11-03T14:00:00.000Z', originSessionId: '<sid>', target: 'topics/panel.md', title: '补一条面板只读边界', risk: 'low', ageMs: 420000, createdAt: '2026-11-03T13:13:00.000Z', updatedAt: '2026-11-03T13:13:00.000Z' },
+            { id: 'tp-20261103-a2', ticket: 'q-0042', op: 'replace', status: 'approved', statusLabel: '已批准，等执行', tone: 'solid', priority: 1, effectivePriority: 1, attempts: 1, deadlineAt: '2026-11-03T13:40:00.000Z', originSessionId: '<sid>', target: 'journal/2026-11.md', title: '记录一次共享板重建', risk: 'medium', ageMs: 90000, createdAt: '2026-11-03T13:18:30.000Z', updatedAt: '2026-11-03T13:19:00.000Z' },
+            { id: 'tp-20261103-a3', ticket: 'q-0041', op: 'append', status: 'conflict', statusLabel: '冲突', tone: 'bad', priority: 3, effectivePriority: 3, attempts: 3, deadlineAt: null, originSessionId: '<sid>', target: 'topics/panel.md', title: '同一段被另一个会话改过', risk: 'medium', ageMs: 180000, createdAt: '2026-11-03T13:16:00.000Z', updatedAt: '2026-11-03T13:17:00.000Z' },
+            { id: 'tp-20261103-a4', ticket: 'q-0038', op: 'append', status: 'done', statusLabel: '已完成', tone: 'ok', priority: 2, effectivePriority: 2, attempts: 1, deadlineAt: null, originSessionId: '<sid>', target: 'STATE.md', title: '更新状态卡', risk: 'low', ageMs: 1800000, createdAt: '2026-11-03T12:50:00.000Z', updatedAt: '2026-11-03T12:52:00.000Z' },
           ],
           limit: 50,
           total: 4,
@@ -519,6 +813,10 @@ window.__ModuleLoader__.load({
 .llp .fold>summary:hover{background:var(--llp-soft)}
 .llp .fold[open]>summary{border-bottom:1px solid var(--llp-border);border-radius:10px 10px 0 0;background:var(--llp-soft)}
 .llp .fold>.foldbody{padding:10px 12px 0;overflow-x:auto}
+.llp .foldbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.llp .foldbar .snippet{max-width:none}
+.llp .foldmore{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:2px 0 12px}
+.llp .foldstate{font-size:11.5px;color:var(--llp-muted)}
 .llp .metrics{display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:10px}
 .llp .metric{border:1px solid var(--llp-border);border-radius:9px;padding:10px 12px}
 .llp .metric b{display:block;font-size:19px;font-weight:650;line-height:1.2;font-variant-numeric:tabular-nums}
@@ -1681,6 +1979,711 @@ window.__ModuleLoader__.load({
     }
 
     // ------------------------------------------------------------------
+    // 2.0.0 · 硬门状态与门日志（/hardgate）
+    // 数据源：.longlive/hardgate/gate-log.jsonl + land-log.jsonl（生产者 longlive 2.0.0）
+    // 缺文件 = 「未产生」，不判 PASS；页面也不拿样例顶班。
+    // ------------------------------------------------------------------
+
+    function countPairs(value) {
+      const out = []
+      if (Array.isArray(value)) return value
+      if (value && typeof value === 'object') {
+        for (const [key, val] of Object.entries(value)) out.push({ key, value: val })
+      }
+      return out
+    }
+
+    function MetricRow({ items }) {
+      return h('div', { className: 'metrics' }, items.map((it, i) => h('div', { className: 'metric', key: `${it.label}-${i}` }, [
+        h('b', { key: 'v' }, it.value === null || it.value === undefined || it.value === '' ? '—' : String(it.value)),
+        h('span', { key: 'l' }, it.label),
+      ])))
+    }
+
+    function Pairs({ data, label }) {
+      const rows = countPairs(data)
+      if (!rows.length) return h('div', { className: 'empty' }, `没有 ${label} 记录`)
+      return h('div', { className: 'row' }, rows.map((r, i) => h('span', { className: 'chip', key: `${r.key}-${i}` }, `${r.key} ${r.value !== null && r.value !== undefined ? String(r.value) : ''}`)))
+    }
+
+    function HardgateTab({ hardgate, error, loading }) {
+      const data = hardgate || {}
+      const gateLog = data.gateLog && typeof data.gateLog === 'object' ? data.gateLog : {}
+      const landLog = data.landLog && typeof data.landLog === 'object' ? data.landLog : {}
+      const windows = data.recallWindows && typeof data.recallWindows === 'object' ? data.recallWindows : {}
+      const live = Boolean(hardgate)
+      const gateRows = Array.isArray(gateLog.recent) ? gateLog.recent : []
+      const landRows = Array.isArray(landLog.recent) ? landLog.recent : []
+      const local = windows.local || {}
+      // 2.0.0 增补批：/hardgate 并入 additions（九个状态面，零新路由）；缺字段一律显示「未产生」。
+      const additions = data.additions && typeof data.additions === 'object' ? data.additions : null
+      const A = (key) => (additions && additions[key] && typeof additions[key] === 'object' ? additions[key] : {})
+      const workingAdd = A('working')
+      const forgetAdd = A('forget')
+      const conflictsAdd = A('conflicts')
+      const prospectiveAdd = A('prospective')
+      const emphasisAdd = A('emphasis')
+      const reviewAdd = A('review')
+      const proceduresAdd = A('procedures')
+      const feedbackAdd = A('feedback')
+      const claimsAdd = A('claims')
+      // 2.0.0 H2：唤醒面（wake-panel/v1）+ 折叠状态（12 段：gate.*）
+      const wake = A('wake')
+      const gateFolds = useFolds(GATE_FOLD_IDS)
+      const workingCount = workingAdd.present === true && workingAdd.files && Number.isFinite(Number(workingAdd.files.count))
+        ? Number(workingAdd.files.count)
+        : 0
+      // H2b（红队 P2-1）：决策分布三组 pair 共用本段 20 行游标——先算总量，
+      // render(limit) 再按 limit 真切行；不是只加常量（否则「显示更多 +20」空转、500 上限文案不可达）。
+      const decisionGroups = [
+        { key: 'decision', label: 'decision', data: gateLog.byDecision },
+        { key: 'gate', label: 'gate', data: gateLog.byGate },
+        { key: 'reason', label: 'reason', data: gateLog.byReason },
+      ]
+      const decisionCount = decisionGroups.reduce((sum, g) => sum + countPairs(g.data).length, 0)
+      const verdict = data.verdict || (live ? 'unknown' : 'not-run')
+      const verdictClass = verdict === 'ok' ? 'solid' : verdict === 'not-run' || verdict === 'unknown' ? 'mute' : 'warn'
+      return h(React.Fragment, null, [
+        !live && !loading ? h('div', { className: 'notice', key: 'notice' }, `硬门接口未接通${error ? `（${error}）` : ''}：这一页没有样例数据。`) : null,
+        h(FoldToolbar, { folds: gateFolds, key: 'foldbar' }),
+        h('section', { className: 'section', key: 'head' }, [
+          h('h2', null, ['硬门状态与门日志', h('span', { className: `chip ${live ? verdictClass : 'sample'}`, key: 'tag' }, live ? `判定：${verdict}` : (loading ? '读取中' : '未接通'))]),
+          h('div', { className: 'row', key: 'files' }, [
+            h('span', { className: 'chip mono', key: 'g' }, '.longlive/hardgate/gate-log.jsonl'),
+            h('span', { className: 'chip mono', key: 'l' }, '.longlive/hardgate/land-log.jsonl'),
+          ]),
+          h(MetricRow, { items: [
+            { label: '门日志行', value: gateLog.present ? gateLog.rows : '未产生' },
+            { label: 'gate-skip（目标 0）', value: gateLog.present ? gateLog.gateSkip : '—' },
+            { label: '落盘日志行', value: landLog.present ? landLog.rows : '未产生' },
+            { label: '本地日注入', value: local.injected === undefined ? '—' : local.injected },
+            { label: '本地日零命中', value: local.zeroHit === undefined ? '—' : local.zeroHit },
+            { label: '本地日门跳过', value: local.gateSkip === undefined ? '—' : local.gateSkip },
+          ] }),
+          gateLog.present === false && !loading ? h('div', { className: 'note', key: 'npm' }, 'gate-log 未产生：2.0.0 硬门实现尚未上线（DESIGN §6 的生产者 src/recall/gate-log.mjs）。面板把「缺失」显示为「未产生」，不当 PASS，也不写任何文件。') : null,
+          gateLog.schemaOk === false ? h('div', { className: 'note', key: 'schema' }, `schema 不符：期望 ${gateLog.schemaExpected || 'hardgate-gate-log/v1'}，实际 ${gateLog.schemaSeen || '未知'}——按未知 schema 只读展示，不解释字段语义。`) : null,
+        ]),
+        h(FoldSection, {
+          id: 'gate.decisions',
+          label: '决策分布',
+          count: decisionCount,
+          present: gateLog.present === true,
+          open: gateFolds.isOpen('gate.decisions', decisionCount),
+          onToggle: gateFolds.setFold,
+          hint: gateLog.present === true ? null : 'gate-log 未产生（生产者未上线）：不显示 0。',
+          render: (limit) => {
+            const budget = Number.isFinite(Number(limit)) ? Math.max(0, Math.floor(Number(limit))) : decisionCount
+            let left = budget
+            const parts = []
+            for (const group of decisionGroups) {
+              const rows = countPairs(group.data)
+              const part = rows.slice(0, Math.max(0, left))
+              left -= part.length
+              parts.push(h('h3', { key: `h-${group.key}` }, group.label))
+              if (part.length || !rows.length) parts.push(h(Pairs, { key: `p-${group.key}`, data: part, label: group.label }))
+            }
+            return h('div', { className: 'detail' }, parts)
+          },
+        }),
+        h(FoldSection, {
+          id: 'gate.recent',
+          label: '最近决策',
+          count: gateRows.length,
+          present: gateLog.present === true,
+          open: gateFolds.isOpen('gate.recent', gateRows.length),
+          onToggle: gateFolds.setFold,
+          hint: gateLog.present === true ? null : 'gate-log 未产生（生产者未上线）：不显示 0。',
+          render: (limit) => (gateRows.length
+            ? h('table', null, [TH(['时间', '会话', '轮', 'gate', 'decision', 'reason', '证据', 'sha']), h('tbody', null, gateRows.slice(0, limit).map((r, i) => h('tr', { key: `g-${i}` }, [
+              h('td', { className: 'num', key: 'a' }, fmtTime(r.at)),
+              h('td', { className: 'mono', key: 's' }, maskClientPath(r.session)),
+              h('td', { className: 'num', key: 't' }, r.turn === null ? '—' : String(r.turn)),
+              h('td', { key: 'g' }, maskClientPath(r.gate) || '—'),
+              h('td', { key: 'd' }, maskClientPath(r.decision) || '—'),
+              h('td', { key: 'r' }, maskClientPath(r.reason) || '—'),
+              h('td', { className: 'num', key: 'e' }, String(r.evidence || 0)),
+              h('td', { className: 'mono', key: 'sh' }, r.sha || '—'),
+            ])))])
+            : h('div', { className: 'empty' }, live && gateLog.present === false ? 'gate-log 未产生。' : '没有决策行。')),
+        }),
+        h(FoldSection, {
+          id: 'gate.land',
+          label: '落盘门（land-log）',
+          count: landRows.length,
+          present: landLog.present === true,
+          open: gateFolds.isOpen('gate.land', landRows.length),
+          onToggle: gateFolds.setFold,
+          hint: landLog.present === true ? null : 'land-log 未产生（生产者未上线）：不显示 0。',
+          render: (limit) => h('div', { className: 'detail' }, [
+            h(Pairs, { key: 'pl', data: landLog.byLanded, label: 'landed' }),
+            landRows.length
+              ? h('table', { key: 'lt' }, [TH(['时间', '会话', '轮', 'landed', 'action', 'capKey', 'error']), h('tbody', null, landRows.slice(0, limit).map((r, i) => h('tr', { key: `l-${i}` }, [
+                h('td', { className: 'num', key: 'a' }, fmtTime(r.at)),
+                h('td', { className: 'mono', key: 's' }, maskClientPath(r.session)),
+                h('td', { className: 'num', key: 't' }, r.turn === null ? '—' : String(r.turn)),
+                h('td', { key: 'ld' }, r.landed ? '已落盘' : 'auto-journal'),
+                h('td', { key: 'ac' }, maskClientPath(r.action) || '—'),
+                h('td', { className: 'mono', key: 'ck' }, maskClientPath(r.capKey) || '—'),
+                h('td', { key: 'ec' }, maskClientPath(r.errorCode) || '—'),
+              ])))])
+              : h('div', { className: 'empty', key: 'le' }, '没有落盘门记录。'),
+          ]),
+        }),
+        // 2.0.0 H2：唤醒面并入本页（零新路由/页）；只读横幅 + 待批队列，批准/忽略仍走 CLI。
+        h(WakePanel, { wake, key: 'wake' }),
+        // 2.0.0 增补批：九个状态面并入本页（①工作记忆 ②选择性遗忘 ③冲突候选 ④前瞻承诺 ⑤强调
+        // ⑥复习队列 ⑦程序候选 ⑨召回反馈 ⑪防编 claim 门）。全部只读；缺文件=「未产生」，不显示 0。
+        h('section', { className: 'section', key: 'additions' }, [
+          h('h2', null, ['增补状态面（只读）', h('span', { className: `chip ${additions ? 'solid' : 'mute'}`, key: 'tag' }, additions ? '已并入 /hardgate' : '未接通')]),
+          h('div', { className: 'note', key: 'intro' }, '九个状态面由 longlive 2.0.0 增补模块写 .longlive/hardgate/；面板只读回显，缺文件显示「未产生」，不显示 0。'),
+          h(FoldSection, {
+            id: 'gate.add.working',
+            label: '① 工作记忆',
+            count: workingCount,
+            present: workingAdd.present === true,
+            open: gateFolds.isOpen('gate.add.working', workingCount),
+            onToggle: gateFolds.setFold,
+            hint: workingAdd.present === true ? null : (workingAdd.note || '工作记忆未产生（生产者未上线）：缺失不按空值显示。'),
+            render: (limit) => {
+              // H2b（红队 P2-1）：文件名 chips 真按本段游标切行——首屏 20 个，
+              // 「显示更多 +20」逐页增长，500 上限由 FoldSection 封顶；不再全量 map 忽略 limit。
+              const names = workingAdd.files && Array.isArray(workingAdd.files.names) ? workingAdd.files.names : []
+              const budget = Number.isFinite(Number(limit)) ? Math.max(0, Math.floor(Number(limit))) : names.length
+              const shownNames = names.slice(0, budget)
+              return h('div', { className: 'detail' }, [
+                h(MetricRow, { key: 'm', items: [
+                  { label: 'lastUserTask', value: workingAdd.lastUserTask },
+                  { label: 'lastDecision', value: workingAdd.lastDecision },
+                  { label: 'nextStep', value: workingAdd.nextStep },
+                  { label: 'touchedFiles', value: (workingAdd.files || {}).count ?? null },
+                ] }),
+                shownNames.length
+                  ? h('div', { className: 'row', key: 'n' }, shownNames.map((name, i) => h('span', { className: 'chip mono', key: `wn-${i}` }, maskClientPath(name) || '—')))
+                  : null,
+                workingCount > names.length && shownNames.length === names.length && names.length
+                  ? h('div', { className: 'snippet', key: 'tr' }, `文件名清单只有前 ${names.length} 个（共 ${workingCount} 个），完整清单请用 CLI。`)
+                  : null,
+                workingAdd.parseError ? h('div', { className: 'note', key: 'e' }, `工作记忆 JSON 错误码：${workingAdd.parseError.code || 'E_PARSE'}（不按 0 处理）`) : null,
+              ])
+            },
+          }),
+          h(FoldSection, {
+            id: 'gate.add.forget',
+            label: '② 选择性遗忘候选',
+            count: faceCount(forgetAdd, ['rows']),
+            present: forgetAdd.present === true,
+            open: gateFolds.isOpen('gate.add.forget', faceCount(forgetAdd, ['rows'])),
+            onToggle: gateFolds.setFold,
+            hint: forgetAdd.present === true ? null : (forgetAdd.note || '选择性遗忘候选未产生。'),
+            render: (limit) => h('div', { className: 'detail' }, [
+              h(MetricRow, { key: 'm', items: [
+                { label: '候选行', value: forgetAdd.rows },
+                { label: 'historical', value: (forgetAdd.byLifecycle || {}).historical ?? null },
+                { label: 'canonical', value: (forgetAdd.byLifecycle || {}).canonical ?? null },
+                { label: '未标注', value: (forgetAdd.byLifecycle || {}).none ?? null },
+              ] }),
+              Array.isArray(forgetAdd.recent) && forgetAdd.recent.length
+                ? h('table', { key: 't' }, [TH(['卡', 'lifecycle', 'forgot_by', '时间', '时间来源']), h('tbody', null, forgetAdd.recent.slice(0, limit).map((r, i) => h('tr', { key: `fr-${i}` }, [
+                  h('td', { key: 't' }, maskClientPath(r.title) || '—'),
+                  h('td', { key: 'l' }, r.lifecycle || '—'),
+                  h('td', { key: 'b' }, maskClientPath(r.forgotBy) || '—'),
+                  h('td', { className: 'num', key: 'a' }, fmtTime(r.at)),
+                  h('td', { key: 's' }, r.atSource === 'mtime' ? 'mtime（无 forgot_at，标注来源）' : '字段'),
+                ])))])
+                : h('div', { className: 'empty', key: 'e' }, '没有候选。'),
+            ]),
+          }),
+          h(FoldSection, {
+            id: 'gate.add.conflicts',
+            label: '③ 冲突候选',
+            count: faceCount(conflictsAdd, ['pending', 'rows']),
+            present: conflictsAdd.present === true,
+            open: gateFolds.isOpen('gate.add.conflicts', faceCount(conflictsAdd, ['pending', 'rows'])),
+            onToggle: gateFolds.setFold,
+            hint: conflictsAdd.present === true ? null : (conflictsAdd.note || '冲突候选未产生。'),
+            render: (limit) => h('div', { className: 'detail' }, [
+              h(MetricRow, { key: 'm', items: [
+                { label: 'pending', value: conflictsAdd.pending },
+                { label: '候选行', value: conflictsAdd.rows },
+              ] }),
+              conflictsAdd.banner ? h('div', { className: 'note', key: 'b' }, conflictsAdd.banner) : null,
+              Array.isArray(conflictsAdd.recent) && conflictsAdd.recent.length
+                ? h('table', { key: 't' }, [TH(['主题', '一侧', '另一侧', '置信度', '短哈希']), h('tbody', null, conflictsAdd.recent.slice(0, limit).map((r, i) => h('tr', { key: `cf-${i}` }, [
+                  h('td', { key: 't' }, maskClientPath(r.topic) || '—'),
+                  h('td', { className: 'mono', key: 'a' }, maskClientPath(r.a) || '—'),
+                  h('td', { className: 'mono', key: 'b' }, maskClientPath(r.b) || '—'),
+                  h('td', { className: 'num', key: 'c' }, r.confidence === null || r.confidence === undefined ? '—' : String(r.confidence)),
+                  h('td', { className: 'mono', key: 'h' }, r.pairHash || '—'),
+                ])))])
+                : h('div', { className: 'empty', key: 'e' }, '没有待裁决候选。'),
+            ]),
+          }),
+          h(FoldSection, {
+            id: 'gate.add.prospective',
+            label: '④ 前瞻承诺（到期）',
+            count: faceCount(prospectiveAdd, ['dueCount']),
+            present: prospectiveAdd.present === true,
+            open: gateFolds.isOpen('gate.add.prospective', faceCount(prospectiveAdd, ['dueCount'])),
+            onToggle: gateFolds.setFold,
+            hint: prospectiveAdd.present === true ? null : (prospectiveAdd.note || '前瞻承诺未产生。'),
+            render: (limit) => h('div', { className: 'detail' }, [
+              h(MetricRow, { key: 'm', items: [
+                { label: '进行中', value: prospectiveAdd.active },
+                { label: '已到期', value: prospectiveAdd.dueCount },
+                { label: '已过期', value: prospectiveAdd.expired },
+              ] }),
+              prospectiveAdd.banner ? h('div', { className: 'note', key: 'b' }, prospectiveAdd.banner) : null,
+              Array.isArray(prospectiveAdd.due) && prospectiveAdd.due.length
+                ? h('div', { className: 'row', key: 'd' }, prospectiveAdd.due.slice(0, limit).map((r, i) => h('span', { className: 'chip', key: `pd-${i}` }, `${maskClientPath(r.text) || '—'} · due ${fmtTime(r.dueAt) || '—'}`)))
+                : h('div', { className: 'empty', key: 'e' }, '没有到期承诺。'),
+            ]),
+          }),
+          h(FoldSection, {
+            id: 'gate.add.emphasis',
+            label: '⑤ 强调重排',
+            count: faceCount(emphasisAdd, ['rows']),
+            present: emphasisAdd.present === true,
+            open: gateFolds.isOpen('gate.add.emphasis', faceCount(emphasisAdd, ['rows'])),
+            onToggle: gateFolds.setFold,
+            hint: emphasisAdd.present === true ? null : (emphasisAdd.note || '强调记录未产生。'),
+            render: (limit) => h('div', { className: 'detail' }, [
+              h(MetricRow, { key: 'm', items: [{ label: '强调记录', value: emphasisAdd.rows }] }),
+              Array.isArray(emphasisAdd.recent) && emphasisAdd.recent.length
+                ? h('table', { key: 't' }, [TH(['卡', 'salience 前', 'salience 后', '时间']), h('tbody', null, emphasisAdd.recent.slice(0, limit).map((r, i) => h('tr', { key: `em-${i}` }, [
+                  h('td', { key: 't' }, maskClientPath(r.title) || '—'),
+                  h('td', { className: 'num', key: 'b' }, r.salienceBefore === null ? '—' : String(r.salienceBefore)),
+                  h('td', { className: 'num', key: 'a' }, r.salienceAfter === null ? '—' : String(r.salienceAfter)),
+                  h('td', { className: 'num', key: 'at' }, fmtTime(r.at)),
+                ])))])
+                : h('div', { className: 'empty', key: 'e' }, '没有强调记录。'),
+            ]),
+          }),
+          h(FoldSection, {
+            id: 'gate.add.review',
+            label: '⑥ 复习队列',
+            count: faceCount(reviewAdd, ['total']),
+            present: reviewAdd.present === true,
+            open: gateFolds.isOpen('gate.add.review', faceCount(reviewAdd, ['total'])),
+            onToggle: gateFolds.setFold,
+            hint: reviewAdd.present === true ? null : (reviewAdd.note || '复习队列未产生（核心未上线）。'),
+            render: (limit) => h('div', { className: 'detail' }, [
+              h(MetricRow, { key: 'm', items: [
+                { label: '队列', value: reviewAdd.total },
+                { label: '已到期', value: reviewAdd.dueCount },
+                { label: '今日到期', value: reviewAdd.dueToday },
+              ] }),
+              reviewAdd.parseError ? h('div', { className: 'note', key: 'e' }, `复习队列 JSON 错误码：${reviewAdd.parseError.code || 'E_PARSE'}（不按 0 处理）`) : null,
+              Array.isArray(reviewAdd.due) && reviewAdd.due.length
+                ? h('table', { key: 't' }, [TH(['卡', 'dueAt', 'last_used']), h('tbody', null, reviewAdd.due.slice(0, limit).map((r, i) => h('tr', { key: `rv-${i}` }, [
+                  h('td', { key: 't' }, maskClientPath(r.title) || '—'),
+                  h('td', { className: 'num', key: 'd' }, fmtTime(r.dueAt)),
+                  h('td', { className: 'num', key: 'u' }, fmtTime(r.lastUsed)),
+                ])))])
+                : null,
+            ]),
+          }),
+          h(FoldSection, {
+            id: 'gate.add.procedures',
+            label: '⑦ 程序性候选',
+            count: faceCount(proceduresAdd, ['pending', 'rows']),
+            present: proceduresAdd.present === true,
+            open: gateFolds.isOpen('gate.add.procedures', faceCount(proceduresAdd, ['pending', 'rows'])),
+            onToggle: gateFolds.setFold,
+            hint: proceduresAdd.present === true ? null : (proceduresAdd.note || '程序性候选未产生。'),
+            render: (limit) => h('div', { className: 'detail' }, [
+              h(MetricRow, { key: 'm', items: [
+                { label: 'pending', value: proceduresAdd.pending },
+                { label: '候选行', value: proceduresAdd.rows },
+              ] }),
+              Array.isArray(proceduresAdd.recent) && proceduresAdd.recent.length
+                ? h('table', { key: 't' }, [TH(['候选', '出现次数', 'status']), h('tbody', null, proceduresAdd.recent.slice(0, limit).map((r, i) => h('tr', { key: `pr-${i}` }, [
+                  h('td', { key: 't' }, maskClientPath(r.title) || '—'),
+                  h('td', { className: 'num', key: 'c' }, r.occurrences === null ? '—' : String(r.occurrences)),
+                  h('td', { key: 's' }, maskClientPath(r.status) || '—'),
+                ])))])
+                : h('div', { className: 'empty', key: 'e' }, '没有候选。'),
+            ]),
+          }),
+          h(FoldSection, {
+            id: 'gate.add.feedback',
+            label: '⑨ 召回反馈',
+            count: faceCount(feedbackAdd, ['rows']),
+            present: feedbackAdd.present === true,
+            open: gateFolds.isOpen('gate.add.feedback', faceCount(feedbackAdd, ['rows'])),
+            onToggle: gateFolds.setFold,
+            hint: feedbackAdd.present === true ? null : (feedbackAdd.note || '召回反馈未产生。'),
+            render: (limit) => h('div', { className: 'detail' }, [
+              h(MetricRow, { key: 'm', items: [
+                { label: 'up', value: feedbackAdd.up },
+                { label: 'down', value: feedbackAdd.down },
+                { label: '净计', value: feedbackAdd.net },
+                { label: '反馈行', value: feedbackAdd.rows },
+              ] }),
+              Array.isArray(feedbackAdd.recent) && feedbackAdd.recent.length
+                ? h('table', { key: 't' }, [TH(['方向', 'reason', '时间']), h('tbody', null, feedbackAdd.recent.slice(0, limit).map((r, i) => h('tr', { key: `fb-${i}` }, [
+                  h('td', { key: 'd' }, maskClientPath(r.direction) || '—'),
+                  h('td', { key: 'r' }, maskClientPath(r.reason) || '—'),
+                  h('td', { className: 'num', key: 'a' }, fmtTime(r.at)),
+                ])))])
+                : h('div', { className: 'empty', key: 'e' }, '没有反馈行。'),
+            ]),
+          }),
+          h(FoldSection, {
+            id: 'gate.add.claims',
+            label: '⑪ 防编 claim 门',
+            count: faceCount(claimsAdd, ['events']),
+            present: claimsAdd.present === true,
+            open: gateFolds.isOpen('gate.add.claims', faceCount(claimsAdd, ['events'])),
+            onToggle: gateFolds.setFold,
+            hint: claimsAdd.present === true ? null : (claimsAdd.note || 'gate-log 未产生（防编 claim 门尚未上线）。'),
+            render: (limit) => h('div', { className: 'detail' }, [
+              h(MetricRow, { key: 'm', items: [
+                { label: 'claim 事件', value: claimsAdd.events },
+                { label: '坏行', value: claimsAdd.badLines },
+              ] }),
+              claimsAdd.note ? h('div', { className: 'note', key: 'n' }, claimsAdd.note) : null,
+              Array.isArray(claimsAdd.recent) && claimsAdd.recent.length
+                ? h('table', { key: 't' }, [TH(['时间', '会话', '轮', 'decision', 'reason']), h('tbody', null, claimsAdd.recent.slice(0, limit).map((r, i) => h('tr', { key: `cl-${i}` }, [
+                  h('td', { className: 'num', key: 'a' }, fmtTime(r.at)),
+                  h('td', { className: 'mono', key: 's' }, maskClientPath(r.session) || '—'),
+                  h('td', { className: 'num', key: 't' }, r.turn === null ? '—' : String(r.turn)),
+                  h('td', { key: 'd' }, maskClientPath(r.decision) || '—'),
+                  h('td', { key: 'r' }, maskClientPath(r.reason) || '—'),
+                ])))])
+                : null,
+            ]),
+          }),
+        ]),
+        h('div', { className: 'note', key: 'honesty' }, data.verdictNote || '判定只描述这份日志能看见什么；不是门表 PASS。'),
+      ])
+    }
+
+    // ------------------------------------------------------------------
+    // 2.0.0 · 存档盘状态（/archive）：archive-state.json 五态 + 队列 + 迁移清单
+    // 面板只读：不枚举本机卷、不触发迁移、不写影子副本。
+    // 2.0.0 W3b：冷层迁移（migrate-200）manifest + 二次 approve 状态同 payload 只读回显（零新路由）。
+    // ------------------------------------------------------------------
+
+    function ArchiveTab({ archive, error, loading }) {
+      const data = archive || {}
+      const state = data.state && typeof data.state === 'object' ? data.state : {}
+      const queue = data.queue && typeof data.queue === 'object' ? data.queue : {}
+      const manifest = data.manifest && typeof data.manifest === 'object' ? data.manifest : {}
+      const live = Boolean(archive)
+      const batches = Array.isArray(manifest.batches) ? manifest.batches : []
+      const queueRows = Array.isArray(queue.recent) ? queue.recent : []
+      // 2.0.0 W3b：冷层迁移（migrate-200）只读状态，挂在同一 /archive payload 上（零新路由）。
+      // 未产生 = present:false；archive-state 有但 manifest 无时也按「未产生」显示，不凭 phase 猜迁移完成。
+      const migr = data.migrate200 && typeof data.migrate200 === 'object' ? data.migrate200 : null
+      const migProduced = Boolean(migr && migr.present === true)
+      // 2.0.0 增补批：批次级本地过滤（零新路由）。条级检索 /archive-search 需核心先落
+      // .longlive/archive-index.jsonl 才启用；本批不请求该路由，面板仍 16 条只读路由。
+      const [batchStatus, setBatchStatus] = useState('all')
+      const [batchQuery, setBatchQuery] = useState('')
+      const batchStatuses = ['all'].concat(Array.from(new Set(batches.map((b) => String(b.status || 'unknown')))))
+      const batchQueryText = batchQuery.trim().toLowerCase()
+      const filteredBatches = batches.filter((b) => (batchStatus === 'all' || String(b.status || 'unknown') === batchStatus) && (!batchQueryText || String(b.batch || '').toLowerCase().includes(batchQueryText)))
+      const status = state.status || (state.present ? 'unknown' : 'not-run')
+      const statusClass = status === 'ok' ? 'solid' : status === 'not-run' || status === 'unknown' ? 'mute' : 'warn'
+      return h(React.Fragment, null, [
+        !live && !loading ? h('div', { className: 'notice', key: 'notice' }, `存档接口未接通${error ? `（${error}）` : ''}：这一页没有样例数据。`) : null,
+        h('section', { className: 'section', key: 'head' }, [
+          h('h2', null, ['存档盘状态', h('span', { className: `chip ${live ? statusClass : 'sample'}`, key: 'tag' }, live ? `status=${status}` : (loading ? '读取中' : '未接通'))]),
+          h('div', { className: 'row', key: 'files' }, [
+            h('span', { className: 'chip mono', key: 's' }, '.longlive/archive-state.json'),
+            h('span', { className: 'chip mono', key: 'q' }, '.longlive/archive-queue.jsonl'),
+            h('span', { className: 'chip mono', key: 'm' }, '.longlive/archive-manifest.jsonl'),
+          ]),
+          h(MetricRow, { items: [
+            { label: '可用空间', value: state.freeBytesHuman || (state.freeBytes === null || state.freeBytes === undefined ? '—' : fmtBytes(state.freeBytes)) },
+            { label: '状态时间', value: fmtTime(state.at) },
+            { label: '队列行', value: queue.present ? queue.total : '未产生' },
+            { label: '迁移批次', value: manifest.present ? manifest.total : '未产生' },
+            { label: '最近批次', value: manifest.latestBatch ? `${manifest.latestBatch.batch || '—'} / ${manifest.latestBatch.status || '—'}` : '—' },
+          ] }),
+          h('div', { className: 'row', key: 'vol' }, [
+            h('span', { className: 'chip mono', key: 'g' }, `卷 GUID ${state.volumeGuid || '—'}`),
+            h('span', { className: 'chip mono', key: 'l' }, `卷标 ${state.volumeLabel || '—'}`),
+            h('span', { className: 'chip mono', key: 'r' }, `archiveRoot ${state.archiveRootMasked || '—'}`),
+          ]),
+          data.warning ? h('div', { className: 'notice', key: 'warn' }, data.warning) : null,
+          state.present === false && !loading ? h('div', { className: 'note', key: 'np' }, 'archive-state.json 未产生：2.0.0 存档 job 尚未上线。面板把「无卷/无状态」显示为「未产生」而不是 ok，也不回退写 C:。') : null,
+          state.parseError ? h('div', { className: 'note', key: 'pe' }, `archive-state.json 解析失败（${state.code || 'E_PARSE'}）：按未知状态展示，不猜。`) : null,
+        ]),
+        h('section', { className: 'section', key: 'queue' }, [
+          h('h2', null, ['离线队列', h('span', { className: 'chip mute', key: 'n' }, queue.present ? `${queue.total}` : '未产生')]),
+          h(Pairs, { key: 'ps', data: queue.byStatus, label: 'status' }),
+          queueRows.length
+            ? h('table', null, [TH(['时间', 'status', 'code', '批次', '文件数']), h('tbody', null, queueRows.map((r, i) => h('tr', { key: `q-${i}` }, [
+              h('td', { className: 'num', key: 'a' }, fmtTime(r.at)),
+              h('td', { key: 's' }, maskClientPath(r.status) || '—'),
+              h('td', { key: 'c' }, maskClientPath(r.code) || '—'),
+              h('td', { className: 'mono', key: 'b' }, maskClientPath(r.batch) || '—'),
+              h('td', { className: 'num', key: 'f' }, r.files === null ? '—' : String(r.files)),
+            ])))])
+            : h('div', { className: 'empty' }, queue.present === false ? 'queue 未产生（没有离线积压或 job 未上线）。' : '队列为空。'),
+        ]),
+        h('section', { className: 'section', key: 'batches' }, [
+          h('h2', null, ['迁移清单（最近批次）', h('span', { className: 'chip mute', key: 'n' }, `${filteredBatches.length}/${batches.length}`)]),
+          h('div', { className: 'row', key: 'filter' }, [
+            h('span', { className: 'chip', key: 'fl' }, '按批次过滤（本地，零新路由）'),
+            ...batchStatuses.map((s) => h('button', {
+              key: `fs-${s}`,
+              type: 'button',
+              className: `chip ${batchStatus === s ? 'solid' : ''}`,
+              onClick: () => setBatchStatus(s),
+            }, s === 'all' ? '全部' : s)),
+            h('input', {
+              key: 'fq',
+              type: 'text',
+              value: batchQuery,
+              placeholder: '批次号子串',
+              'aria-label': '按批次号过滤',
+              onChange: (e) => setBatchQuery(e.target.value),
+            }),
+          ]),
+          h('div', { className: 'note', key: 'cond' }, '条级检索 /archive-search 未启用：需核心先落 .longlive/archive-index.jsonl（≤5k 行）后才开，届时面板 +1 只读路由（17 条）但页数仍 21。本页只做批次级过滤，不读归档盘 J:。'),
+          filteredBatches.length
+            ? h('table', null, [TH(['时间', '批次', 'status', '文件数', '字节', 'manifest sha']), h('tbody', null, filteredBatches.map((b, i) => h('tr', { key: `b-${i}` }, [
+              h('td', { className: 'num', key: 'a' }, fmtTime(b.at)),
+              h('td', { className: 'mono', key: 'b' }, maskClientPath(b.batch) || '—'),
+              h('td', { key: 's' }, maskClientPath(b.status) || '—'),
+              h('td', { className: 'num', key: 'f' }, b.files === null ? '—' : String(b.files)),
+              h('td', { className: 'num', key: 'by' }, b.bytesHuman || (b.bytes === null ? '—' : fmtBytes(b.bytes))),
+              h('td', { className: 'mono', key: 'sh' }, b.manifestSha || '—'),
+            ])))])
+            : h('div', { className: 'empty' }, manifest.present === false ? '迁移清单未产生。' : batches.length ? '没有匹配的批次。' : '还没有迁移批次。'),
+        ]),
+        h('section', { className: 'section', key: 'migrate200' }, [
+          h('h2', null, ['冷层迁移（migrate-200）', h('span', { className: `chip ${migProduced ? 'solid' : 'mute'}`, key: 'tag' }, migr ? (migProduced ? '已产生' : '未产生') : '未提供')]),
+          h('div', { className: 'row', key: 'files' }, [
+            h('span', { className: 'chip mono', key: 'm' }, '.longlive/migrate-200/manifest.json'),
+            h('span', { className: 'chip mono', key: 's' }, (migr && migr.statePath) || '.longlive/archive-state.json'),
+          ]),
+          migProduced ? h(MetricRow, { items: [
+            { label: '阶段', value: migr.phase || '—' },
+            { label: 'manifest sha', value: migr.manifestSha ? `${migr.manifestSha.slice(0, 12)}…` : '—' },
+            { label: '迁移文件', value: migr.counts && migr.counts.files !== null && migr.counts.files !== undefined ? migr.counts.files : '—' },
+            { label: 'approve#1', value: fmtTime(migr.approve1At) },
+            { label: 'approve#2', value: fmtTime(migr.approve2At) },
+            { label: 'migrated', value: migr.migrated ? '是' : '否' },
+          ] }) : h('div', { className: 'empty', key: 'np' }, migr
+            ? '冷层迁移未产生：未找到 .longlive/migrate-200/manifest.json（显示「未产生」，不编造阶段/sha）。'
+            : '服务端未提供 migrate-200 状态（旧 payload）：不推断，等重装同版本面板。'),
+          migr && migr.statePresent && !migProduced ? h('div', { className: 'note', key: 'st' }, `archive-state.json 已读到（phase=${migr.phase || '—'}，migrated=${migr.migrated ? '是' : '否'}），但 migrate-200/manifest.json 未产生：仍显示「未产生」，不凭状态猜迁移完成。`) : null,
+          migr && migr.error ? h('div', { className: 'note', key: 'err' }, `manifest.json 校验失败（${migr.error}）：如实显示错误码，不猜阶段。`) : null,
+          migr && migr.note ? h('div', { className: 'note', key: 'nt' }, migr.note) : null,
+          h('div', { className: 'note', key: 'cond' }, '只读：面板不触发 migrate-200 apply/rollback、不写审批；阶段/approve 字段来自 archive-state，manifest sha 优先取状态记录的 64 位值（取不到才用文件字节 sha，来源随 payload 回显）。'),
+        ]),
+        h('div', { className: 'note', key: 'honesty' }, data.honestyNote || '只显示生产者写的状态；面板不枚举卷、不猜盘符。'),
+      ])
+    }
+
+    // ------------------------------------------------------------------
+    // 2.0.0 增补批 · 记忆体检（/health）：最新 health-<date>.json 的九组计数 + 错误码
+    // 只读；缺文件显示「体检未产生」，不显示 0；坏 JSON 显示错误码，不把计数归零。
+    // ------------------------------------------------------------------
+
+    function HealthTab({ health, error, loading }) {
+      const data = health || {}
+      const groups = Array.isArray(data.groups) ? data.groups : []
+      const codes = Array.isArray(data.errorCodes) ? data.errorCodes : []
+      const scan = data.scan && typeof data.scan === 'object' ? data.scan : {}
+      const live = Boolean(health)
+      const present = data.present === true
+      const healthFolds = useFolds(HEALTH_FOLD_IDS)
+      const verdict = !live ? (loading ? '读取中' : '未接通') : data.parseError ? `错误 ${data.parseError.code || 'E_PARSE'}` : present ? '已读取' : '未产生'
+      const verdictClass = !live ? 'sample' : data.parseError ? 'warn' : present ? 'solid' : 'mute'
+      const mtimeIso = data.mtimeMs ? new Date(data.mtimeMs).toISOString() : null
+      return h(React.Fragment, null, [
+        !live && !loading ? h('div', { className: 'notice', key: 'notice' }, `体检接口未接通${error ? `（${error}）` : ''}：这一页没有样例数据。`) : null,
+        h('section', { className: 'section', key: 'head' }, [
+          h('h2', null, ['记忆体检', h('span', { className: `chip ${verdictClass}`, key: 'tag' }, verdict)]),
+          h('div', { className: 'row', key: 'files' }, [
+            h('span', { className: 'chip mono', key: 'f' }, data.file || '.longlive/hardgate/health-YYYY-MM-DD.json'),
+          ]),
+          h(MetricRow, { items: [
+            { label: '日期', value: data.date },
+            { label: '字节', value: data.sizeBytes === null || data.sizeBytes === undefined ? '—' : fmtBytes(data.sizeBytes) },
+            { label: '文件时间', value: mtimeIso ? fmtTime(mtimeIso) : '—' },
+            { label: '九组有值', value: live ? `${groups.filter((g) => g.present).length}/9` : '—' },
+            { label: '复习计数', value: data.review ? data.review.count : '—' },
+            { label: '遗忘计数', value: data.forget ? data.forget.count : '—' },
+          ] }),
+          data.parseError ? h('div', { className: 'note', key: 'pe' }, `体检文件错误码：${data.parseError.code || 'E_PARSE'}（${data.parseError.message || '解析失败'}）——计数不按 0 处理。`) : null,
+          data.note ? h('div', { className: 'note', key: 'note' }, data.note) : null,
+        ]),
+        h(FoldToolbar, { folds: healthFolds, key: 'foldbar' }),
+        h(FoldSection, {
+          id: 'health.groups',
+          label: '九组计数',
+          count: groups.length,
+          present,
+          open: healthFolds.isOpen('health.groups', groups.length),
+          onToggle: healthFolds.setFold,
+          hint: present ? null : '体检未产生：没有 health-YYYY-MM-DD.json，面板不显示 0。',
+          render: (limit) => (groups.length
+            ? h('div', { className: 'cards' }, groups.slice(0, limit).map((g, i) => h('div', { className: 'card', key: `${g.id || 'g'}-${i}` }, [
+              h('h3', { key: 'h' }, `${g.label || g.id}${g.present ? '' : '（未提供）'}`),
+              g.counts && g.counts.length
+                ? h('div', { className: 'row', key: 'r' }, g.counts.map((c, j) => h('span', { className: 'chip', key: `${c.key}-${j}` }, `${c.key} ${c.value}`)))
+                : h('div', { className: 'empty', key: 'e' }, g.present ? '没有计数' : '这一组未产生'),
+            ])))
+            : h('div', { className: 'empty' }, '体检文件里没有可识别的九组计数。')),
+        }),
+        h(FoldSection, {
+          id: 'health.errors',
+          label: '错误码',
+          count: codes.length,
+          present,
+          open: healthFolds.isOpen('health.errors', codes.length),
+          onToggle: healthFolds.setFold,
+          hint: present ? null : '体检未产生：错误码不显示 0。',
+          render: (limit) => h(React.Fragment, null, [
+            codes.length
+              ? h('table', { key: 't' }, [TH(['错误码', '计数']), h('tbody', null, codes.slice(0, limit).map((c, i) => h('tr', { key: `e-${i}` }, [
+                h('td', { className: 'mono', key: 'c' }, maskClientPath(c.code) || '—'),
+                h('td', { className: 'num', key: 'n' }, c.count === null || c.count === undefined ? '—' : String(c.count)),
+              ])))])
+              : h('div', { className: 'empty', key: 'e' }, '没有错误码。'),
+            h('div', { className: 'note', key: 'scan' }, `目录扫描自限：${scan.dir || 'hardgate'}/，候选 ${scan.candidate ?? '—'} 个、读取 ${scan.scanned ?? '—'} 个、拒绝非普通文件 ${scan.rejected ?? '—'} 个、单文件上限 ${scan.maxBytes ? fmtBytes(scan.maxBytes) : '64 KiB'}。`),
+          ]),
+        }),
+        h('div', { className: 'note', key: 'honesty' }, '体检页只回显最新一份 health-<date>.json 的计数与错误码；缺文件=「体检未产生」，不显示 0，也不推断健康度。'),
+      ])
+    }
+
+    // ------------------------------------------------------------------
+    // 2.0.0 · 严格性指标（/strictness）：本地日 / UTC 双口径，观测值不是门槛
+    // ------------------------------------------------------------------
+
+    function StrictnessTab({ strict, error, loading }) {
+      const data = strict || {}
+      const windows = data.windows && typeof data.windows === 'object' ? data.windows : {}
+      const budget = data.budget && typeof data.budget === 'object' ? data.budget : {}
+      const live = Boolean(strict)
+      const cols = [
+        { id: 'local', label: `本地日 ${windows.localDay || '—'}` },
+        { id: 'utc', label: `UTC 日 ${windows.utcDay || '—'}` },
+        { id: 'allTime', label: '全量（尾部窗口）' },
+      ]
+      const row = (label, key, fmt) => h('tr', { key }, [
+        h('td', { key: 'l' }, label),
+        ...cols.map((c) => {
+          const bucket = windows[c.id] && typeof windows[c.id] === 'object' ? windows[c.id] : {}
+          const raw = bucket[key]
+          const text = raw === null || raw === undefined ? '—' : (fmt ? fmt(raw) : String(raw))
+          return h('td', { className: 'num', key: c.id }, text)
+        }),
+      ])
+      const breakdown = budget.breakdown && typeof budget.breakdown === 'object' ? budget.breakdown : {}
+      return h(React.Fragment, null, [
+        !live && !loading ? h('div', { className: 'notice', key: 'notice' }, `严格性接口未接通${error ? `（${error}）` : ''}：这一页没有样例数据。`) : null,
+        h('section', { className: 'section', key: 'head' }, [
+          h('h2', null, ['严格性指标', h('span', { className: `chip ${live ? 'solid' : 'sample'}`, key: 'tag' }, live ? '实时（只在当前尾部窗口内）' : (loading ? '读取中' : '未接通'))]),
+          h('div', { className: 'row', key: 'files' }, [
+            h('span', { className: 'chip mono', key: 'r' }, '.longlive/recall-log.jsonl'),
+            h('span', { className: 'chip mono', key: 'g' }, '.longlive/hardgate/gate-log.jsonl'),
+          ]),
+          h(`div`, { className: 'note', key: 'why' }, '同一份数据必须两套口径分开算：本地日与 UTC 日各一列，禁止拿单一口径说「今日」。所有数字是观测值（不是通过门槛）。'),
+        ]),
+        h('section', { className: 'section', key: 'table' }, [
+          h('h2', null, '双口径对照'),
+          h('table', null, [TH(['指标', ...cols.map((c) => c.label)]), h('tbody', null, [
+            row('轮次行数', 'turns'),
+            row('有注入', 'injected'),
+            row('零命中', 'zeroHit'),
+            row('门跳过（gate-skip）', 'gateSkip'),
+            row('旧 schema 行', 'legacy'),
+            row('注入卡数', 'injectedCards'),
+            row('注入 estimatedTokens', 'estimatedTokens'),
+            row('零命中率（观测比值）', 'zeroHitRate', (v) => `${Math.round(v * 10000) / 100}%`),
+          ])]),
+        ]),
+        h('section', { className: 'section', key: 'budget' }, [
+          h('h2', null, ['注入预算口径', h('span', { className: 'chip mute', key: 'n' }, budget.unit || 'chars')]),
+          h(MetricRow, { items: [
+            { label: '每轮总额', value: budget.total === undefined ? '—' : `${budget.total} ${budget.unit || ''}` },
+            { label: '召回块', value: breakdown.recall === undefined ? '—' : breakdown.recall },
+            { label: '活动', value: breakdown.activity === undefined ? '—' : breakdown.activity },
+            { label: '告警/失败/补偿', value: breakdown.warn === undefined ? '—' : breakdown.warn },
+            { label: '余量', value: breakdown.margin === undefined ? '—' : breakdown.margin },
+          ] }),
+          h('div', { className: 'note', key: 'note' }, budget.note || 'DESIGN 与 V0.5 对 1,600 的单位口径不同，页面分列，禁止混算。'),
+          h('div', { className: 'row', key: 'trig' }, [h('span', { className: 'chip' }, 'trigger')]),
+          h(Pairs, { key: 'pt', data: data.byTrigger, label: 'trigger' }),
+          h('div', { className: 'row', key: 'out' }, [h('span', { className: 'chip' }, 'outcome')]),
+          h(Pairs, { key: 'po', data: data.byOutcome, label: 'outcome' }),
+          h('div', { className: 'row', key: 'gt' }, [h('span', { className: 'chip' }, 'gate-log 今日（本地/UTC）'), h('span', { className: 'chip mute' }, `${(data.gateToday && data.gateToday.local) ?? '—'} / ${(data.gateToday && data.gateToday.utc) ?? '—'}`)]),
+        ]),
+        h('div', { className: 'note', key: 'honesty' }, data.honesty || '观测值；缺文件时 present:false。'),
+      ])
+    }
+
+    // ------------------------------------------------------------------
+    // 2.0.0 · 召回质量（/quality）：命中卡 / 耗卡 / 程序卡 / body 预览
+    // ------------------------------------------------------------------
+
+    function QualityTab({ quality, error, loading }) {
+      const data = quality || {}
+      const totals = data.totals && typeof data.totals === 'object' ? data.totals : {}
+      const live = Boolean(quality)
+      const cards = Array.isArray(data.topCards) ? data.topCards : []
+      const procs = Array.isArray(data.topProcedures) ? data.topProcedures : []
+      const zeroRecent = Array.isArray(data.zeroHitRecent) ? data.zeroHitRecent : []
+      return h(React.Fragment, null, [
+        !live && !loading ? h('div', { className: 'notice', key: 'notice' }, `召回质量接口未接通${error ? `（${error}）` : ''}：这一页没有样例数据。`) : null,
+        h('section', { className: 'section', key: 'head' }, [
+          h('h2', null, ['召回质量', h('span', { className: `chip ${live ? 'solid' : 'sample'}`, key: 'tag' }, live ? '实时（尾部窗口）' : (loading ? '读取中' : '未接通'))]),
+          h(MetricRow, { items: [
+            { label: '轮次行', value: totals.turns },
+            { label: '有注入轮', value: totals.injectedTurns },
+            { label: '零命中行', value: totals.zeroHitRows },
+            { label: '注入卡总数', value: totals.cardsTotal },
+            { label: '每注入轮耗卡', value: totals.avgCardsPerInjectedTurn },
+            { label: '见过的卡', value: totals.cardsSeen },
+          ] }),
+          h(Pairs, { key: 'pr', data: data.byReason, label: 'reason' }),
+        ]),
+        h('section', { className: 'section', key: 'cards' }, [
+          h('h2', null, ['命中卡 Top', h('span', { className: 'chip mute', key: 'n' }, `${cards.length}`)]),
+          cards.length
+            ? h('table', null, [TH(['卡', '标题', '命中数', '平均分', 'reason', 'body 预览']), h('tbody', null, cards.map((c, i) => h('tr', { key: `c-${i}` }, [
+              h('td', { key: 'p' }, h('div', { className: 'mono path' }, maskClientPath(c.id))),
+              h('td', { key: 't' }, maskClientPath(c.title) || '—'),
+              h('td', { className: 'num', key: 'c' }, String(c.count)),
+              h('td', { className: 'num', key: 's' }, c.avgScore === null ? '—' : String(c.avgScore)),
+              h('td', { key: 'r' }, (c.reasons || []).map(maskClientPath).join(' / ') || '—'),
+              h('td', { key: 'b' }, h('div', { className: 'snippet' }, c.bodyPreview || '无 body 字段（2.0.0 召回器才写）')),
+            ])))])
+            : h('div', { className: 'empty' }, '尾部窗口里没有命中记录。'),
+        ]),
+        h('section', { className: 'section', key: 'procs' }, [
+          h('h2', null, ['程序卡 Top', h('span', { className: 'chip mute', key: 'n' }, `${procs.length}`)]),
+          procs.length
+            ? h('table', null, [TH(['卡', '标题', '命中数', '平均分']), h('tbody', null, procs.map((c, i) => h('tr', { key: `p-${i}` }, [
+              h('td', { key: 'p' }, h('div', { className: 'mono path' }, maskClientPath(c.id))),
+              h('td', { key: 't' }, maskClientPath(c.title) || '—'),
+              h('td', { className: 'num', key: 'c' }, String(c.count)),
+              h('td', { className: 'num', key: 's' }, c.avgScore === null ? '—' : String(c.avgScore)),
+            ])))])
+            : h('div', { className: 'empty' }, '没有程序卡命中（procedures/ 前缀）。'),
+        ]),
+        h('section', { className: 'section', key: 'zero' }, [
+          h('h2', null, ['零命中最近行', h('span', { className: 'chip mute', key: 'n' }, `${zeroRecent.length}`)]),
+          zeroRecent.length
+            ? h('table', null, [TH(['时间', '轮', 'why']), h('tbody', null, zeroRecent.map((r, i) => h('tr', { key: `z-${i}` }, [
+              h('td', { className: 'num', key: 'a' }, fmtTime(r.at)),
+              h('td', { className: 'num', key: 't' }, r.turn === null ? '—' : String(r.turn)),
+              h('td', { key: 'w' }, maskClientPath(r.why) || '—'),
+            ])))])
+            : h('div', { className: 'empty' }, '没有零命中行。'),
+        ]),
+        h('div', { className: 'note', key: 'body' }, data.bodyNote || 'body 预览只认日志里已有的 body/excerpt，缺失就显示没有。'),
+      ])
+    }
+
+    // ------------------------------------------------------------------
     // 使用说明（第七页签）
     // 纯静态文案：不取接口、不写文件、不发请求；术语第一次出现给一句人话解释，
     // 让第一次用插件的人能照着做完，不必先读源码。
@@ -1693,8 +2696,9 @@ window.__ModuleLoader__.load({
         h('section', { className: 'section help', key: 'what' }, [
           h('h2', null, '使用说明（潜望镜 · 久视 longlive 面板）'),
           P('p1', '只读优先的记忆治理面板：读 27 条 longlive 只读路由，执行 18 个受控动作（需宿主令牌）。'),
-          P('p2', '7 个 v2 页签：记忆 / 回忆 / 遗忘 / 断言-证据 / 冲突 / 审计 / 角色；另有 9 个遗留只读页签（含 1.8.2 新增的「网络」「蒸馏」）。'),
-          P('p3', '1.8.2 上屏：记忆网络（edges）、蒸馏（canonical/historical + 迁移记录）、强制召回/链路学习/归档兜底、24h 活动窗、自动截断新阈值口径；并修复 longlive 1.8.12 改名后面板 v2 面脱钩。'),
+          P('p2', '7 个 v2 页签：记忆 / 回忆 / 遗忘 / 断言-证据 / 冲突 / 审计 / 角色；另有 13 个遗留只读页签（含 2.0.0 新增的「硬门状态」「存档盘」「严格性指标」「召回质量」）。'),
+          P('p3', '2.0.0 上屏：硬门状态与门日志（gate-log/land-log）、存档盘五态与迁移队列、严格性指标（本地日 + UTC 双口径分开算）、召回质量（命中卡/耗卡/程序卡/body 预览）；网络页加取代/冲突计数，蒸馏页加 topics/auto 产出、staging 清退、activeCards≤300。'),
+          P('p4', '2.0.0 握手：summary 回 longliveVersion + panelApiVersion=3；两包主版本不一致时只读页仍 200，18 个受控动作 fail-closed（E_VERSION_MISMATCH），页头双版本 + 横幅提示。'),
         ]),
         h('section', { className: 'section help', key: 'perm' }, [
           h('h2', null, '权限与安全边界'),
@@ -1717,7 +2721,11 @@ window.__ModuleLoader__.load({
             item('审计', '四指标（错答率/弃答率/覆盖率/幻觉率）只供数；判定归 answer-guard/Gate-3。questionId 缺失显示 unknown；导出在客户端做白名单字段 NDJSON，不做服务端导出。', 'v6'),
             item('角色', '#24 attention / #25 relationships（tier 权重来自响应级 tierWeights + version/CAS）/ #26 personality（retentionBias 对象）/ #27 channels（只读注册，协议 1.8.1+）。', 'v7'),
             item('网络', 'edges（8 类关系边，1.8.11）+ links（词→卡学习链路，1.8.8）+ 链路审计；文件缺失显示空态，不拿样例顶班。', 'v8'),
-            item('蒸馏', '卡 lifecycle canonical/historical（1.8.11）+ 迁移运行记录；面板只读，不触发蒸馏/迁移。', 'v9'),
+            item('蒸馏', '卡 lifecycle canonical/historical（1.8.11）+ 迁移运行记录；2.0.0 加 topics/auto 产出、staging 清退与 activeCards≤300（计数源=scanCards 扫描面）。面板只读，不触发蒸馏/迁移。', 'v9'),
+          item('硬门状态', 'gate-log 每行一条决策（schema hardgate-gate-log/v1：at/sessionId/turn/gate/decision/reason），默认 gate-skip=0；文件不存在显示「未产生」，不判 PASS。land-log 是每轮落盘门。', 'v11'),
+          item('存档盘', 'archive-state.json 五态（ok/offline/readonly/low-space/wrong-volume）+ archive-queue.jsonl + archive-manifest.jsonl；认卷不认盘符，无卷=offline，面板不触发迁移、不写 C: 影子副本。', 'v12'),
+          item('严格性指标', '本地日 + UTC 双口径分开算（同一窗口）；零命中/门跳过/注入 token 逐列给出，并标「观测值，不是通过门槛」。', 'v13'),
+          item('召回质量', '命中卡 top（按 injected[].id 聚合）、耗卡（injectedCount）、程序卡 top（procedures/ 前缀）、body 预览（仅当召回器写了 body/excerpt；没写就显示「无 body 字段」）。', 'v14'),
             item('活动窗', '六层视图里的「活动窗（近 24h）」按 1.8.8 时间窗口径统计当前活动板，旧行在 activity-YYYYMM.jsonl。', 'v10'),
           ]),
         ]),
@@ -1751,6 +2759,11 @@ window.__ModuleLoader__.load({
       const [shadowRes] = useRemote('/shadow?limit=20', true)
       const [routerRes, refreshRouter] = useRemote('/router', true)
       const [recallRes, refreshRecall] = useRemote('/recall?limit=20', true)
+      const [hardgateRes, refreshHardgate] = useRemote('/hardgate', true)
+      const [archiveRes, refreshArchive] = useRemote('/archive', true)
+      const [strictRes, refreshStrict] = useRemote('/strictness', true)
+      const [healthRes, refreshHealth] = useRemote('/health', true)
+      const [qualityRes, refreshQuality] = useRemote('/quality?limit=20', true)
       const [networkRes, refreshNetwork] = useRemote('/network?limit=30', true)
       const [distillRes, refreshDistill] = useRemote('/distill', true)
       const [systemRes, refreshSystem] = useRemote('/system', true)
@@ -1770,11 +2783,16 @@ window.__ModuleLoader__.load({
         shadow: withPreview(shadowRes.data, SAMPLE.shadow),
         router: routerRes.data || SAMPLE.router,
         recall: recallRes.data || null,
+        hardgate: hardgateRes.data || null,
+        archive: archiveRes.data || null,
+        strict: strictRes.data || null,
+        health: healthRes.data || null,
+        quality: qualityRes.data || null,
         network: networkRes.data || null,
         distill: distillRes.data || null,
         system: systemRes.data || null,
         v2state: v2StateRes.data || null,
-      }), [summary, truncRes.data, filterRes.data, shadowRes.data, routerRes.data, recallRes.data, networkRes.data, distillRes.data, systemRes.data, v2StateRes.data])
+      }), [summary, truncRes.data, filterRes.data, shadowRes.data, routerRes.data, recallRes.data, hardgateRes.data, archiveRes.data, strictRes.data, qualityRes.data, networkRes.data, distillRes.data, systemRes.data, v2StateRes.data])
 
       const counts = {
         palace: view.summary.totals ? view.summary.totals.cards : (view.summary.layers || []).length,
@@ -1784,6 +2802,13 @@ window.__ModuleLoader__.load({
         // 页签角标 = status.queue.pending（协议口径；proposals 文件里的 pending 只是目录扫描结果）。
         router: (((view.router.status || {}).queue || {}).pending) ?? 0,
         recall: (view.recall && view.recall.items ? view.recall.items.length : 0),
+        // 2.0.0 四页角标：只给「有数据时的行数/卡数」，未产生时 0（不显示假数）
+        hardgate: (view.hardgate && view.hardgate.gateLog ? view.hardgate.gateLog.rows || 0 : 0),
+        archive: (view.archive && view.archive.queue ? view.archive.queue.total || 0 : 0),
+        strict: (view.strict && view.strict.windows && view.strict.windows.local ? ((view.strict.windows.local.zeroHit || 0) + (view.strict.windows.local.gateSkip || 0)) : 0),
+        // 2.0.0 增补批：体检页角标 = 九组里有值的组数（未读取时 0）
+        health: (view.health && Array.isArray(view.health.groups) ? view.health.groups.filter((g) => g.present).length : 0),
+        quality: (view.quality && view.quality.topCards ? view.quality.topCards.length : 0),
         network: (view.network && view.network.edges ? view.network.edges.total || 0 : 0),
         distill: (view.distill && view.distill.cards ? view.distill.cards.historicalTotal || 0 : 0),
         v2memory: null,
@@ -1796,8 +2821,8 @@ window.__ModuleLoader__.load({
         help: null,
       }
 
-      const errors = [summaryRes.error, truncRes.error, filterRes.error, shadowRes.error, routerRes.error, recallRes.error, networkRes.error, distillRes.error, systemRes.error, v2StateRes.error].filter(Boolean)
-      const anyLive = summaryLive || Boolean(truncRes.data) || Boolean(filterRes.data) || Boolean(shadowRes.data) || Boolean(routerRes.data) || Boolean(recallRes.data) || Boolean(networkRes.data) || Boolean(distillRes.data) || Boolean(systemRes.data)
+      const errors = [summaryRes.error, truncRes.error, filterRes.error, shadowRes.error, routerRes.error, recallRes.error, hardgateRes.error, archiveRes.error, strictRes.error, healthRes.error, qualityRes.error, networkRes.error, distillRes.error, systemRes.error, v2StateRes.error].filter(Boolean)
+      const anyLive = summaryLive || Boolean(truncRes.data) || Boolean(filterRes.data) || Boolean(shadowRes.data) || Boolean(routerRes.data) || Boolean(recallRes.data) || Boolean(hardgateRes.data) || Boolean(archiveRes.data) || Boolean(strictRes.data) || Boolean(healthRes.data) || Boolean(qualityRes.data) || Boolean(networkRes.data) || Boolean(distillRes.data) || Boolean(systemRes.data)
 
       const onRefresh = useCallback(async () => {
         setRefreshing(true)
@@ -1805,12 +2830,17 @@ window.__ModuleLoader__.load({
         refreshTrunc()
         refreshRouter()
         refreshRecall()
+        refreshHardgate()
+        refreshArchive()
+        refreshStrict()
+        refreshHealth()
+        refreshQuality()
         refreshNetwork()
         refreshDistill()
         refreshSystem()
         refreshV2State()
         setRefreshing(false)
-      }, [refreshSummary, refreshTrunc, refreshRouter, refreshRecall, refreshNetwork, refreshDistill, refreshSystem, refreshV2State])
+      }, [refreshSummary, refreshTrunc, refreshRouter, refreshRecall, refreshHardgate, refreshArchive, refreshStrict, refreshHealth, refreshQuality, refreshNetwork, refreshDistill, refreshSystem, refreshV2State])
 
       return h('div', { className: 'llp', 'data-main': 'true' },
         h('header', null,
@@ -1823,7 +2853,15 @@ window.__ModuleLoader__.load({
               view.v2state && view.v2state.bridge && view.v2state.bridge.available
                 ? h('span', { className: 'chip solid' }, 'v2 接口已接通')
                 : h('span', { className: 'chip mute' }, 'v2 未接通'),
-              h('span', { className: 'chip' }, `v${view.summary.version || PLUGIN_VERSION}`))),
+              h('span', { className: 'chip' }, `面板 v${view.summary.version || PLUGIN_VERSION}`),
+              h('span', {
+                className: `chip ${view.summary.versionMismatch === true ? 'warn' : view.summary.versionMismatch === false ? 'solid' : 'mute'}`,
+                title: view.summary.versionMismatch === true
+                  ? '面板与 longlive 主版本不一致：只读可用，18 个受控动作已 fail-closed（E_VERSION_MISMATCH）'
+                  : view.summary.versionMismatch === false
+                    ? '主版本一致（summary.versionCheck.reason=null）'
+                    : 'longlive 版本未解析：页头显示「版本未解析」，不冒充已校验',
+              }, `插件 ${view.summary.longliveVersion || '版本未解析'}`))),
           h('div', { className: 'actions' },
             errors.length ? h('span', { className: 'chip warn', title: errors.join(', ') }, `${errors.length} 个接口失败`) : null,
             h('button', { type: 'button', onClick: onRefresh, disabled: refreshing }, refreshing ? '刷新中…' : '刷新'))),
@@ -1846,10 +2884,12 @@ window.__ModuleLoader__.load({
         h('main', null,
           errors.length && !anyLive ? h('div', { className: 'notice' }, `接口不可用（${errors.join(', ')}），下面是样例数据。按「刷新」重试。`) : null,
           h(TabErrorBoundary, { key: tab, tabId: tab },
+            view.summary.versionMismatch ? h('div', { className: 'notice' },
+              `版本不匹配：面板 ${view.summary.version || PLUGIN_VERSION} / longlive ${view.summary.longliveVersion || '未解析'}（主版本不同）——只读页仍可用，18 个受控动作已 fail-closed（E_VERSION_MISMATCH）。两件必须同线安装。`) : null,
             h(V2IntegrityBanner, { v2state: view.v2state, error: v2StateRes.error, loading: v2StateRes.loading }),
             tab === 'v2memory' ? h(MemoryBoardTab, { v2state: view.v2state }) : null,
             tab === 'v2recall' ? h(RecallFlowTab, { v2state: view.v2state }) : null,
-            tab === 'v2forget' ? h(ForgetTab, { v2state: view.v2state }) : null,
+            tab === 'v2forget' ? h(ForgetTab, { v2state: view.v2state, additions: view.hardgate && view.hardgate.additions }) : null,
             tab === 'v2records' ? h(RecordsTab, { v2state: view.v2state }) : null,
             tab === 'v2conflicts' ? h(ConflictTab, { v2state: view.v2state }) : null,
             tab === 'v2audit' ? h(AuditTab, { v2state: view.v2state }) : null,
@@ -1860,11 +2900,16 @@ window.__ModuleLoader__.load({
             tab === 'shadow' ? h(ShadowTab, { shadow: view.shadow, source: shadowRes.data ? 'live' : 'sample' }) : null,
             tab === 'router' ? h(RouterTab, { router: view.router, source: routerRes.data ? 'live' : 'sample' }) : null,
             tab === 'recall' ? h(RecallTab, { recall: view.recall, source: recallRes.data ? 'live' : 'sample', error: recallRes.error, loading: recallRes.loading, extras: view.system && view.system.recallForced }) : null,
+            tab === 'hardgate' ? h(HardgateTab, { hardgate: view.hardgate, error: hardgateRes.error, loading: hardgateRes.loading }) : null,
+            tab === 'archive' ? h(ArchiveTab, { archive: view.archive, error: archiveRes.error, loading: archiveRes.loading }) : null,
+            tab === 'strict' ? h(StrictnessTab, { strict: view.strict, error: strictRes.error, loading: strictRes.loading }) : null,
+            tab === 'health' ? h(HealthTab, { health: view.health, error: healthRes.error, loading: healthRes.loading }) : null,
+            tab === 'quality' ? h(QualityTab, { quality: view.quality, error: qualityRes.error, loading: qualityRes.loading }) : null,
             tab === 'network' ? h(NetworkTab, { network: view.network, source: networkRes.data ? 'live' : 'sample', error: networkRes.error, loading: networkRes.loading }) : null,
             tab === 'distill' ? h(DistillTab, { distill: view.distill, source: distillRes.data ? 'live' : 'sample', error: distillRes.error, loading: distillRes.loading }) : null,
             tab === 'help' ? h(HelpTab, null) : null),
           h('div', { className: 'foot' },
-            h('span', null, '只读优先 · 18 个受控动作经宿主令牌（27 条只读路由；本页不存 token/凭据）'),
+            h('span', null, '只读优先 · 18 个受控动作经宿主令牌（27 条 longlive 只读路由 + 面板 16 条只读路由；本页不存 token/凭据）'),
             h('span', null, `数据时间 ${fmtTime(view.summary.generatedAt)}`))))
     }
 
@@ -2475,7 +3520,7 @@ window.__ModuleLoader__.load({
       ])
     }
 
-    function ForgetTab({ v2state }) {
+    function ForgetTab({ v2state, additions }) {
       const review = useV2Read('review', true, 'limit=100')
       const distill = useV2Read('distill', true, 'limit=100')
       const archive = useV2Read('archive', true, 'limit=100')
@@ -2491,6 +3536,18 @@ window.__ModuleLoader__.load({
       const distillRows = (distill.data && (distill.data.items || distill.data.rows)) || []
       const archiveRows = (archive.data && (archive.data.items || archive.data.rows)) || []
       const protectionData = protection.data || {}
+      // 2.0.0 H2：折叠状态（9 段：待确认区 pending.* 5 + 遗忘页 v2forget.* 4）；数据面只读，动作仍走既有 dialog。
+      const folds = useFolds(FORGET_FOLD_IDS)
+      const add = additions && typeof additions === 'object' ? additions : {}
+      const forgetAdd = add.forget || {}
+      const conflictsAdd = add.conflicts || {}
+      const proceduresAdd = add.procedures || {}
+      const claimsAdd = add.claims || {}
+      const reviewPresent = Boolean(review && review.data)
+      const rowsCount = rows.length
+      const faceHint = (face, label) => (face && face.present === true
+        ? null
+        : (face && face.note) || `${label}未产生（生产者未上线）：面板不显示 0。`)
 
       function onAction(button, row) {
         if (locked || !available) return
@@ -2503,11 +3560,99 @@ window.__ModuleLoader__.load({
 
       return h(React.Fragment, null, [
         h('div', { className: 'note', key: 'intro' }, '遗忘 = 归档，不是删除：条目进 tombstones，仍可审计、可回看。面板只读展示归档与墓碑，不做删除。'),
-        h('section', { className: 'section', key: 'queue' }, [
-          h('h2', null, ['待判队列（#10 review/v1，G1 字段）', h('span', { className: 'v2pill' }, `${rows.length} 条`)]),
-          !available ? h('div', { className: 'banner warn' }, '面板 API 未接通：待判队列显示未实装。') : null,
-          h(V2ReviewTable, { rows, onAction, integrity, locked, emptyNote: 'longlive review/v1 无条目（等 M2-D 产出）。' }),
-        ]),
+        h(FoldToolbar, { folds, key: 'foldbar' }),
+        h('h3', { className: 'foldgroup', key: 'pending-head' }, '待确认区（只读：批准 / 忽略 / 重跑仍走 CLI 或既有 v2 动作）'),
+        h(FoldSection, {
+          id: 'pending.review',
+          label: '待审批队列（#10 review/v1）',
+          count: rowsCount,
+          present: reviewPresent,
+          open: folds.isOpen('pending.review', rowsCount),
+          onToggle: folds.setFold,
+          hint: reviewPresent ? null : (review && review.error ? `review 读层未接通（${asText(review.error)}）：不显示 0。` : 'longlive review/v1 无条目（等 M2-D 产出）：不显示 0。'),
+          render: (limit) => h(V2ReviewTable, { rows: rows.slice(0, limit), onAction, integrity, locked, emptyNote: 'longlive review/v1 无条目（等 M2-D 产出）。' }),
+        }),
+        h(FoldSection, {
+          id: 'pending.forget',
+          label: '遗忘建议',
+          count: faceCount(forgetAdd, ['rows']),
+          present: forgetAdd.present === true,
+          open: folds.isOpen('pending.forget', faceCount(forgetAdd, ['rows'])),
+          onToggle: folds.setFold,
+          hint: faceHint(forgetAdd, '遗忘建议'),
+          render: (limit) => (Array.isArray(forgetAdd.recent) && forgetAdd.recent.length
+            ? h('table', null, [TH(['卡', 'lifecycle', 'forgot_by', '时间']), h('tbody', null, forgetAdd.recent.slice(0, limit).map((r, i) => h('tr', { key: `pf-${i}` }, [
+              h('td', { key: 't' }, maskClientPath(r.title) || '—'),
+              h('td', { key: 'l' }, r.lifecycle || '—'),
+              h('td', { key: 'b' }, maskClientPath(r.forgotBy) || '—'),
+              h('td', { className: 'num', key: 'a' }, fmtTime(r.at)),
+            ])))])
+            : h('div', { className: 'empty' }, '没有待确认的遗忘建议。')),
+        }),
+        h(FoldSection, {
+          id: 'pending.conflicts',
+          label: '冲突候选',
+          count: faceCount(conflictsAdd, ['pending', 'rows']),
+          present: conflictsAdd.present === true,
+          open: folds.isOpen('pending.conflicts', faceCount(conflictsAdd, ['pending', 'rows'])),
+          onToggle: folds.setFold,
+          hint: faceHint(conflictsAdd, '冲突候选'),
+          render: (limit) => (Array.isArray(conflictsAdd.recent) && conflictsAdd.recent.length
+            ? h('table', null, [TH(['主题', '一侧', '另一侧', '短哈希']), h('tbody', null, conflictsAdd.recent.slice(0, limit).map((r, i) => h('tr', { key: `pc-${i}` }, [
+              h('td', { key: 't' }, maskClientPath(r.topic) || '—'),
+              h('td', { className: 'mono', key: 'a' }, maskClientPath(r.a) || '—'),
+              h('td', { className: 'mono', key: 'b' }, maskClientPath(r.b) || '—'),
+              h('td', { className: 'mono', key: 'h' }, r.pairHash || '—'),
+            ])))])
+            : h('div', { className: 'empty' }, '没有待确认的冲突候选。')),
+        }),
+        h(FoldSection, {
+          id: 'pending.procedures',
+          label: '程序候选',
+          count: faceCount(proceduresAdd, ['pending', 'rows']),
+          present: proceduresAdd.present === true,
+          open: folds.isOpen('pending.procedures', faceCount(proceduresAdd, ['pending', 'rows'])),
+          onToggle: folds.setFold,
+          hint: faceHint(proceduresAdd, '程序候选'),
+          render: (limit) => (Array.isArray(proceduresAdd.recent) && proceduresAdd.recent.length
+            ? h('table', null, [TH(['候选', '出现次数', 'status']), h('tbody', null, proceduresAdd.recent.slice(0, limit).map((r, i) => h('tr', { key: `pp-${i}` }, [
+              h('td', { key: 't' }, maskClientPath(r.title) || '—'),
+              h('td', { className: 'num', key: 'c' }, r.occurrences === null ? '—' : String(r.occurrences)),
+              h('td', { key: 's' }, maskClientPath(r.status) || '—'),
+            ])))])
+            : h('div', { className: 'empty' }, '没有待确认的程序候选。')),
+        }),
+        h(FoldSection, {
+          id: 'pending.claims',
+          label: '防编 claim',
+          count: faceCount(claimsAdd, ['events']),
+          present: claimsAdd.present === true,
+          open: folds.isOpen('pending.claims', faceCount(claimsAdd, ['events'])),
+          onToggle: folds.setFold,
+          hint: faceHint(claimsAdd, '防编 claim 门'),
+          render: (limit) => (Array.isArray(claimsAdd.recent) && claimsAdd.recent.length
+            ? h('table', null, [TH(['时间', '会话', '轮', 'decision', 'reason']), h('tbody', null, claimsAdd.recent.slice(0, limit).map((r, i) => h('tr', { key: `pq-${i}` }, [
+              h('td', { className: 'num', key: 'a' }, fmtTime(r.at)),
+              h('td', { className: 'mono', key: 's' }, maskClientPath(r.session) || '—'),
+              h('td', { className: 'num', key: 't' }, r.turn === null ? '—' : String(r.turn)),
+              h('td', { key: 'd' }, maskClientPath(r.decision) || '—'),
+              h('td', { key: 'r' }, maskClientPath(r.reason) || '—'),
+            ])))])
+            : h('div', { className: 'empty' }, '没有待确认的 claim 事件。')),
+        }),
+        h(FoldSection, {
+          id: 'v2forget.review',
+          label: '待判队列（#10 review/v1，G1 字段）',
+          count: rowsCount,
+          present: reviewPresent,
+          open: folds.isOpen('v2forget.review', rowsCount),
+          onToggle: folds.setFold,
+          hint: reviewPresent ? null : 'review/v1 未接通或无条目：不显示 0。',
+          render: (limit) => h(React.Fragment, null, [
+            !available ? h('div', { className: 'banner warn', key: 'b' }, '面板 API 未接通：待判队列显示未实装。') : null,
+            h(V2ReviewTable, { key: 't', rows: rows.slice(0, limit), onAction, integrity, locked, emptyNote: 'longlive review/v1 无条目（等 M2-D 产出）。' }),
+          ]),
+        }),
         dialog ? h(V2ActionDialog, {
           key: `${dialog.button}-${dialog.row && dialog.row.id}-${refreshTick}`,
           dialog,
@@ -2516,10 +3661,16 @@ window.__ModuleLoader__.load({
           onDone: (out) => { setDialog(null); onDone(out) },
         }) : null,
         lastResult ? h('div', { className: 'banner' }, `动作已提交：actionId=${asText(lastResult.actionId)} auditSeq=${asText(lastResult.auditSeq)} status=${asText(lastResult.status)}`) : null,
-        h('section', { className: 'section', key: 'distill' }, [
-          h('h2', null, '蒸馏（#12 distill/v1）与回滚（distill.rollback）'),
-          distillRows.length
-            ? h('table', null, [TH(['id', 'version', 'derivedFrom', 'gist', '动作']), h('tbody', null, distillRows.map((d, i) => h('tr', { key: asText(d && d.id) || `d${i}` }, [
+        h(FoldSection, {
+          id: 'v2forget.distill',
+          label: '蒸馏（#12 distill/v1）与回滚（distill.rollback）',
+          count: distillRows.length,
+          present: Boolean(distill && distill.data),
+          open: folds.isOpen('v2forget.distill', distillRows.length),
+          onToggle: folds.setFold,
+          hint: (distill && distill.error) ? `distill 读层未接通（${asText(distill.error)}）：不显示 0。` : null,
+          render: (limit) => (distillRows.length
+            ? h('table', null, [TH(['id', 'version', 'derivedFrom', 'gist', '动作']), h('tbody', null, distillRows.slice(0, limit).map((d, i) => h('tr', { key: asText(d && d.id) || `d${i}` }, [
               h('td', { className: 'mono', key: 'id' }, asText(d && d.id) || '—'),
               h('td', { className: 'num', key: 'v' }, d && d.version != null ? String(d.version) : '—'),
               h('td', { className: 'mono', key: 'df' }, asText(d && d.derivedFrom) || '—'),
@@ -2529,12 +3680,18 @@ window.__ModuleLoader__.load({
                 h('button', { key: 'rollback', type: 'button', disabled: locked, onClick: () => setDialog({ button: 'distillRollback', row: { target: { kind: 'distill', id: asText(d && d.id), version: d && d.version } } }) }, '回滚蒸馏'),
               ])),
             ])))])
-            : h('div', { className: 'empty' }, '没有蒸馏记录（有记录时可 提升为卡 promote / 回滚蒸馏 distill.rollback）'),
-        ]),
-        h('section', { className: 'section', key: 'archive' }, [
-          h('h2', null, '归档（#13 archive/v1，数据文件 <memoryRoot>/tombstones.md + <memoryRoot>/archive/tombstones/）与恢复（restore）'),
-          archiveRows.length
-            ? h('table', null, [TH(['id', 'reason', 'affects', 'stillUseful', 'recoverable', 'restored', '动作']), h('tbody', null, archiveRows.map((a, i) => h('tr', { key: asText(a && a.id) || `a${i}` }, [
+            : h('div', { className: 'empty' }, '没有蒸馏记录（有记录时可 提升为卡 promote / 回滚蒸馏 distill.rollback）')),
+        }),
+        h(FoldSection, {
+          id: 'v2forget.archive',
+          label: '归档（#13 archive/v1，数据文件 <memoryRoot>/tombstones.md + <memoryRoot>/archive/tombstones/）与恢复（restore）',
+          count: archiveRows.length,
+          present: Boolean(archive && archive.data),
+          open: folds.isOpen('v2forget.archive', archiveRows.length),
+          onToggle: folds.setFold,
+          hint: (archive && archive.error) ? `archive 读层未接通（${asText(archive.error)}）：不显示 0。` : null,
+          render: (limit) => (archiveRows.length
+            ? h('table', null, [TH(['id', 'reason', 'affects', 'stillUseful', 'recoverable', 'restored', '动作']), h('tbody', null, archiveRows.slice(0, limit).map((a, i) => h('tr', { key: asText(a && a.id) || `a${i}` }, [
               h('td', { className: 'mono', key: 'id' }, asText(a && a.id) || '—'),
               h('td', { key: 'r' }, asText(a && a.reason) || '—'),
               h('td', { key: 'af' }, asText(a && a.affects) || '—'),
@@ -2543,12 +3700,18 @@ window.__ModuleLoader__.load({
               h('td', { key: 'rs' }, a && a.restored === true ? '已恢复' : '未恢复'),
               h('td', { key: 'btn' }, h('button', { type: 'button', disabled: locked || (a && a.restored === true), onClick: () => setDialog({ button: 'restore', row: { target: { kind: 'archive', id: asText(a && a.id), version: a && a.version } } }) }, '恢复归档')),
             ])))])
-            : h('div', { className: 'empty' }, '没有归档记录'),
-        ]),
-        h('section', { className: 'section', key: 'protection' }, [
-          h('h2', null, ['保护名单（#14 protection/v1；写操作 protection.add / protection.remove）', h('span', { className: 'v2pill' }, `default=${asText(protectionData.default) || '—'}`)]),
-          Array.isArray(protectionData.entries) && protectionData.entries.length
-            ? h('table', null, [TH(['id', 'kind', 'reason', 'by', 'at', '动作']), h('tbody', null, protectionData.entries.map((p, i) => {
+            : h('div', { className: 'empty' }, '没有归档记录')),
+        }),
+        h(FoldSection, {
+          id: 'v2forget.protection',
+          label: `保护名单（#14 protection/v1；写操作 protection.add / protection.remove）· default=${asText(protectionData.default) || '—'}`,
+          count: Array.isArray(protectionData.entries) ? protectionData.entries.length : 0,
+          present: Boolean(protection && protection.data) && Array.isArray(protectionData.entries),
+          open: folds.isOpen('v2forget.protection', Array.isArray(protectionData.entries) ? protectionData.entries.length : 0),
+          onToggle: folds.setFold,
+          hint: (protection && protection.error) ? `protection 读层未接通（${asText(protection.error)}）：不显示 0。` : null,
+          render: (limit) => (Array.isArray(protectionData.entries) && protectionData.entries.length
+            ? h('table', null, [TH(['id', 'kind', 'reason', 'by', 'at', '动作']), h('tbody', null, protectionData.entries.slice(0, limit).map((p, i) => {
               const row = p && typeof p === 'object' ? p : {}
               const salience = Number(row.salience)
               const removeBlocked = (Number.isFinite(salience) && salience >= 5) || row.locked === true || row.important === true
@@ -2564,8 +3727,8 @@ window.__ModuleLoader__.load({
                 ])),
               ])
             }))])
-            : h('div', { className: 'empty' }, '保护名单为空'),
-        ]),
+            : h('div', { className: 'empty' }, '保护名单为空')),
+        }),
       ])
     }
 
@@ -3158,10 +4321,17 @@ window.__ModuleLoader__.load({
     exports.__test = {
       fmtBytes, fmtAge, fmtTime, shortSha, sortLiveRows, liveStateRank, liveAgeMs, stateLabel, stateTone, TABS, SAMPLE,
       V2_TABS, V2_ACTIONS, V2_MATRIX, V2_BUTTON_ACTION, V2_BUTTON_LABEL, V2_REL_WEIGHT, v2ButtonsFor, v2ReviewRow, v2FormatError, v2LockedOf,
+      folds: {
+        FOLD_KEY, FOLD_IDS, FOLD_ID_SET, FOLD_THRESHOLD, FOLD_PAGE, FOLD_CAP,
+        GATE_FOLD_IDS, HEALTH_FOLD_IDS, FORGET_FOLD_IDS,
+        foldStorage, loadFolds, saveFolds, clearFolds, defaultFoldOpen, useFolds, faceCount,
+        FoldSection, FoldToolbar, WakePanel,
+      },
       components: {
         Panel, PalaceTab, ArchivedFold, TruncTab, FilterTab, ShadowTab, RouterTab, RecallTab, NetworkTab, DistillTab, HelpTab,
         V2IntegrityBanner, V2ActionDialog, V2ReviewTable, MemoryBoardTab, RecallFlowTab, ForgetTab, RecordsTab, WorkingFrameCard,
         ClaimsChainCard, BankTrustCard, FramesCard, ConflictTab, AuditTab, RoleTab, V2Field, V2Memo,
+        HardgateTab, HealthTab, FoldSection, FoldToolbar, WakePanel,
       },
     }
 
