@@ -116,15 +116,20 @@ function readHeadState(headFile) {
   return null;
 }
 
-function lastRowOf(logFile) {
-  try {
-    const text = fs.readFileSync(logFile, 'utf8');
-    const lines = text.split(/\r?\n/).filter((line) => line.trim() !== '');
-    if (lines.length === 0) return null;
-    return JSON.parse(lines[lines.length - 1]);
-  } catch {
-    return null;
-  }
+/**
+ * 2.3.1 GL-01：head 丢失/损坏（readHeadState 返回 null）时的重建锚。
+ * rows 必须按日志里「实际有效行数」推导——旧实现固定 last ? 1 : 0，删 head 后
+ * 每追加一行 head.rows 就永久比实际少 1，verify 一直报 head.rows 不一致、不可自愈。
+ * tailSha 取最后一条有效行的 sha，保证新行 prevSha 接得上；行数口径与 verify 的
+ * readRows 完全一致（同一条日志、同一套有效行定义）。
+ */
+function rebuildHeadFromLog(logFile) {
+  const rows = readRows(logFile);
+  const last = rows.length > 0 ? rows[rows.length - 1] : null;
+  return {
+    rows: rows.length,
+    tailSha: typeof last?.sha === 'string' ? last.sha : null,
+  };
 }
 
 function writeHead(headFile, rows, tailSha) {
@@ -180,12 +185,10 @@ export function appendChainedRow(paths, schema, input = {}) {
     ...metricDomainFields(input),
   };
   const rowSha = sha256(canonicalJson(domain));
+  // 2.3.1 GL-01：head 可用时保持 O(1)（只读 head 文件，不扫日志）；head 缺失/坏
+  // JSON 时按日志实际有效行数重建，而不是写死 1。
   const head = readHeadState(paths.headFile);
-  const last = head === null ? lastRowOf(paths.logFile) : null;
-  const previous = head ?? {
-    rows: last ? 1 : 0,
-    tailSha: typeof last?.sha === 'string' ? last.sha : null,
-  };
+  const previous = head ?? rebuildHeadFromLog(paths.logFile);
   const row = {
     ...domain,
     sha: rowSha,
@@ -205,33 +208,50 @@ export function appendLandLog(memoryRoot, input = {}) {
   return appendChainedRow(landLogPaths(memoryRoot), LAND_LOG_SCHEMA, input);
 }
 
-function readRows(logFile) {
+/**
+ * 读日志并区分「有效行（JSON 对象）」与「坏行（不可解析 / 不是对象）」。
+ * 2.3.1 GL-03：旧实现把坏行静默跳过，纯垃圾追加对 verify 完全不可见；现在返回
+ * 坏行物理行号，由 verify 逐条报错。
+ */
+function readRowsDetailed(logFile) {
   let text;
   try {
     text = fs.readFileSync(logFile, 'utf8');
   } catch {
-    return [];
+    return { rows: [], badLines: [] };
   }
   const rows = [];
-  for (const line of text.split(/\r?\n/)) {
+  const badLines = [];
+  const lines = text.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
     if (line.trim() === '') continue;
+    let parsed;
     try {
-      const parsed = JSON.parse(line);
-      if (parsed && typeof parsed === 'object') rows.push(parsed);
+      parsed = JSON.parse(line);
     } catch {
-      /* 坏行忽略：verify 会按行数对不上报错 */
+      badLines.push({ line: index + 1, reason: 'JSON 不可解析' });
+      continue;
     }
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) rows.push(parsed);
+    else badLines.push({ line: index + 1, reason: '不是 JSON 对象' });
   }
-  return rows;
+  return { rows, badLines };
+}
+
+function readRows(logFile) {
+  return readRowsDetailed(logFile).rows;
 }
 
 /**
- * 独立校验：逐行重算 sha、prevSha 链与 head 锚。返回 {ok, rows, head, errors}。
+ * 独立校验：逐行重算 sha、prevSha 链与 head 锚。返回 {ok, rows, badLines, head, errors}。
+ * 坏 JSON 行不再静默跳过（2.3.1 GL-03）：按物理行号逐条计入 errors。
  * 只读；不修文件。
  */
 export function verifyChainedLogPaths(logFile, headFile) {
-  const rows = readRows(logFile);
+  const { rows, badLines } = readRowsDetailed(logFile);
   const errors = [];
+  for (const bad of badLines) errors.push(`line ${bad.line}: ${bad.reason}（坏行）`);
   let previous = null;
   for (let index = 0; index < rows.length; index += 1) {
     const row = rows[index];
@@ -264,7 +284,7 @@ export function verifyChainedLogPaths(logFile, headFile) {
     if (head.rows !== rows.length) errors.push(`head.rows=${head.rows} 与行数 ${rows.length} 不一致`);
     if ((head.tailSha ?? null) !== (previous ?? null)) errors.push('head.tailSha 与末行 sha 不一致');
   }
-  return { ok: errors.length === 0, rows, head, errors };
+  return { ok: errors.length === 0, rows, badLines, head, errors };
 }
 
 export function verifyGateLog(memoryRoot) {
@@ -274,7 +294,8 @@ export function verifyGateLog(memoryRoot) {
 
 export function readGateLog(memoryRoot) {
   const paths = gateLogPaths(memoryRoot);
-  return { ...paths, rows: readRows(paths.logFile) };
+  const { rows, badLines } = readRowsDetailed(paths.logFile);
+  return { ...paths, rows, badLines };
 }
 
 export { hardgateError };

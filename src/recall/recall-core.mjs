@@ -416,6 +416,33 @@ export function maxCosine(queryVector, vectorList) {
   return best === -1 ? 0 : best;
 }
 
+/**
+ * chooseRecall 的「零候选」返回形状（hits 统计键与 chooseRecall 首段完全一致）。
+ * 2.1.0 链路直连：fastpath 命中时跳过 chooseRecall，但仍要产出同样的 result 形状给
+ * 下游审计/预算记账使用（eligible=0、无候选），保证行为与统计口径不出现 undefined。
+ * @param {{contextBoosted?:boolean}} [options] queryTimeRefs/实体别名存在时补 contextBoosted=0
+ * @returns {{items:[],tokens:0,hits:object,rejections:[]}}
+ */
+export function emptyRecallResult({ contextBoosted = false } = {}) {
+  const stats = {
+    eligible: 0,
+    injected: 0,
+    phrases: [],
+    best: null,
+    droppedByBudget: 0,
+    droppedByDedupe: 0,
+    droppedBySeen: 0,
+    droppedLocalOnly: 0,
+    droppedByPrivacy: 0,
+    redactedByPrivacy: 0,
+    semanticCandidates: 0,
+    semanticAdmitted: 0,
+    droppedByLowTrust: 0,
+  };
+  if (contextBoosted) stats.contextBoosted = 0;
+  return { items: [], tokens: 0, hits: stats, rejections: [] };
+}
+
 /* ------------------------------------------------------------------ *
  * 4. 主函数（纯）
  * ------------------------------------------------------------------ */

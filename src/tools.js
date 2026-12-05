@@ -41,7 +41,7 @@ import { forgetV2 } from './memory/forget-v2.js';
 import { memoryRecall } from './memory/recall.js';
 import { recallV2 } from './memory/recall-v2.js';
 import { memoryProcedure, PROCEDURES_DIR, PROCEDURE_ACTIONS } from './memory/procedure.js';
-import { memoryFeedback } from './memory/recall-feedback.mjs';
+import { memoryFeedback, recordRecallUsage, applyFeedbackRanking } from './memory/recall-feedback.mjs';
 import { memoryConflicts } from './memory/conflicts.js';
 import { memoryWake as wakeTool } from './memory/wake-bridge.mjs';
 import { withWriteEvidence as landWithWriteEvidence, UNIMPLEMENTED_CODE as LAND_UNIMPLEMENTED_CODE } from './memory/land.mjs';
@@ -58,6 +58,8 @@ import { normalizeTiering, buildTierHint, DEFAULT_TIERING } from './memory/tiers
 import { liveUpdate, liveList, liveGet, livePrune } from './live.js';
 import { sessionIdOfLogFile } from './live-target.js';
 import { privacyScan } from './recall/privacy.mjs';
+import { appendGateLog } from './recall/gate-log.mjs';
+import { ACTION_KEYWORDS, actionKindsForText } from './gate/action-gate.js';
 import { searchEventsFts, searchEventsReadOnly } from './memory/event-index.js';
 import {
   buildTurnItems,
@@ -2020,6 +2022,118 @@ function memoryTool(name, fn) {
 }
 
 /**
+ * 2.3.0 动作前回忆门（lane gate-feedback）：
+ *   - 回执兜底（RT P1-1）：动作类 query 的 memory_recall 成功返回即写 gate='action'/ok 回执，
+ *     不再要求命中 procedures/ 卡——procedureNames 可空，evidence 记 actionKind/动作词/query 长度。
+ *   - 回执记 actionKind（逗号分隔、可多类），动作门按同 kind 匹配（RT P1-3）。
+ *   - 隐私：evidence 不写 query 原文，只写 queryChars + 命中的动作词。
+ * 只读召回本身不变（不写卡、不建 INDEX）；回执写失败一律 fail-open，绝不影响召回结果。
+ */
+function withActionGateReceipt(name, invoke) {
+  return (args, config) => {
+    const result = invoke(args, config);
+    try {
+      writeActionGateReceipt(name, args, result, config);
+    } catch {
+      /* 回执写失败不影响召回：动作门会按「无回执」处理 */
+    }
+    return result;
+  };
+}
+
+function turnOfConfig(config) {
+  if (Number.isInteger(config?.turn) && config.turn >= 0) return config.turn;
+  const execTurn = config?.exec?.turn;
+  return Number.isInteger(execTurn) && execTurn >= 0 ? execTurn : null;
+}
+
+/**
+ * W2.1（D20）召回反馈接线：memory_recall 成功返回后
+ *   1. 写 used 标记（账本 feedback.jsonl，只记卡路径/query 长度/动作类别，不记 query 原文）；
+ *   2. 把上一轮 up/down 反馈反映到本次排序（无反馈时 identity）。
+ * best-effort：任何一步失败都不得影响召回结果。
+ */
+/**
+ * D20 used 标记只在反馈账本已存在时追加（用户已开始用 memory_feedback 后）。
+ * 默认的 memory_recall 仍是只读：不建 .longlive/、不写盘（M28「recall must be read-only」契约）。
+ */
+function feedbackLedgerPresent(memoryRoot) {
+  if (typeof memoryRoot !== 'string' || memoryRoot === '') return false;
+  try {
+    return fs.existsSync(path.join(memoryRoot, '.longlive', 'hardgate', 'feedback.jsonl'));
+  } catch {
+    return false;
+  }
+}
+
+function withRecallFeedback(name, invoke) {
+  return (args, config) => {
+    const result = invoke(args, config);
+    try {
+      if (!result || result.ok !== true || !Array.isArray(result.results) || result.results.length === 0) return result;
+      const memoryRoot = memRoot(config, process.env);
+      if (typeof memoryRoot !== 'string' || memoryRoot === '') return result;
+      const query = typeof args?.query === 'string' ? args.query : '';
+      const caller = resolveCallerSessionId(config);
+      const turn = turnOfConfig(config);
+      if (feedbackLedgerPresent(memoryRoot)) {
+        try {
+          recordRecallUsage({
+            memoryRoot,
+            cards: result.results.map((row) => (typeof row?.path === 'string' ? row.path : '')).filter(Boolean),
+            queryChars: query.length,
+            queryKinds: actionKindsForText(query),
+            sessionId: caller.id ?? undefined,
+            turn,
+          });
+        } catch {
+          /* used 标记写失败只影响反馈统计，不影响召回 */
+        }
+      }
+      try {
+        result.results = applyFeedbackRanking(memoryRoot, result.results);
+      } catch {
+        /* 排序微调失败时保留原排序（确定性优先于反馈） */
+      }
+    } catch {
+      /* 反馈接线整体 fail-open */
+    }
+    return result;
+  };
+}
+
+function writeActionGateReceipt(name, args, result, config) {
+  if (!result || result.ok !== true || !Array.isArray(result.results)) return;
+  const query = typeof args?.query === 'string' ? args.query : '';
+  if (query.trim() === '') return;
+  const kinds = actionKindsForText(query);
+  if (kinds.length === 0) return;
+  if (!isPlainObject(config)) return;
+  const memoryRoot = memRoot(config, process.env);
+  if (typeof memoryRoot !== 'string' || memoryRoot === '') return;
+  const caller = resolveCallerSessionId(config);
+  const matchedKeywords = ACTION_KEYWORDS.filter((keyword) => query.toLowerCase().includes(keyword.toLowerCase()));
+  const procedures = result.results
+    .filter((row) => row && typeof row.path === 'string' && row.path.startsWith('procedures/'))
+    .map((row) => (typeof row.title === 'string' && row.title.trim() !== '' ? row.title.trim() : row.path));
+  appendGateLog(memoryRoot, {
+    sessionId: caller.id,
+    turn: turnOfConfig(config),
+    gate: 'action',
+    decision: 'ok',
+    reason: `recall-tool:${name}`,
+    evidence: [
+      'source=memory_recall_tool',
+      `actionKind=${kinds.join(',')}`,
+      `actionWords=${matchedKeywords.join('|')}`,
+      `queryChars=${query.length}`,
+      `resultCount=${result.results.length}`,
+      ...(procedures.length > 0 ? [`procedureNames=${procedures.slice(0, 2).join('|')}`] : []),
+    ],
+  });
+}
+
+/**
  * M10 双路由：写类 memory 工具的落盘门委托。
  * 新路径 = memory/land.mjs（批次 B，当前 fail-closed 骨架）；land 未实现时如实回退到旧路径，
  * 不双写、不静默吞错。land 一旦实现，同一入口自动切到新路径（旧路径保留，直到新路径全绿）。
@@ -2953,7 +3067,7 @@ export const TOOLS = [
       archive: { type: 'boolean', description: 'archive:true 走冷档 fail-closed 检索（2.0.0 W3b）：返回 {ok, archived:true, items, manifestSha, stats}；冷档离线/坏 state 抛 E_HG_ARCHIVE_OFFLINE，manifest schema/index 不符抛 E_HG_ARCHIVE_MIGRATE_MISMATCH；未配置冷档则静默空。默认 false（本地卡召回）。' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a, value) => OUTPUT_TEXT(value) },
-    invoke: memoryTool('memory_recall', memoryRecall),
+    invoke: withActionGateReceipt('memory_recall', memoryTool('memory_recall', withRecallFeedback('memory_recall', memoryRecall))),
   },
   {
     name: 'memory_recall_v2',
@@ -3070,29 +3184,35 @@ export const TOOLS = [
   {
     name: 'memory_feedback',
     description:
-      'Recall feedback (D20): record one real use of a card (up/down ±0.5 salience, down never lowers ' +
-      'salience), with a bounded feedback.jsonl (<=2000 rows / 180d, <=2 per round, rollbackable). ' +
-      'STATUS ONLY TODAY: action "status" returns a structured UNSET (implemented:false) because the ' +
-      'feedback store belongs to a later batch; write actions throw E_HG_RECALL_FEEDBACK_UNIMPLEMENTED. ' +
-      'Fail-closed: no write, no row, no silent success before the store exists.',
+      'Recall feedback (D20): record one real use of a card. up = salience +0.5 (clamped 0..5, never lowers); ' +
+      'down = strength -0.5 (clamped 0..9) and never lowers salience; rollback restores one earlier entry by ' +
+      'entryId; status reports the bounded feedback.jsonl (<=2000 rows / 180d, <=2 up/down per round). Every ' +
+      'accepted write lands in <memoryRoot>/.longlive/hardgate/feedback.jsonl and leaves one gate="d20" audit row ' +
+      'in the gate-log (store + audit are both verifiable; rollback never touches the card prose). ' +
+      'Actions return {ok, action, field, before, after, entryId, perRound, total} so a later rollback can cite ' +
+      'the exact entryId. Fail-closed: an unknown card, a missing entryId, a duplicate rollback or a missing ' +
+      'memoryRoot throws instead of reporting a fake success.',
     parameters: {
-      action: { type: 'string', enum: ['status', 'up', 'down', 'rollback'], description: 'status = read-only UNSET report; up/down/rollback require the D20 store (not implemented yet).' },
-      card: { type: 'string', description: 'Card path (relative to memoryRoot) the feedback is about.' },
-      reason: { type: 'string', description: 'Short reason stored with the feedback row.' },
+      action: { type: 'string', enum: ['status', 'up', 'down', 'rollback'], description: 'status = read-only ledger report; up/down/rollback = write one feedback row (+ audit; rollback restores by entryId).' },
+      card: { type: 'string', description: 'Card path (relative to memoryRoot) the feedback is about (up/down).' },
+      path: { type: 'string', description: 'Alias of card (kept for older callers).' },
+      entryId: { type: 'string', description: 'rollback only: entryId returned by an earlier up/down call.' },
+      reason: { type: 'string', description: 'Short reason stored with the feedback row (not written to the audit log).' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a, value) => OUTPUT_TEXT(value) },
-    invoke: memoryTool('memory_feedback', (args) => {
-      if (args.action === undefined || args.action === 'status') {
-        return {
-          ok: true,
-          status: 'UNSET',
-          implemented: false,
-          code: 'E_HG_RECALL_FEEDBACK_UNIMPLEMENTED',
-          batch: 'D',
-          message: 'memory_feedback 的落盘存储属于后续批次；本批只登记工具入口，不写 feedback.jsonl。',
-        };
+    invoke: memoryTool('memory_feedback', (args, config) => {
+      const memoryRoot = memRoot(config, process.env);
+      if (typeof memoryRoot !== 'string' || memoryRoot === '') {
+        throw memoryError('E_MEMORY_ROOT_UNSET', 'memory_feedback 需要 memoryRoot（config.memoryRoot / $DSH_LONGLIVE_MEMORY_ROOT）');
       }
-      return memoryFeedback(args);
+      const caller = resolveCallerSessionId(config);
+      return memoryFeedback({
+        ...args,
+        card: typeof args.card === 'string' && args.card !== '' ? args.card : args.path,
+        memoryRoot,
+        sessionId: caller.id ?? undefined,
+        turn: turnOfConfig(config) ?? undefined,
+      });
     }),
   },
   {

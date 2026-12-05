@@ -93,9 +93,11 @@ const gate = forceCandidate
 
 强制路径的召回顺序（只加不改，chooseRecall / renderInjection 对外契约不变）：
 
-1. `selectLinkItems()`：`links.jsonl` 里命中的词 → 关联卡，按权重排序、≤5 张、
-   过隐私/去重/预算，`source:"link"`；
-2. 用剩下的预算跑原来的 `chooseRecall()` 补漏；
+1. `LinkFastPath.match()`：`links.jsonl` 里命中的词 → 关联卡，按权重排序、≤5 张；
+   **命中即直连**：用 `readHits()` 经 MemoryReader 只读命中卡正文（`source:"link"`），
+   本轮跳过 `getCards` / embedding / `chooseRecall`；
+2. 0 命中（或链路不可用）才回落原链路：`getCards()` + 用剩下的预算跑 `chooseRecall()`；
+   `recall.links.linkSupplement:true` 是 opt-in 的 2.0.0 兼容模式（命中后仍跑补漏）；
 3. 两者合并后仍是 ≤5 张 / ≤2000 tokens；同一张卡只注入一次；
 4. 合计 0 命中时才尝试 `archive-search.mjs` 的归档兜底（`loadModule` 注入缝，
    失败/缺模块 → `archiveUnavailable:true`，静默回落）；
@@ -113,3 +115,30 @@ const gate = forceCandidate
 
 `privacy.mjs` 先走 `DSH_PRIVACY_GATE` 指向的 gate，未配置时用本地 PII 规则。
 命中 `local_only` 的片段整段丢弃，不做“部分脱敏后仍然注入”。
+
+## round-first 与 schedule / headless（A12，2.3.1）
+
+round-first（`src/gate/round-first.mjs`）判断「本轮首个高危动作前是否调用过 memory_recall」所需的
+`turn` / `step` **只有一个来源**：宿主每轮开始触发的 `agent/pre-step`（`preStep(payload)` 读
+`payload.turn` / `payload.step` / `payload.agent.session.id`；`createTurnTracker.set()` 要求
+turn/step 是整数、sessionId 非空，否则不建立本轮状态）。
+
+由此得到 2.3.1 的事实与口径：
+
+| 场景 | 是否有 pre-step 的 turn/step | round-first 行为 | 允许的报告口径 |
+|---|---|---|---|
+| 正常对话轮 | 有 | enforce：写动作无有效 ok 回执即 `E_ROUND_FIRST_NEED_RECALL`（zero-hit 不算有效） | 可写「已验证」 |
+| schedule 定时任务 | **未验证** | 预期走 pre-step 与正常轮相同；未做真机取证 | 只能写「未验证」 |
+| headless / 无 pre-step 的会话 | 没有 | `guard()` 打 `[longlive] round-first: 当前会话无 turn（unknown-turn）— shadow，仅告警` 后放行 | 只能写「unknown→shadow」 |
+
+**2.3.1 口径（A12）**：schedule / headless 在真机取证前一律按 **unknown → shadow** 处理，即
+「门拿不到 turn，仅告警放行」。因此：
+
+1. 任何 2.3.1 报告不得写「定时 / headless 已实证」；最多写「未验证；按 unknown→shadow 处理」。
+2. 这不是把定时能力判死：`test/test-round-first-headless.mjs` 用内存态 gate 证明，只要未来
+   schedule 面能像正常轮一样提供 `turn`/`step`（第 1 步产生回执、第 2 步写动作 → 放行），enforce
+   路径即可生效；缺的是**接线与真机取证**，不是门的能力。
+3. 真机验收判据（留给后续版本）：定时任务触发后，`guard` 侧能读到本轮 `turn`/`step`；高危动作
+   无回执时被拒（或至少出现 shadow 告警）；日志中 `unknown-turn` 告警数应下降。
+4. 本版不做真机验证、不注册 schedule、不改 `src/gate/**`；只补本文档与可重跑实验脚本
+   （`node test/test-round-first-headless.mjs`）。

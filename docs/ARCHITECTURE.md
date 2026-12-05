@@ -15,7 +15,7 @@
 │         ├─ mode log/dryrun ────► .longlive/logs/auto-truncate.log   │
 │         └─ mode request ───────► .longlive/logs/auto-truncate.request.json
 │                                                                     │
-│ 22 个工具（tools.js）──► 记忆库文件、账本、live 行、worker、备份     │
+│ 27 个工具（tools.js）──► 记忆库文件、账本、live 行、worker、备份     │
 │ R1 运行时（router/runtime.js）─► router-runtime.jsonl（shadow/on）   │
 └─────────────────────────────────────────────────────────────────────┘
                                    │  request.json（仅当宿主退出后）
@@ -51,7 +51,7 @@
 | 模块 | 文件 | 职责 | 位置 |
 |---|---|---|---|
 | 入口 | `src/index.js` | 读配置、解析记忆根、装配心跳/自动截断/R1/工具、启动时收尾 inflight | 宿主内 |
-| 工具层 | `src/tools.js` | 22 个工具的参数、会话解析、live 守卫、备份/截断/记忆调用 | 宿主内 |
+| 工具层 | `src/tools.js` | 27 个工具的参数、会话解析、live 守卫、备份/截断/记忆调用 | 宿主内 |
 | 核心截断 | `src/truncate.js` | 只丢不可见前缀（通常来自压缩遮蔽）；`planTruncation`（103-152） | 宿主内 |
 | 可见截断 | `src/truncate-visible.js` | 丢整轮、归档、seq 重排、tmp+rename+读回、账本 | 工具可改其它未加载会话；**当前会话**只能宿主外 |
 | 自动截断 | `src/auto-truncate.js` | 每 turn/end 评估一次；log/dryrun/request；single-flight | 宿主内（只决策） |
@@ -60,13 +60,15 @@
 | live 注册表 | `src/live.js` | 行读写、effectiveState、prune | 宿主内 |
 | 心跳 | `src/heartbeat.js` | turn 边界状态机维护 state/turn + 15s 定时/tool touch 刷新已绑定行；`0` 只关定时与 touch | 宿主内 |
 | 记忆存储 | `src/memory/*.js` | 卡片、索引、巩固、遗忘、程序卡、检索 | 宿主内 |
+| 并发/备份（2.3.0） | `src/memory/lock.js`、`backup-retention.mjs`、`state.js` | state 读改写跨进程租约与定向回滚；备份保留（30 天 / ≤2 GiB / sha256 去重 / UTF-8 清单 / 根文件快照）；`crashRecovery:true` 才写 WAL（默认关） | 宿主内 |
+| 记忆闭环（2.3.0） | `src/memory/task-state.mjs`、`conflict-scan.mjs`、`forget-scheduler.mjs`、`index-cache.mjs` | 工作帧 task-state（`.longlive/workframe/current.json`）；写卡后冲突候选 + 每日 B6 扫描；衰减/遗忘提案报告（自动链永不执行）；INDEX 预筛缓存 | 宿主内 |
 | 路径解析 | `src/memory/paths.js` | memoryRoot 五级优先、越界检查、严格模式 | 宿主内 |
 | R1 运行时 | `src/router/runtime.js` | off/shadow/on；只拦 4 个 memory 工具；fail-closed | 宿主内 |
 | 策略 | `src/policy-profile.js` | generic 基线 + 只许收窄的 overlay | 宿主内 |
 | runner | `scripts/auto-truncate-run.ps1` | 校验→关应用→切→验证→重启；退出码 0/2/3/4/5/6 | **宿主外** |
 | CLI | `scripts/truncate-cli.mjs` | 无工具层的最小切口；自带 live 拒绝 | **宿主外** |
 | doctor | `scripts/longlive-doctor.mjs` | 可选依赖/版本/安装计划；默认只读 | **宿主外** |
-| 面板 | `@jjh32456/dsh-longlive-panel@2.0.0` | 六层视图/截断记录/过滤器决策（未并入，显示样例）/影子记录/常驻 Router，只读 | 独立可选插件 |
+| 面板 | `@jjh32456/dsh-longlive-panel@2.1.0` | 六层视图/截断记录/过滤器决策（未并入，显示样例）/影子记录/常驻 Router，只读；#28 `/api/longlive/workframe` 工作帧只读路由（字段级脱敏、缺文件 `E_WORKFRAME_ABSENT`、24h stale） | 独立可选插件 |
 | 共享大脑活动流 | `src/activity/*`（`sharedBrain.activity`，1.8.0 起默认开启） | 事件级写活动行（同 key ≤1 条/10s；turn/end 写结论行）到 `.longlive/board/activity.jsonl`；agent/pre-step 只注入其他会话的增量（判重/蒸馏/24h 活窗 + 3200 行护栏，超出窗口的行只搬进 `activity-YYYYMM.jsonl` 月档、不删除）；与 `presenceBus` 解耦 | 宿主内（只写记忆根） |
 | 校验器 | `<tools-dir>\ops\tools\verify-truncation.mjs`（本机示例，不在包内） | V1–V7 结构验收；不写不修 | **宿主外** |
 
@@ -117,7 +119,7 @@
 
 | 能力 | 状态 | 证据 |
 |---|---|---|
-| 会话健康/备份/压缩/两种截断/按需翻原文 | 已实现 | `src/tools.js` 的 22 项 |
+| 会话健康/备份/压缩/两种截断/按需翻原文 | 已实现 | `src/tools.js` 的 27 项 |
 | 自动截断决策（log/dryrun/request） | 已实现 | `src/auto-truncate.js` |
 | 宿主外 runner + CLI | 已实现（Windows） | `scripts/auto-truncate-run.ps1`、`truncate-cli.mjs` |
 | live 注册表 / worker | 已实现（v0.7 进程层） | `src/live.js`、`src/heartbeat.js` |
@@ -125,4 +127,5 @@
 | R1 路由 shadow/on | 已实现，**on 未验收** | `src/router/runtime.js`；runbook §7 D9/D10 未做 |
 | 身份层 / 常驻 Router | **规划中** | README 第三层标"规划中" |
 | scope 打分 / 过滤器 | **规划中** | 面板 `/filter` 返回 `implemented:false` |
-| 常驻看门进程 / 计划任务 | **未实现** | `scripts/` 无 daemon、无 `Register-ScheduledTask` |
+| 2.3.0 并发安全 / 工作帧 / 自动冲突 / 衰减遗忘调度 / 索引幂等 / golden 评测 | 已实现 | `CHANGELOG.md` 2.3.0 段 + `test/task-state.test.mjs`、`test/wave3-index-lane.test.mjs`、`scripts/golden-eval.mjs` |
+| 常驻看门进程 / 计划任务 | **未实现** | `scripts/` 无 daemon、无 `Register-ScheduledTask`（`watchdog-230.mjs` 是手动/外部调度的健康检查，不注册计划任务） |

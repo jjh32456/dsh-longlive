@@ -273,7 +273,7 @@ export function apply(ctx, config = {}) {
   });
 
   // 1.1.0 RouterService（DESIGN §2.1）。默认关闭：routerEnabled=false 时既没有
-  // service 对象，也没有定时器/监听器/目录/日志，注册表保持 22 个工具。
+  // service 对象，也没有定时器/监听器/目录/日志，注册表保持 27 个工具。
   // 构造只保存配置；start() 才碰文件系统。启动失败不阻断插件加载。
   let routerService = null;
   let routerTools = [];
@@ -389,7 +389,7 @@ export function apply(ctx, config = {}) {
     // Only present when config.d6.enabled=true; appended after the normal set
     // so the frozen allowlist can name it without changing the baseline order.
     d6Tools: d6.tools,
-    // 1.8.0 answer-guard: read-only answer_audit tool (appended after the baseline 22).
+    // 1.8.0 answer-guard: read-only answer_audit tool (appended after the baseline tools).
     answerTools,
     // 1.6.0 safety default: worker_spawn/worker_status/worker_kill are visible
     // in the baseline tool table but return "unavailable" until this is true.

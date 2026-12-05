@@ -1,6 +1,6 @@
 # CONFIG.md — @jjh32456/longlive（久视）配置手册
 
-适用版本：**2.0.0**（以包内 `package.json` 的 `version` 为准）。所有默认值以该源码树为准。
+适用版本：**2.3.1**（以包内 `package.json` 的 `version` 为准）。所有默认值以该源码树为准。
 读者：会改 YAML、会看日志，但没参与开发的人。
 
 ---
@@ -319,7 +319,7 @@ autoProcedure:
 `<memoryRoot>/.longlive/logs/auto-procedure.jsonl`；stalled 状态写在
 `<memoryRoot>/.longlive/memory-state.json` 的 `autoProcedure` 字段。
 
-### 1.5 面板（@jjh32456/dsh-longlive-panel@2.0.0，独立可选插件）
+### 1.5 面板（@jjh32456/dsh-longlive-panel@2.1.0，独立可选插件）
 
 面板的配置**不继承**上面插件的 `memoryRoot`，它有自己的两个键（`src/server.js:2103-2109`）：
 
@@ -404,8 +404,8 @@ sharedBrain:
 ### 1.6 Router 1.1.0（默认开启，50 键）
 
 全部键都在插件 `config` 里，`routerEnabled` 只认字面 `true`；改完重启宿主才生效。
-`false` 时 22 个工具不变、不建 `.longlive/router/`；打开后先多 4 个 `router_*`
-（22→26），再开 `routerProposalEnabled` 多 3 个（26→29）。
+`false` 时 27 个工具不变、不建 `.longlive/router/`；打开后先多 4 个 `router_*`
+（27→31），再开 `routerProposalEnabled` 多 3 个（31→34）。
 
 ```yaml
 routerEnabled: true                     # 1.8.0 默认开启；显式 false 才关
@@ -622,6 +622,9 @@ config:
 | `autoRecall.privacyPolicy` | `'drop'` | 隐私命中策略，只接受 `'drop'` 或 `'title'`。**标题或路径**命中 → 整卡不注入（任何策略都一样，与主召回路径一致）；**摘要**命中时：`'drop'` 整卡丢弃，`'title'` 保留标题、摘要渲染为 `[已隐藏]`（item 带 `privacyRedacted:true`）。该键 1.8.7 未文档化，1.8.8 补入。 |
 | `recall.links.enabled` | `true` | 词→卡链路层：读 `<memoryRoot>/.longlive/recall/links.jsonl`（离线由 `scripts/recall-links-build.mjs` 从种子 CSV 生成），命中词即注入对应卡；`false` 回落 1.8.7 关键词/语义召回。 |
 | `recall.links.learn` | `true` | 在线学习：用户确认/否认时调整边权（原子写 + 备份 + 审计；30 天未用衰减；每词 ≤5 卡、每卡 ≤50 词）。 |
+| `recall.links.linkSupplement` | `false` | 2.1.0：`false`（默认）= 链路命中即直连——用 MemoryReader 只读命中卡正文（`readHits`）后跳过 `getCards`/embedding/`chooseRecall`；0 命中才回落原链路。`true` = opt-in 保留 2.0.0「链路命中 + 文本召回合并」补漏模式。 |
+| `recall.continuity.enabled` | `'auto'` | 2.1.0：连续性 volatile 快照开关。`'auto'`（默认）= 检测到宿主 `__DSH_VOLATILE_CONTEXT__` 哨兵才注入 volatile 块（不写会话）；无宿主补丁时零注入（2.0.0 行为）。`true` = 强制（无哨兵时按 v0.2 持久块回落，degraded 标记）；`false` = 全关。 |
+| `recall.readGate.index` | `false` | 2.1.0：MemoryReader 索引读取开关（opt-in）。`true` 时召回候选改读 `.longlive/index/cards.idx.json`（索引路径默认在系统临时目录，不写记忆根）；索引 schema 目前不含 body/salience/strength/date，默认关闭以保证 2.0.0 打分口径不变；失败自动回落旧 `loadCards` 路径。 |
 | `sharedBrain.activity.retainHours` | `24` | 共享大脑活板按时间窗裁剪（1–720 小时）；更早的行搬进 `activity-YYYYMM.jsonl` 月档，**不删除**，按 seq 仍可回查。 |
 | `sharedBrain.activity.recentMaxRows` | `3200` | 活板行数护栏（100–20000），先按时间裁、再按行数裁，裁掉的行同样进月档。 |
 | `sharedBrain.activity.summaryMaxChars` | `400` | 新会话首轮（或距上次摘要 ≥ `retainHours`）注入的近 24h 摘要整块上限（120–400 字），≤3 个会话、带 seq 可回查。 |
@@ -659,6 +662,30 @@ config:
 先删 root state 文件 `<memoryRoot>/.longlive/archive-state.json`，再删/注释 profile 里的 `recall.archiveRoot` 行（或置空）。**只删配置不够**：`state.archiveRoot` 非空仍算「已配置」（`evaluateArchiveGate`），零命中回合会继续走 fail-closed 兜底；只删 state 不删配置，下次维护又会重写。digest 目录可保留（删了只是下次重建更慢）。
 
 已知文档超卖（留给下一轮面板文档批，本轮不改面板包）：面板 INSTALL/文案把「volumeGuid 判 offline / 拔盘写 queue」当已实装——v1 无此产出，以本节口径为准。
+
+---
+
+### 1.12b 2.3.0 策略透传与默认关项
+
+2.3.0 不新增 schemastery 叶子：下面这些块整块 **raw passthrough**（未声明的字段忽略并 warn，不在 schema 层拒绝）。不配置时行为与 2.2.0 逐字节等价；顶层优先于 `autoMaintenance.*` 下的同名块。
+
+| 键 | 默认 | 语义（2.3.0 实装口径） |
+|---|---|---|
+| `actionGate.enabled` | `true` | 动作门总开关；写 `false` 或环境变量 `DSH_LONGLIVE_DISABLE_ACTION_GATE=1` 时不注册（重启生效）。 |
+| `actionGate.mode` | `enforce` | `enforce` 拦截并给放行路径；`shadow` 只写 gate-log 不拦；`off` 等同关闭。 |
+| `actionGate.windowMs` | `90000` | 回执窗，2.3.0 夹在 60–120 秒（非法值回落 90 秒）。 |
+| `autoResolve.maxSpan` | `10` | 自动消化生成的卡最多行数（2.3.0 新增透传）。 |
+| `autoResolve.maxText` | `800` | 自动消化生成的卡最多字数（2.3.0 新增透传）。 |
+| `decay.unreferencedDays` | `90` | 1..3650；衰减判定的「未引用天数」严格大于阈值（`>` 不是 `>=`）。 |
+| `decay.dailyCap` | `50` | 1..1000；每日最多提案条数；只提案，不删卡、不改卡。 |
+| `decay.mergeNoiseOnly` | `true` | boolean 透传并 clamp；2.3.0 尚无行为分支（为后续合并批次预留），不影响 2.2.0 公式。 |
+| `forgetV2.threshold` | `7.5` | 0..100；遗忘评分阈值。 |
+
+**默认关项（2.3.0 明确「不默认开」）**
+
+- `state` 崩溃恢复 WAL：只有调用方显式传 `crashRecovery:true`（`updateState` / `patchState`）才写 WAL 意图；默认路径不创建 `.longlive/index`。配置层没有这个键，不要往 profile 里写。
+- `autoProcedure.enabled` 仍默认 `false`（理由与证据见 [FEATURES.md](FEATURES.md) 的 2.3.0 段）。
+- 工作帧跨 mid-session compaction 不补注：宿主压缩调用没有 payload 信号，只在新进程/新会话首步 rehydrate。
 
 ---
 

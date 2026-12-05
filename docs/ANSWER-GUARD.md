@@ -61,7 +61,7 @@
 
 ## 4. 接线位置
 
-- `src/index.js`：`registerFeatures(...)` 之后，按 `resolveActivationSwitches().answerGuardEnabled` 调用 `registerAnswerGuard(ctx, config, { memoryRoot, home, now, knownTools })`；同时把 `createAnswerTools(memoryRoot)` 作为 `answerTools` 传给 `registerTools`（基线 22 工具 + `answer_audit`）。
+- `src/index.js`：`registerFeatures(...)` 之后，按 `resolveActivationSwitches().answerGuardEnabled` 调用 `registerAnswerGuard(ctx, config, { memoryRoot, home, now, knownTools })`；同时把 `createAnswerTools(memoryRoot)` 作为 `answerTools` 传给 `registerTools`（基线工具 + `answer_audit`）。
 - `agent/pre-step`（最外层，`prepend:true`）：历史类问题先检索会话历史，注入证据包（`EVIDENCE_MARK`）或无证据标记（`NO_EVIDENCE_MARK`）。
 - `ctx.systemPrompt.section`：静态短规则（order 9500）；宿主无该能力时用隐藏消息兜底（`injectRule`）；gate 开启时追加 M1.5 硬规则。
 - `session/event`：逐轮收集助手正文/tool calls/工具结果，`turn/end` 写生成后审计（含 gate 字段）。

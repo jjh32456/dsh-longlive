@@ -32,6 +32,9 @@ import {
   releaseCardMarker,
 } from './identity/card-marker.js';
 import { isInsideRoot, memoryError, PATH_CODES } from './memory/paths.js';
+import { registerActionGate } from './gate/action-gate.js';
+// 2.3.1：新 round-first 门（回合首问 + 回执 + 分类器），与 action-gate 并列注册。
+import { probeMultiInstanceAtStartup, registerRoundFirstGate } from './gate/register-round-first.mjs';
 import {
   assertInjectionSource,
   injectionSource,
@@ -192,6 +195,20 @@ export function normalizeFeatureConfig(config = {}) {
   // 时才追加该键（值/键原样透传，浅拷贝防外部改写）；不带该键时输出仍是上面那 6 键，
   // 既有 defaults 快照（feature-flags deepEqual）逐字节不变。
   if (wake) normalized.hardgate = { wake: { ...wake } };
+  // 2.3.0 lane pipeline（W1-4）：autoResolve 单元上限 raw 透传（不新增 schemastery
+  // 叶子，config schema 153 节点锁不变；同 2.1.0 continuity/readGate 与 hardgate.wake
+  // 的做法）。profile 可写顶层 `autoResolve.{maxSpan,maxText}` 或
+  // `autoMaintenance.autoResolve.*`，顶层优先；这里只浅拷贝原样透传，数值钳制仍在
+  // consolidate.js 的 autoUnitLimits（默认 10 行 / 800 字）。不带该键时输出形状不变。
+  const autoResolveTop = value.autoResolve && typeof value.autoResolve === 'object' && !Array.isArray(value.autoResolve)
+    ? value.autoResolve
+    : {};
+  const autoResolveNested = maintenance.autoResolve && typeof maintenance.autoResolve === 'object' && !Array.isArray(maintenance.autoResolve)
+    ? maintenance.autoResolve
+    : {};
+  if (Object.keys(autoResolveTop).length > 0 || Object.keys(autoResolveNested).length > 0) {
+    normalized.autoMaintenance.autoResolve = { ...autoResolveNested, ...autoResolveTop };
+  }
   return normalized;
 }
 
@@ -832,6 +849,10 @@ export function registerFeatures(ctx, config = {}, options = {}) {
       recallConfig.archiveStatePath = rawRecall.archiveStatePath;
     }
     if (rawRecall.archiveFailOpen !== undefined) recallConfig.archiveFailOpen = rawRecall.archiveFailOpen;
+    // 2.1.0（集成 lane）：连续性 volatile / MemoryReader 索引开关走 raw profile 透传
+    // （不扩 normalizeFeatureConfig 输出形状与 schemastery 节点数，153 节点锁不变）。
+    if (rawRecall.continuity && typeof rawRecall.continuity === 'object') recallConfig.continuity = rawRecall.continuity;
+    if (rawRecall.readGate && typeof rawRecall.readGate === 'object') recallConfig.readGate = rawRecall.readGate;
     applyAutoRecall(ctx, recallConfig);
     // The hardgate handler is always registered (kill switch is decided inside
     // src/recall/index.js), but a killed recall is NOT an opt-in feature: the
@@ -1025,6 +1046,49 @@ export function registerFeatures(ctx, config = {}, options = {}) {
       }
     } catch (error) {
       warn(`[longlive] hardgate.wake 装配失败（${error?.code ?? error?.message ?? error}）— 已跳过`);
+    }
+  }
+
+  // 2.2.0 动作前回忆门（lane-C）：默认 enforce。
+  // 与 src/tools.js 里现有 router guard 并列注册；配置走 raw passthrough（schema 节点锁不变），
+  // 归一化在 src/gate/action-gate.js#normalizeActionGateConfig。宿主没有 ctx.tools.guard() 时
+  // 不阻断也不伪造阻断：真实宿主才 warn + gate-log 留痕，测试/简化宿主静默跳过。
+  // memoryRoot 缺省时不注册（动作门需要读 gate-log 回执），不塞任何默认机器路径。
+  {
+    const actionGate = registerActionGate(ctx, {
+      config: config.actionGate && typeof config.actionGate === 'object' ? config.actionGate : undefined,
+      memoryRoot,
+      warn,
+      env: process.env,
+      now: typeof config.now === 'function' ? config.now : undefined,
+    });
+    if (actionGate.registered) enabled.push('actionGate');
+  }
+
+  // 2.3.1：round-first 门（回合首问 + 回执 + 分类器）。默认 enforce，与 action-gate 并列注册。
+  {
+    // 2.3.1 C4（红队 R3-F18）：启动路径先只读探测同 memoryRoot 的其它活体实例；检测到多实例时
+    // 注册层把门降 shadow 并在 warn 里披露 reason='multi-instance-live'（首轮帧不可靠，不静默）。
+    const sessionId = typeof options.sessionId === 'string' && options.sessionId !== '' ? options.sessionId : undefined;
+    const multiInstance = probeMultiInstanceAtStartup({
+      memoryRoot,
+      sessionId,
+      env: process.env,
+      now: typeof config.now === 'function' ? config.now : undefined,
+      warn,
+    });
+    const roundFirst = registerRoundFirstGate(ctx, {
+      config: config.roundFirst && typeof config.roundFirst === 'object' ? config.roundFirst : undefined,
+      memoryRoot,
+      warn,
+      env: process.env,
+      sessionId,
+      now: typeof config.now === 'function' ? config.now : undefined,
+      multiInstance,
+    });
+    if (roundFirst.registered) enabled.push('roundFirst');
+    else if (roundFirst.reason && roundFirst.reason !== 'off') {
+      warn(`[longlive] round-first 未注册（${roundFirst.reason}）— 已跳过`);
     }
   }
 

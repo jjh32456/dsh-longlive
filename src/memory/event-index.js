@@ -1506,7 +1506,11 @@ export function buildIndexFromSessions(options = {}) {
         }
         eventsIndexed += 1;
       }
-      fs.writeFileSync(path.join(paths.framesDir, `${sessionId}.json`), `${JSON.stringify({
+      fs.mkdirSync(paths.framesDir, { recursive: true });
+      // ⑤ 崩溃一致性：frames/*.json 与 build-state.json 都走 tmp+rename。
+      // ③ chunk 级时间戳：每个 turn（chunk）记录自己的真实起止时间，而不是
+      // 让读取端拿整个会话文件的 mtime 冒充。
+      writeJsonAtomic(path.join(paths.framesDir, `${sessionId}.json`), {
         schema: 'frames/v1',
         sessionId,
         sessionDigest,
@@ -1519,8 +1523,11 @@ export function buildIndexFromSessions(options = {}) {
           seqStart: record.seqStart,
           seqEnd: record.seqEnd,
           frames: record.frameIndexes,
+          timeStart: record.timeStart ?? null,
+          timeEnd: record.timeEnd ?? null,
+          chunkAt: Number.isFinite(record.timeEnd) ? new Date(record.timeEnd).toISOString() : null,
         })),
-      }, null, 2)}\n`, 'utf8');
+      });
       built.push({
         sessionId,
         dirSessionId: log.sessionId,
@@ -1558,6 +1565,8 @@ export function buildIndexFromSessions(options = {}) {
       lastTurn: entry.lastTurn,
       header: entry.header,
       sessionDigest: entry.sessionDigest,
+      // 记下源文件：增量构建才能发现“会话已被删除”，而不是把幽灵行一直留在库里。
+      file: entry.file ?? null,
     })),
     duplicates,
     errors,
@@ -1573,7 +1582,7 @@ export function buildIndexFromSessions(options = {}) {
     },
     generatedAt: nowIso(now),
   };
-  fs.writeFileSync(paths.buildState, `${JSON.stringify(buildState, null, 2)}\n`, 'utf8');
+  writeJsonAtomic(paths.buildState, buildState);
   index.setMeta('build_state_at', buildState.builtAt);
   const finalStats = index.stats();
   index.close();
@@ -1651,6 +1660,28 @@ function readFromOffset(file, offset) {
 }
 
 /**
+ * ⑤ 崩溃一致性：JSON 文件先写同目录 tmp、读回校验、再 rename 覆盖。
+ * 进程在任意点被杀，磁盘上要么是完整旧文件，要么是完整新文件，不会半截。
+ */
+function writeJsonAtomic(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const payload = `${JSON.stringify(value, null, 2)}\n`;
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    fs.writeFileSync(tmp, payload, 'utf8');
+    const staged = fs.readFileSync(tmp, 'utf8');
+    if (staged !== payload) throw new IndexError('E_INDEX_TMP_VERIFY', `tmp 写入校验失败：${tmp}`);
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try {
+      if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
+    } catch { /* 尽力清理 */ }
+    throw error;
+  }
+  return { file, bytes: Buffer.byteLength(payload) };
+}
+
+/**
  * Incremental build: unchanged logs are skipped; appended logs read ONLY the new
  * tail frames (from build-state.logBytes) and index just the new turns. Any doubt
  * (shrunk file, non-frame-aligned tail, tail starting mid-turn) falls back to a
@@ -1722,6 +1753,7 @@ export function buildIndexIncremental(options = {}) {
       lastTurn: records.length > 0 ? records[records.length - 1].turn : -1,
       header: { id: parsed.header?.id ?? null, cwd: parsed.header?.cwd ?? null },
       sessionDigest: deriveMessagesDigest(parsed.header, parsed.events).sha256,
+      file: log.file,
     });
     stats.turns += records.length;
     stats.inserted += inserted;
@@ -1788,6 +1820,7 @@ export function buildIndexIncremental(options = {}) {
         logMtimeMs: stat.mtimeMs,
         lastSeq: tail.events[tail.events.length - 1].seq,
         lastTurn: records.length > 0 ? records[records.length - 1].turn : stateEntry.lastTurn,
+        file: log.file,
       });
       stats.sessionsAppended += 1;
       stats.turns += records.length;
@@ -1803,6 +1836,31 @@ export function buildIndexIncremental(options = {}) {
     }
   }
 
+  // ⑤ 增量维护的一部分：会话文件已被删掉时，把它的行从索引里撤掉（只撤
+  // 本轮扫描根之内的、且 build-state 记过源文件的条目；旧 state 没有 file
+  // 字段就不猜，避免误删）。
+  const pruned = [];
+  if (options.pruneMissing !== false) {
+    const scannedRoots = sessionRoots
+      .filter((root) => typeof root === 'string' && root !== '')
+      .map((root) => path.resolve(root));
+    for (const [dirSessionId, entry] of [...stateBySession.entries()]) {
+      if (!entry || typeof entry.file !== 'string' || entry.file === '') continue;
+      const abs = path.resolve(entry.file);
+      const underScanned = scannedRoots.some((root) => abs === root || abs.startsWith(`${root}${path.sep}`));
+      if (!underScanned || fs.existsSync(abs)) continue;
+      try {
+        index.deleteSession(entry.sessionId);
+      } catch {
+        /* 单会话删除失败不阻塞其余会话；账里记 pruned 直到成功 */
+        continue;
+      }
+      stateBySession.delete(dirSessionId);
+      pruned.push({ sessionId: entry.sessionId, file: entry.file });
+    }
+  }
+  stats.pruned = pruned.length;
+
   stats.errors = errors.length;
   const buildState = {
     schema: 'events-build-state/v1',
@@ -1816,7 +1874,7 @@ export function buildIndexIncremental(options = {}) {
     stats,
     durationMs: Date.now() - started,
   };
-  fs.writeFileSync(paths.buildState, JSON.stringify(buildState, null, 2) + '\n', 'utf8');
+  writeJsonAtomic(paths.buildState, buildState);
   index.setMeta('build_state_at', buildState.builtAt);
   const finalStats = index.stats();
   index.close();

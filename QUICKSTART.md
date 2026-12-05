@@ -1,4 +1,6 @@
-# QUICKSTART — 五步跑通（2.0.0）
+# QUICKSTART — 五步跑通（2.3.1）
+
+> 2.3.1 是「记忆 / 回忆 / 遗忘」修复版：安装步骤与 2.3.0 相同，本版不新增配置键；修复清单与验收证据待 2.3.1 打包实测后回填（TBD，见 `CHANGELOG.md` 2.3.1 段与 `docs/CLAIMS-EVIDENCE.md` §H），回填前不得当验收结论引用。
 
 目标：在一台新机器上，5 步内让 `@jjh32456/longlive` 装好、能用、能回滚、能卸干净。
 完整背景见 [README.md](README.md)，逐码排错见 [docs/ERRORS.md](docs/ERRORS.md)，
@@ -42,7 +44,7 @@ $DSH = '<DSH 安装目录>\resources\runtime\cli\bin\dsh.cmd'
 先把包放到固定目录，核对 sha256，再装进一个**新 profile**：
 
 ```powershell
-$TGZ = '<path-to>\jjh32456-longlive-2.0.0.tgz'
+$TGZ = '<path-to>\jjh32456-longlive-2.3.1.tgz'
 Get-FileHash -Algorithm SHA256 $TGZ      # 对照同目录的 .tgz.sha256
 
 $LLPROFILE = 'fresh0723b'
@@ -54,7 +56,7 @@ $LLPROFILE = 'fresh0723b'
 & $DSH plugin --profile $LLPROFILE list --depth 0
 ```
 
-`list` 应出现 `@jjh32456/longlive@2.0.0`。`dsh plugin --profile <新名字> add` 自己也会初始化
+`list` 应出现 `@jjh32456/longlive@2.3.1`。`dsh plugin --profile <新名字> add` 自己也会初始化
 profile，但那样只带 `@deepseek-ai/dsh-base`；要网页 UI 和与本文一致的验证，先用
 `--from-default-profile web` 建模板 profile。
 
@@ -67,8 +69,8 @@ profile，但那样只带 `@deepseek-ai/dsh-base`；要网页 UI 和与本文一
 ```powershell
 Set-Location <仓库根目录>
 & $NODE test\run.mjs
-# 仓库内开发脚本（npm 包不含）\n& $NODE scripts\pack.mjs --expect-version 2.0.0
-# 产物：dist\jjh32456-longlive-2.0.0.tgz（+ .sha256）
+# 仓库内开发脚本（只随仓库；npm 包不含）\n& $NODE scripts\pack.mjs --expect-version 2.3.1
+# 产物：dist\jjh32456-longlive-2.3.1.tgz（+ .sha256）
 ```
 
 `pack.mjs`（仓库内开发脚本，npm 包不含）只负责打包，不跑测试；`--expect-version` 会在版本不匹配时拒绝出包。
@@ -79,13 +81,13 @@ Set-Location <仓库根目录>
 宿主正在跑、且当前 profile 就是目标 profile 时：
 
 ```
-plugin_manager action=install_bundle target="file:<path-to>/jjh32456-longlive-2.0.0.tgz"
+plugin_manager action=install_bundle target="file:<path-to>/jjh32456-longlive-2.3.1.tgz"
 ```
 
 目标必须是**绝对路径**，且需要上面说的权限。装完按宿主提示重载（或重启该 profile）。
 
 > 不要用 `npm install` 当安装方式：本包未发布到 npm registry；`file:` 必须指向刚打出来的
-> **2.0.0 tgz**，指向旧版 tgz 会装回旧行为。
+> **2.3.1 tgz**，指向旧版 tgz 会装回旧行为。
 
 ### 1D. 装完第一件事：可选依赖自检与 `--setup`
 

@@ -26,18 +26,26 @@ import crypto from 'node:crypto';
 
 import { dayString, isoStamp } from './frontmatter.js';
 import { memoryRootFromConfig, resolveInside, relativePath } from './paths.js';
-import { ensureDir, writeFileAtomic } from './state.js';
-import { memoryConsolidate } from './consolidate.js';
+import { ensureDir, readState, writeFileAtomic } from './state.js';
+import { memoryConsolidate, autoResolveProposals, proposalBacklog } from './consolidate.js';
 import { memoryForget } from './forget.js';
+// 2.3.0 W2.3 lane forget：衰减/遗忘调度报告（只读提案；自动链绝不执行立碑/降级）。
+import { runForgetDecayScheduler, redactForgetReportText, scanReportPrivacy } from './forget-scheduler.mjs';
+import { renderForgetPendingOverdue } from './forget-pending.js';
 import { proposeForget, FORGET_SUGGESTIONS_REL } from './forget-v2.js';
 import { runConclusionDistillJob } from './conclusion-distill.js';
 // 2.0.0 W3b（⑧）：冷档状态探针——archive-state.json 的唯一写入方（fail-closed，自身不抛）。
 import { probeAndWriteArchiveState } from '../recall/archive-state.mjs';
 // 2.0.0 W3c（B7）：冷层迁移待办探针——只写 pending.json，永不自动迁移（两次人工 approve 缺一不可）。
 import { probePending as probeMigrationPending } from './migrate-200.js';
+// 2.3.0 W2.2 lane conflict：每日冲突扫描槽（候选检测 + pending 对账；只读卡/只 append 账本）。
+import { runDailyConflictScan } from './conflict-scan.mjs';
 
 export const SCHEDULE_VERSION = 1;
 export const SCHEDULE_REL = path.join('.longlive', 'bridge', 'schedule.json');
+// 2.2.0 lane A: small backlog sidecar so recall/status can read the proposal
+// backlog without parsing the (300KB+) memory-state.json on every step.
+export const BACKLOG_REL = path.join('.longlive', 'bridge', 'backlog.json');
 export const LOCK_REL = path.join('.longlive', 'bridge', 'schedule.lock');
 export const PENDING_REPORT_PREFIX = 'forget-pending-';
 export const RUN_HISTORY_LIMIT = 30;
@@ -50,6 +58,8 @@ export const AUTO_MAINTENANCE_DEFAULTS = Object.freeze({
   consolidate: true,
   forget: true,
   forgetSuggestions: true,
+  // 2.3.0 W2.2：每日冲突候选扫描 + 再巩固对账（conflictScan:false 可关）。
+  conflictScan: true,
   runOnStart: true,
   startDelayMs: DEFAULT_START_DELAY_MS,
 });
@@ -76,8 +86,45 @@ function warnTo(logger, message) {
   }
 }
 
-function toClock(now) {
-  if (typeof now === 'function') {
+/**
+ * 2.2.0 lane A: auto-resolve knobs may arrive through an existing raw
+ * passthrough (`autoResolve: {enabled, maxAccept, maxAcceptNew}`); no new
+ * schema leaf is added, and when nothing is configured the consolidate.js
+ * defaults (100 mutations / 10 new cards per run) apply.
+ */
+function autoResolveOptions(config) {
+  const rows = [config?.autoResolve, config?.autoMaintenance?.autoResolve];
+  for (const row of rows) {
+    if (row && typeof row === 'object' && !Array.isArray(row)) return row;
+  }
+  return {};
+}
+
+/**
+ * 2.2.0 lane A: the small backlog sidecar. Readers (recall/status) can stat this
+ * file instead of parsing the 300KB+ memory-state.json on every step.
+ * Atomic tmp+rename through writeFileAtomic; no backup needed (rebuildable).
+ */
+function writeBacklogSidecar(root, { now = new Date(), day = null } = {}) {
+  const file = resolveInside(root, BACKLOG_REL);
+  const state = readState(root);
+  const backlog = proposalBacklog(Array.isArray(state.seenProposals) ? state.seenProposals : []);
+  const payload = {
+    day: day ?? dayString(now),
+    total: backlog.total,
+    pending: backlog.pending,
+    resolved: backlog.resolved,
+    accepted: backlog.accepted,
+    rejected: backlog.rejected,
+    lastConsolidated: state.lastConsolidated ?? null,
+    at: isoStamp(now),
+  };
+  ensureDir(root, path.dirname(file));
+  const write = writeFileAtomic(root, file, `${JSON.stringify(payload, null, 2)}\n`, { backup: false, now });
+  return { rel: relativePath(root, file), ...payload, sha256: write.sha256, bytes: write.bytes };
+}
+
+function toClock(now) {  if (typeof now === 'function') {
     return () => {
       const value = now();
       const date = value instanceof Date ? value : new Date(value);
@@ -98,6 +145,12 @@ function emptyState() {
     lastConsolidateReport: null,
     lastConsolidateProposals: null,
     lastConsolidateError: null,
+    // 2.2.0 lane A：提案积压自动处理（consolidate.autoResolveProposals）的每日槽。
+    // 2.3.0 lane pipeline（W1-4）：独立日期槽，B1 已跑而 B1b 未跑时启动补跑。
+    lastAutoResolveDate: null,
+    lastAutoResolveAt: null,
+    lastAutoResolveResult: null,
+    lastAutoResolveError: null,
     lastForgetDate: null,
     lastForgetAt: null,
     lastForgetPending: null,
@@ -121,6 +174,11 @@ function emptyState() {
     lastMigrate200At: null,
     lastMigrate200Status: null,
     lastMigrate200Error: null,
+    // 2.3.0 W2.2 lane conflict：每日冲突扫描槽（conflict-scan 写入方，B6）。
+    lastConflictScanDate: null,
+    lastConflictScanAt: null,
+    lastConflictScanStatus: null,
+    lastConflictScanError: null,
     lastRunAt: null,
     lastRunDay: null,
     lastTrigger: null,
@@ -132,21 +190,24 @@ function normalizeState(raw) {
   const state = emptyState();
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return state;
   state.lastConsolidateDate = isDay(raw.lastConsolidateDate) ? raw.lastConsolidateDate : null;
+  state.lastAutoResolveDate = isDay(raw.lastAutoResolveDate) ? raw.lastAutoResolveDate : null;
   state.lastForgetDate = isDay(raw.lastForgetDate) ? raw.lastForgetDate : null;
   state.lastForgetSuggestionsDate = isDay(raw.lastForgetSuggestionsDate) ? raw.lastForgetSuggestionsDate : null;
   state.lastConclusionDistillDate = isDay(raw.lastConclusionDistillDate) ? raw.lastConclusionDistillDate : null;
   state.lastArchiveStateDate = isDay(raw.lastArchiveStateDate) ? raw.lastArchiveStateDate : null;
   state.lastMigrate200Date = isDay(raw.lastMigrate200Date) ? raw.lastMigrate200Date : null;
+  state.lastConflictScanDate = isDay(raw.lastConflictScanDate) ? raw.lastConflictScanDate : null;
   for (const key of [
     'lastConsolidateAt', 'lastConsolidateReport',
     'lastForgetAt', 'lastForgetPending', 'lastForgetSuggestionsAt',
     'lastConclusionDistillAt', 'lastArchiveStateAt', 'lastArchiveStateStatus',
-    'lastMigrate200At', 'lastMigrate200Status',
+    'lastMigrate200At', 'lastMigrate200Status', 'lastAutoResolveAt',
+    'lastConflictScanAt', 'lastConflictScanStatus',
     'lastRunAt', 'lastRunDay', 'lastTrigger',
   ]) {
     if (raw[key] == null || typeof raw[key] === 'string') state[key] = raw[key] ?? null;
   }
-  for (const key of ['lastConsolidateError', 'lastForgetError', 'lastForgetSuggestionsError', 'lastConclusionDistillError', 'lastArchiveStateError', 'lastMigrate200Error']) {
+  for (const key of ['lastConsolidateError', 'lastForgetError', 'lastForgetSuggestionsError', 'lastConclusionDistillError', 'lastArchiveStateError', 'lastMigrate200Error', 'lastAutoResolveError', 'lastConflictScanError']) {
     const value = raw[key];
     if (value == null) {
       state[key] = null;
@@ -174,6 +235,16 @@ function normalizeState(raw) {
       distilled: Number(raw.lastConclusionDistillResult.distilled) || 0,
       rejected: Number(raw.lastConclusionDistillResult.rejected) || 0,
       skipped: Number(raw.lastConclusionDistillResult.skipped) || 0,
+    }
+    : null;
+  state.lastAutoResolveResult = raw.lastAutoResolveResult
+    && typeof raw.lastAutoResolveResult === 'object'
+    && !Array.isArray(raw.lastAutoResolveResult)
+    ? {
+      accepted: Number(raw.lastAutoResolveResult.accepted) || 0,
+      rejected: Number(raw.lastAutoResolveResult.rejected) || 0,
+      reviewed: Number(raw.lastAutoResolveResult.reviewed) || 0,
+      pending: Number(raw.lastAutoResolveResult.pending) || 0,
     }
     : null;
   state.runs = Array.isArray(raw.runs)
@@ -365,12 +436,13 @@ export function renderForgetPending({ day, at = new Date(), result = {} } = {}) 
   lines.push(`# 遗忘提案待确认 · ${day}`, '');
   lines.push(
     '> 本文件由每日自动维护任务对 `memory_forget` 执行的 dry-run 生成：**没有移动、删除或改写任何卡片**。',
-    `> 真正执行仍需人工显式确认 \`confirm:"FORGET"\`；自动任务不会触发执行。`,
+    `> 真正执行仍需宿主用户审批（approval allowed-once）+ 人工显式确认 \`confirm:"FORGET"\`；自动任务不会触发执行。`,
     '',
   );
   lines.push(`- 生成时间：${isoStamp(at)}`);
   lines.push(`- 扫描卡片：${scanned}`);
   lines.push(`- 待确认提案：${proposals.length}（立碑 ${tombstones} / 降级 ${epochs}）`);
+  lines.push(`- 逾期（首见 >= 7 天仍未执行）：${Number.isFinite(result.pending?.overdue) ? result.pending.overdue : 0}`);
   lines.push(`- 核心记忆免疫：${immune.length}`);
   lines.push(`- 无 last_used 跳过：${undated.length}`);
   lines.push(`- 脚手架：${missing.length ? `缺 ${missing.join('/')}` : '齐全'}`);
@@ -392,12 +464,18 @@ export function renderForgetPending({ day, at = new Date(), result = {} } = {}) 
       if (item.epitaph && typeof item.epitaph === 'object') {
         lines.push('- 墓志铭：');
         lines.push(`  - 为什么关：${item.epitaph.reason ?? '—'}`);
-        lines.push(`  - 影响谁：${item.epitaph.affects ?? '—'}`);
+        // 2.3.1 C2b（R3-F08）：epitaph.affects 形如 `tags: a, b`；报告是派生
+        // 产物（REPORT_POLICY.tags=false），渲染边界统一脱敏，tombstones.md 不动。
+        lines.push(`  - 影响谁：${redactForgetReportText(item.epitaph.affects ?? '—')}`);
         lines.push(`  - 还有用吗：${item.epitaph.stillUseful ?? '—'}`);
       }
       lines.push('');
     });
   }
+
+  // 2.3.1 C2（R3-F08）：逾期升级段（N=7 天；state 与审计行由 forget.js 维护）。
+  const overdueLines = renderForgetPendingOverdue({ pending: result.pending });
+  if (overdueLines.length > 0) lines.push(...overdueLines);
 
   if (immune.length > 0) {
     lines.push('## 免疫（未列入提案）', '');
@@ -420,7 +498,8 @@ export function renderForgetPending({ day, at = new Date(), result = {} } = {}) 
   lines.push(
     '---',
     '',
-    '确认方式：人工核对本清单后，调用 `memory_forget` 并传 `confirm:"FORGET"`。',
+    '确认方式：人工核对本清单后，调用 `memory_forget` 并传 `confirm:"FORGET"`；2.3.1 起宿主会弹一次用户审批（allowed-once），无用户批准不会移动任何卡。',
+    '逾期口径：提案首见后第 7 天仍未执行即逾期（N=7，见 forget-pending.js）；逾期只升级提醒，自动维护永不执行。',
     '自动维护只产生本清单；没有卡被移动、删除或改写。',
     '',
   );
@@ -444,6 +523,8 @@ function runDailyMaintenanceSync({
   consolidate = memoryConsolidate,
   forget = memoryForget,
   forgetSuggestions = proposeForget,
+  // 2.3.0 W2.2：冲突扫描槽可注入（测试用假实现），默认走 conflict-scan.mjs 的真实实现。
+  conflictScan = runDailyConflictScan,
   lockHeld = false,
 } = {}) {
   let root;
@@ -465,7 +546,12 @@ function runDailyMaintenanceSync({
   const wantArchiveState = config.archiveState !== false;
   // 2.0.0 W3c（B7）：冷层迁移待办探针槽（migrate200:false 可关）；只探测、不迁移。
   const wantMigrate200 = config.migrate200 !== false;
-  if (!wantConsolidate && !wantForget && !wantSuggestions && !wantDrafts && !wantArchiveState && !wantMigrate200) {
+  // 2.3.0 W2.2 lane conflict：每日冲突候选扫描 + pending 对账槽（conflictScan:false 可关）。
+  const wantConflictScan = config.conflictScan !== false;
+  // 2.3.0 lane pipeline（W1-4）：B1b 有独立日期槽，B1 当天跑过而 B1b 没跑时启动补跑。
+  const autoCfg = autoResolveOptions(config);
+  const wantAutoResolve = wantConsolidate && autoCfg.enabled !== false;
+  if (!wantConsolidate && !wantForget && !wantSuggestions && !wantDrafts && !wantArchiveState && !wantMigrate200 && !wantConflictScan) {
     return { ok: true, ran: false, reason: 'disabled', day, trigger };
   }
 
@@ -475,11 +561,13 @@ function runDailyMaintenanceSync({
     day,
     trigger,
     consolidate: null,
+    autoResolve: null,
     forget: null,
     forgetSuggestions: null,
     conclusionDistill: null,
     archiveState: null,
     migrate200: null,
+    conflictScan: null,
     rotation: null,
     state: null,
     corruptState: false,
@@ -501,12 +589,14 @@ function runDailyMaintenanceSync({
   let state = read.state;
 
   let needConsolidate = wantConsolidate && state.lastConsolidateDate !== day;
+  let needAutoResolve = wantAutoResolve && state.lastAutoResolveDate !== day;
   let needForget = wantForget && state.lastForgetDate !== day;
   let needSuggestions = wantSuggestions && state.lastForgetSuggestionsDate !== day;
   let needDrafts = wantDrafts && state.lastConclusionDistillDate !== day;
   let needArchiveState = wantArchiveState && state.lastArchiveStateDate !== day;
   let needMigrate200 = wantMigrate200 && state.lastMigrate200Date !== day;
-  if (!needConsolidate && !needForget && !needSuggestions && !needDrafts && !needArchiveState && !needMigrate200) {
+  let needConflictScan = wantConflictScan && state.lastConflictScanDate !== day;
+  if (!needConsolidate && !needAutoResolve && !needForget && !needSuggestions && !needDrafts && !needArchiveState && !needMigrate200 && !needConflictScan) {
     return { ...summary, reason: 'already-ran-today', state };
   }
 
@@ -530,19 +620,23 @@ function runDailyMaintenanceSync({
     if (latest.corrupt) summary.corruptState = true;
     state = latest.state;
     needConsolidate = wantConsolidate && state.lastConsolidateDate !== day;
+    needAutoResolve = wantAutoResolve && state.lastAutoResolveDate !== day;
     needForget = wantForget && state.lastForgetDate !== day;
     needSuggestions = wantSuggestions && state.lastForgetSuggestionsDate !== day;
     needDrafts = wantDrafts && state.lastConclusionDistillDate !== day;
     needArchiveState = wantArchiveState && state.lastArchiveStateDate !== day;
     needMigrate200 = wantMigrate200 && state.lastMigrate200Date !== day;
-    if (!needConsolidate && !needForget && !needSuggestions && !needDrafts && !needArchiveState && !needMigrate200) {
+    needConflictScan = wantConflictScan && state.lastConflictScanDate !== day;
+    if (!needConsolidate && !needAutoResolve && !needForget && !needSuggestions && !needDrafts && !needArchiveState && !needMigrate200 && !needConflictScan) {
       return { ...summary, reason: 'already-ran-today', state };
     }
 
     // ---- B1: consolidate (report only) ------------------------------------
     if (needConsolidate) {
       try {
-        const result = consolidate({}, { memoryRoot: root, now: at });
+        // 2.3.0 lane pipeline：把 autoResolve 的 maxSpan/maxText 也交给提案生成侧，
+        // 让新提案在进积压前就按同一上限切单元（只切提案，不动 journal）。
+        const result = consolidate({}, { memoryRoot: root, now: at, autoResolve: { ...autoCfg } });
         const proposals = Array.isArray(result?.proposals) ? result.proposals.length : 0;
         summary.consolidate = {
           status: 'ran',
@@ -565,6 +659,58 @@ function runDailyMaintenanceSync({
       }
     }
 
+    // ---- B1b: 2.2.0 lane A — 提案积压自动处理 ----------------------------
+    // 「全量入库，取舍交给遗忘机制」：维护跑完 consolidate 后，把提案积压自动
+    // 消化一部分——只对完全重复/结构异常 reject、对干净无目标段 accept，其余
+    // 留人工。失败只记 autoResolve 错误，不影响 B2-B7，也不改 consolidate 状态。
+    //
+    // 2.3.0 lane pipeline（W1-4）：B1b 改为独立每日槽（lastAutoResolveDate）。
+    // 旧逻辑要求 `needConsolidate && consolidate.status==='ran'`，一旦当天 B1 先跑
+    // 成功而 B1b 失败/升级前没跑，当天就再也不会补跑。现在只要当日 B1b 槽未打勾
+    // 就补跑（先 B1 后 B1b，顺序不变）；失败不推进日期，下一次启动维护重试。
+    if (needAutoResolve) {
+      if (autoCfg.enabled !== false) {
+        try {
+          const auto = autoResolveProposals({
+            root,
+            now: at,
+            maxAccept: autoCfg.maxAccept,
+            maxAcceptNew: autoCfg.maxAcceptNew,
+            maxSpan: autoCfg.maxSpan,
+            maxText: autoCfg.maxText,
+          });
+          summary.autoResolve = {
+            status: auto.status,
+            accepted: auto.accepted,
+            rejected: auto.rejected,
+            reviewed: auto.reviewed,
+            pending: auto.pending,
+            mutations: auto.mutations,
+            lastConsolidated: auto.lastConsolidated ?? null,
+            pointerMoved: auto.pointerMoved === true,
+            stateWritten: auto.stateWritten === true,
+            reviewReasons: auto.reviewReasons ?? {},
+          };
+          state.lastAutoResolveDate = day;
+          state.lastAutoResolveAt = isoStamp(at);
+          state.lastAutoResolveResult = {
+            accepted: auto.accepted,
+            rejected: auto.rejected,
+            reviewed: auto.reviewed,
+            pending: auto.pending,
+          };
+          state.lastAutoResolveError = null;
+        } catch (error) {
+          summary.autoResolve = { status: 'failed', ...errorInfo(error) };
+          state.lastAutoResolveError = { ...errorInfo(error), at: isoStamp(at), day };
+          warnTo(
+            logger,
+            `[auto-maintenance] autoResolve 失败（${summary.autoResolve.code}）— ${summary.autoResolve.message}；提案保持原状，不推进日期，下次补跑`,
+          );
+        }
+      }
+    }
+
     // ---- B2: forget dry-run + pending list --------------------------------
     if (needForget) {
       try {
@@ -581,13 +727,35 @@ function runDailyMaintenanceSync({
         const content = renderForgetPending({ day, at, result });
         const write = writePendingReport(root, file, content, { now: at });
         const pending = Array.isArray(result.proposals) ? result.proposals.length : 0;
+        const overdue = Number.isFinite(result.pending?.overdue) ? result.pending.overdue : 0;
         summary.forget = {
           status: 'ran',
           pending,
           pendingRel: relativePath(root, file),
+          overdue,
+          overdueDays: Number.isFinite(result.pending?.overdueDays) ? result.pending.overdueDays : null,
+          escalated: result.pending?.escalated === true,
           immune: Array.isArray(result.immune) ? result.immune.length : 0,
           undated: Array.isArray(result.undated) ? result.undated.length : 0,
           sha256: write.sha256,
+          // 2.3.1 C2b：报告落盘前做一次隐私扫描（tags/绝对路径/UUID），结果进摘要。
+          privacy: scanReportPrivacy(content, { root }).ok,
+        };
+        // 2.3.0 W2.3 lane forget：在 B2 之后产出「衰减/遗忘待办」报告（只读；执行仍只走人工 memory_forget confirm）。
+        const forgetDecay = runForgetDecayScheduler({
+          root,
+          config,
+          now: at,
+          day,
+          forgetResult: result,
+        });
+        summary.forgetDecay = {
+          status: 'ran',
+          decayProposals: forgetDecay.decay.proposals.length,
+          forgetProposals: forgetDecay.forget.proposals.length,
+          report: forgetDecay.report.rel,
+          sha256: forgetDecay.report.sha256,
+          privacy: forgetDecay.report.privacy.ok,
         };
         state.lastForgetDate = day;
         state.lastForgetAt = isoStamp(at);
@@ -683,6 +851,14 @@ function runDailyMaintenanceSync({
     if (config.journalRotate !== false) {
       try {
         summary.rotation = rotateJournals({ memoryRoot: root, now: at, config });
+        // 2.3.0 lane pipeline：拆分失败/无日期行不再静默 no-op —— report.ok=false 时
+        // 明确告警（原因进 report.errors，维护摘要与 run 历史都留痕）。
+        if (summary.rotation && summary.rotation.ok === false) {
+          warnTo(
+            logger,
+            `[auto-maintenance] journal 轮转有告警：${summary.rotation.errors?.map((item) => `${item.name ?? '?'}:${item.code ?? item.reason ?? '?'}`).join(', ') || 'unknown'} — 原文件未动`,
+          );
+        }
       } catch (error) {
         summary.rotation = { ok: false, ...errorInfo(error) };
         warnTo(
@@ -774,8 +950,49 @@ function runDailyMaintenanceSync({
       }
     }
 
+    // ---- B6（2.3.0 W2.2 lane conflict）：每日冲突扫描 + 再巩固对账 ------------------
+    // 候选检测（runConflictCandidateJob 按天幂等，落 .longlive/conflicts/candidates.jsonl 的 pending）
+    // + pending 对账归档（端点消失 / 已有 conflicts_with 边 / 端点已 superseded → archived）。
+    // 只读卡、只 append 账本，不删卡、不合并卡；失败只告警、不推进日期，下次补跑重试。
+    if (needConflictScan) {
+      try {
+        const result = conflictScan({ memoryRoot: root, config, now: at, logger });
+        if (result && result.ok === true) {
+          summary.conflictScan = {
+            status: 'ran',
+            created: result.steps?.candidates?.created ?? 0,
+            archived: result.steps?.candidates?.archived ?? 0,
+            pending: result.steps?.candidates?.pending ?? null,
+            reconcileArchived: result.steps?.reconcile?.archived ?? 0,
+            candidatesStatus: result.steps?.candidates?.status ?? null,
+            reconcileStatus: result.steps?.reconcile?.status ?? null,
+          };
+          state.lastConflictScanDate = day;
+          state.lastConflictScanAt = isoStamp(at);
+          state.lastConflictScanStatus = result.steps?.candidates?.status ?? 'ran';
+          state.lastConflictScanError = null;
+        } else {
+          const code = String(result?.code ?? result?.steps?.candidates?.code ?? result?.steps?.reconcile?.code ?? 'E_HG_CONFLICT_SCAN_FAILED');
+          const info = { code, message: `conflict-scan 未完成（${code}）`, at: isoStamp(at), day };
+          summary.conflictScan = { status: 'failed', ...info, steps: result?.steps ?? null };
+          state.lastConflictScanError = info;
+          warnTo(
+            logger,
+            `[auto-maintenance] conflict-scan 未成功（${code}）— 不推进日期，下次补跑重试；不影响对话`,
+          );
+        }
+      } catch (error) {
+        summary.conflictScan = { status: 'failed', ...errorInfo(error) };
+        state.lastConflictScanError = { ...errorInfo(error), at: isoStamp(at), day };
+        warnTo(
+          logger,
+          `[auto-maintenance] conflict-scan 失败（${summary.conflictScan.code}）— 已跳过，不影响对话`,
+        );
+      }
+    }
+
     // ---- state -------------------------------------------------------------
-    if (!summary.consolidate && !summary.forget && !summary.conclusionDistill && !summary.archiveState && !summary.migrate200 && !summary.rotation) {
+    if (!summary.consolidate && !summary.autoResolve && !summary.forget && !summary.conclusionDistill && !summary.archiveState && !summary.migrate200 && !summary.conflictScan && !summary.rotation) {
       return { ...summary, reason: 'nothing-to-do', state };
     }
     summary.ran = true;
@@ -799,12 +1016,41 @@ function runDailyMaintenanceSync({
         ...(summary.conclusionDistill?.status === 'failed' ? { conclusionDistillError: summary.conclusionDistill.code } : {}),
         archiveState: summary.archiveState?.status ?? 'skipped',
         migrate200: summary.migrate200?.status ?? 'skipped',
+        conflictScan: summary.conflictScan?.status ?? 'skipped',
+        ...(summary.conflictScan?.status === 'ran'
+          ? {
+            conflictCandidates: summary.conflictScan.created ?? 0,
+            conflictReconcileArchived: summary.conflictScan.reconcileArchived ?? 0,
+          }
+          : {}),
+        ...(summary.conflictScan?.status === 'failed' ? { conflictScanError: summary.conflictScan.code } : {}),
         ...(summary.archiveState?.probeStatus ? { archiveStateStatus: summary.archiveState.probeStatus } : {}),
         ...(summary.archiveState?.status === 'failed' ? { archiveStateError: summary.archiveState.code } : {}),
         ...(summary.migrate200?.state ? { migrate200State: summary.migrate200.state } : {}),
         ...(summary.rotation ? { rotationArchived: summary.rotation.archived ?? 0 } : {}),
+        autoResolve: summary.autoResolve?.status ?? 'skipped',
+        ...(summary.autoResolve && summary.autoResolve.status !== 'failed'
+          ? {
+            autoAccepted: summary.autoResolve.accepted ?? 0,
+            autoRejected: summary.autoResolve.rejected ?? 0,
+            autoPending: summary.autoResolve.pending ?? 0,
+          }
+          : {}),
+        ...(summary.autoResolve?.status === 'failed' ? { autoResolveError: summary.autoResolve.code } : {}),
       },
     ].slice(-RUN_HISTORY_LIMIT);
+
+    // 2.2.0 lane A: backlog sidecar (<1KB) so recall/status never parse the
+    // 300KB+ memory-state.json just to show "how much is pending".
+    try {
+      summary.backlog = writeBacklogSidecar(root, { now: at, day });
+    } catch (error) {
+      summary.backlog = { status: 'failed', ...errorInfo(error) };
+      warnTo(
+        logger,
+        `[auto-maintenance] backlog sidecar 写入失败（${summary.backlog.code}）— 不影响维护结果`,
+      );
+    }
 
     try {
       const written = writeScheduleState(root, state, { now: at });
@@ -991,13 +1237,32 @@ export const JOURNAL_MANIFEST_REL = '.longlive/archive/journal/manifest.jsonl';
 export const JOURNAL_ROTATE_DEFAULTS = Object.freeze({ afterDays: 30, maxBytes: 2 * 1024 * 1024 });
 const MONTH_JOURNAL_RE = /^(\d{4})-(\d{2})\.md$/;
 const DAY_JOURNAL_RE = /^(\d{4}-\d{2}-\d{2})\.md$/;
+// 2.3.0 lane pipeline（W1-3）：真实 journal 的行首不是裸日期：
+//   `# 2026-11-21` / `## 2026-11-02 · 标题` / `- 18:30 · 轮次…`
+// 旧识别只认「行首恰为 YYYY-MM-DD」，所以月文件永远 groups.size===0 → 静默 no-op。
+const JOURNAL_DAY_HEADING_RE = /^\s{0,3}#{1,6}\s*(\d{4}-\d{2}-\d{2})(?![\d-])/;
+const JOURNAL_DAY_BARE_RE = /^(\d{4}-\d{2}-\d{2})(?![\d-])/;
+const JOURNAL_TIME_BULLET_RE = /^\s*[-*]\s*\d{1,2}:\d{2}\b/;
+
+/** 从一行认出所属日期（heading 或裸日期行）；认不出返回 null。 */
+function journalDayOfLine(line) {
+  const heading = JOURNAL_DAY_HEADING_RE.exec(line);
+  if (heading) return heading[1];
+  const bare = JOURNAL_DAY_BARE_RE.exec(line);
+  if (bare) return bare[1];
+  return null;
+}
 
 function sha256Bytes(bytes) {
   return crypto.createHash('sha256').update(bytes).digest('hex');
 }
 
 function gzipTo(archiveDir, rel, bytes, now) {
-  ensureDir(archiveDir, archiveDir);
+  // archiveDir may not exist yet on the first rotation (2.3.0 lane pipeline):
+  // ensureDir(archiveDir, archiveDir) would fail realpathSync on a missing root,
+  // so create the absolute archive directory directly; callers already proved it
+  // lives inside the memory root.
+  fs.mkdirSync(archiveDir, { recursive: true });
   const gzRel = `${rel}.gz`;
   const gzAbs = path.join(archiveDir, gzRel);
   const gz = zlib.gzipSync(bytes, { level: 9 });
@@ -1013,9 +1278,12 @@ function appendRotationManifest(root, row) {
 }
 
 /**
- * 月文件 → 日文件：只按「行首 YYYY-MM-DD」分组，无日期前缀的行跟随上一组
- * （开头无日期的行归入第一组）；原月文件压缩归档，不删除内容。
- * 日文件已存在时追加（同一日两条流水不互相覆盖）。
+ * 月文件 → 日文件：按真实行首分组——`## YYYY-MM-DD · 标题` / `# YYYY-MM-DD` /
+ * 裸日期 `YYYY-MM-DD` 开头都算当天入口；`- HH:MM · 轮次…` 这类只有时间的流水行
+ * 跟随最近的日期段（2026-11/12 真实 journal 就是这两种行首）。
+ * 开头无日期的行（frontmatter、`# 2026 年…` 旧标题）留给归档，不硬塞进某一天；
+ * 如果一个日期都认不出来，返回 ok:false + 计数，由 rotateJournals/maintenance 告警，
+ * 不再静默 no-op。
  */
 function splitMonthJournal(root, name, now, dryRun) {
   const journalDir = resolveInside(root, JOURNAL_DIR_REL);
@@ -1024,14 +1292,26 @@ function splitMonthJournal(root, name, now, dryRun) {
   const lines = text.split('\n');
   const groups = new Map();
   let current = null;
+  let undated = 0;
+  let timeOnlyWithoutDay = 0;
   for (const line of lines) {
-    const hit = /^(\d{4}-\d{2}-\d{2})/.exec(line);
-    if (hit) current = hit[1];
-    if (current === null) continue; // 头部无日期：留给归档，不硬塞进某一天
+    const hit = journalDayOfLine(line);
+    if (hit) {
+      current = hit;
+    } else if (current === null) {
+      // 头部无日期的行：归档时原样保留，不属于任何一天。
+      if (line.trim() !== '') {
+        undated += 1;
+        if (JOURNAL_TIME_BULLET_RE.test(line)) timeOnlyWithoutDay += 1;
+      }
+      continue;
+    }
     if (!groups.has(current)) groups.set(current, []);
     groups.get(current).push(line);
   }
-  if (groups.size === 0) return { name, ok: false, reason: 'no-dated-lines' };
+  if (groups.size === 0) {
+    return { name, ok: false, reason: 'no-dated-lines', lines: lines.length, undated, timeOnlyWithoutDay };
+  }
   const written = [];
   if (!dryRun) {
     for (const [day, groupLines] of groups) {
@@ -1079,6 +1359,17 @@ export function rotateJournals({ memoryRoot, now = new Date(), config = {}, dryR
     try {
       const result = splitMonthJournal(root, name, at, dryRun);
       if (result.ok) report.split.push(result);
+      else {
+        // 2.3.0 lane pipeline：认不出日期不是「无事发生」，必须进 errors 让上游可见。
+        report.errors.push({
+          name,
+          code: 'W_MONTH_SPLIT_NO_DATED_LINES',
+          reason: result.reason ?? 'no-dated-lines',
+          lines: result.lines ?? null,
+          undated: result.undated ?? null,
+          timeOnlyWithoutDay: result.timeOnlyWithoutDay ?? null,
+        });
+      }
     } catch (error) {
       report.errors.push({ name, code: String(error?.code ?? error?.message ?? error) });
     }

@@ -9,6 +9,9 @@
 //   - 权限：HTTP/工具/CLI 同一 `actionGate()`（能力令牌 + actor 绑定 + subagent 403）；
 //   - 完整性：每次动作前跑 `integrity.checkBeforeAction()`，失败 401 `E_PANEL_INTEGRITY`；
 //   - evidence 私有写：`.longlive/evidence/latest.json`，仅宿主签名可写；
+//   - 审计面（2.3.1 A11）：动作面写入的审计行显式标 `actor:'panel'`（actorId 前缀
+//     `panel:`，随 8 个签名字段一起 HMAC）；面板是 HTTP 面、没有 session/turn，所以
+//     这些行不进入 round-first 回执判定（详见 docs/PANEL-INTEGRATION.md §9）；
 //   - 面板未装/无有效令牌 → 动作队列 `paused`，禁止自动 apply（R12）。
 //
 // 所有落盘都在宿主私有目录 `<memoryRoot>/.longlive/` 下，绝不写 profile/第三方目录。
@@ -64,6 +67,13 @@ export const IDEMPOTENCY_MAX = 1000;
 export const REVIEW_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
 export const ACTIONS_SCHEMA = 'actions/v1';
 export const REVIEW_SCHEMA = 'review/v1';
+
+/**
+ * A11 (2.3.1): the audit surface of panel actions. The panel is an HTTP surface
+ * without host session/turn, so its rows are explicitly marked instead of
+ * pretending they are round-first receipts.
+ */
+const PANEL_AUDIT_ACTOR = 'panel';
 
 /** Actions that may not be undone (§12.7-G7). */
 const NOT_UNDOABLE = new Set(['restore', 'undo', 'annotate', 'dry-run', 'distill.rollback', 'review.reopen']);
@@ -499,7 +509,14 @@ export function createActionService(options = {}) {
 
   function appendAudit(action, target, before, after) {
     return audit.append({
-      actorId: hashActorId('host'),
+      // A11: mark the panel HTTP surface explicitly (`actor`) and bind the same
+      // marker into the signed actorId prefix (`panel:<8hex>`). What is
+      // HMAC-protected is the marker's binding (the actorId prefix); `actor`
+      // itself is a legacy-compatible explicit tag that verify() enforces —
+      // flipping it or deleting it from a `panel:` row is E_AUDIT_BROKEN.
+      // These rows are never round-first receipts.
+      actor: PANEL_AUDIT_ACTOR,
+      actorId: hashActorId('host', PANEL_AUDIT_ACTOR),
       action,
       target: auditTarget(target),
       beforeHash: hashOf(before),

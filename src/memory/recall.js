@@ -10,7 +10,7 @@
 // "never decay or merge", not "hidden".
 
 import { memoryError, memoryRootFromConfig } from './paths.js';
-import { scanCards } from './index.js';
+import { scanCards, RECALL_SCAN_DIRS } from './index.js';
 import { readVerifiedCardAnchors } from './card-anchors.js';
 import { searchEventsReadOnly } from './event-index.js';
 import { isHistoricalQuery, readLifecycle } from './lifecycle.js';
@@ -24,6 +24,9 @@ export const RECALL_STATUSES = Object.freeze(['active', 'locked', 'archived', 'a
 // SPEC-1.8.11 D9：historical 卡在工具层同样要沉层（与 pre-step 注入的 lifecycleRank 一致），
 // 但工具层不改条数/过滤：只按权重改分数，同一 lifecycle 内原有分数序不变。
 export const HISTORICAL_SCORE_WEIGHT = 0.3;
+// 程序卡（procedures/）在召回面给固定加成：动作类 query（发布/安装/回滚/删除…）
+// 必中 procedure 卡；固定系数，不引入概率/阈值判据（工作区 AGENTS.md 第 21 条）。
+export const PROCEDURE_SCORE_WEIGHT = 1.15;
 
 const CJK_RUN = /[\u3400-\u9fff]+/g;
 const ASCII_WORD = /[a-z0-9_]{2,}/g;
@@ -189,7 +192,8 @@ export function memoryRecall(args, config = {}) {
   // 显式历史查询（以前/旧版/被取代…）不降权；普通查询把 historical 卡乘权重沉下去。
   const historyQuery = isHistoricalQuery(query);
 
-  const scanned = scanCards(root);
+  // 召回面扫 topics + journal + procedures（程序卡）；索引面 memoryIndex 仍不含 procedures。
+  const scanned = scanCards(root, { dirs: RECALL_SCAN_DIRS });
   const sidecar = readVerifiedCardAnchors({ memoryRoot: root }).links;
   const includeAuto = args?.includeAuto === true || args?.archive === true;
   const results = [];
@@ -202,8 +206,10 @@ export function memoryRecall(args, config = {}) {
     const { score, hits } = scoreCard(query, card);
     if (score <= 0 || hits.length === 0) continue;
     const lifecycle = readLifecycle(card);
-    // historical 只在非历史查询里降权；canonical/普通卡不变（权重 1）。
-    const weight = lifecycle === 'historical' && !historyQuery ? HISTORICAL_SCORE_WEIGHT : 1;
+    // historical 只在非历史查询里降权；程序卡给固定加成；canonical/普通卡权重 1。
+    const lifecycleWeight = lifecycle === 'historical' && !historyQuery ? HISTORICAL_SCORE_WEIGHT : 1;
+    const procedureWeight = card.procedure === true ? PROCEDURE_SCORE_WEIGHT : 1;
+    const weight = lifecycleWeight * procedureWeight;
     const weightedScore = weight === 1 ? score : Math.round(score * weight * 100) / 100;
     const link = sidecar.get(card.rel);
     results.push({

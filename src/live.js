@@ -1601,3 +1601,79 @@ function readPrior(file, sessionId) {
     ? { record: decoded.record, reason: null }
     : { record: null, reason: decoded.reason };
 }
+
+// ------------------------------------------------------- multi-instance guard
+//
+// 2.3.1 C4（红队 R3-F18）：同一个 memoryRoot 可能被多个实例同时使用（两个 DSH
+// 会话 / 宿主进程，或被手工脚本打开）。此时 `.longlive/live` 活体表里会出现
+// 多条 running/idle/waiting/blocked 行——说明"我不是唯一写者"。这种状态下
+// round-first（首轮预算/首轮门）继续 enforce 会按错误前提压第一轮的工作帧，
+// 因此启动检测建议降为 shadow 并把发现披露出来（调用方决定是否采纳；本模块
+// 只做只读检测，不写 live 表、不注册任何钩子）。
+//
+// 判定口径（与 session_live_list 完全一致，不另立第二套）：
+//   * 扫描 `<root>/.longlive/live`（liveList，隐藏 dead 行）；
+//   * 排除 args.sessionId / config.sessionId 指向的自身行；
+//   * othersAlive = 其它行里 effectiveState ∈ {running, idle, waiting, blocked}
+//     的行（stale 表示心跳老于 2×ttl，不再算"正在跑"，但仍列在 others）。
+
+export const MULTI_INSTANCE_SCHEMA = 'live-multi-instance/v1';
+
+function instanceSummary(entry) {
+  return {
+    sessionId: entry.sessionId ?? null,
+    effectiveState: entry.effectiveState ?? null,
+    host: entry.host ?? null,
+    sameHost: entry.sameHost === true,
+    pid: Number.isInteger(entry.pid) ? entry.pid : null,
+    alive: entry.pidAlive === true,
+    pidAlive: entry.pidAlive === true ? true : (entry.pidAlive === false ? false : null),
+    heartbeatAt: entry.heartbeatAt ?? null,
+    heartbeatAgeMs: Number.isFinite(entry.heartbeatAgeMs) ? entry.heartbeatAgeMs : null,
+    goal: typeof entry.goal === 'string' ? entry.goal : '',
+  };
+}
+
+/**
+ * Startup check: are there other live instances on this memoryRoot?
+ * Returns a disclosure + a round-first recommendation; never mutates anything.
+ */
+export function detectMultiInstance(args = {}, config = {}) {
+  assertEntry('detect_multi_instance', args, config);
+  const root = memoryRootFromConfig(config);
+  const now = nowMs(config);
+  const listed = liveList({ includeDead: false }, { memoryRoot: root, now });
+  const entries = Array.isArray(listed.entries) ? listed.entries : [];
+  const selfRaw = typeof args.sessionId === 'string' && args.sessionId.trim() !== ''
+    ? args.sessionId
+    : (typeof config.sessionId === 'string' && config.sessionId.trim() !== '' ? config.sessionId : null);
+  const selfSessionId = selfRaw === null ? null : normalizeSessionId(selfRaw);
+  const others = entries.filter((entry) => selfSessionId === null || entry.sessionId !== selfSessionId);
+  const aliveStates = new Set(['running', 'idle', 'waiting', 'blocked']);
+  const alive = others.filter((entry) => aliveStates.has(entry.effectiveState));
+  const othersAlive = alive.length > 0;
+  const aliveIds = alive.map((entry) => entry.sessionId);
+  return {
+    ok: true,
+    schema: MULTI_INSTANCE_SCHEMA,
+    root,
+    dir: listed.dir,
+    checkedAt: isoTime(now),
+    selfSessionId,
+    scanned: entries.length,
+    others: others.map(instanceSummary),
+    othersAlive,
+    aliveCount: alive.length,
+    aliveSessionIds: aliveIds,
+    recommendation: othersAlive
+      ? Object.freeze({ roundFirstMode: 'shadow', reason: 'multi-instance-live' })
+      : null,
+    disclosure: othersAlive
+      ? `检测到 ${alive.length} 个同 memoryRoot 的其它实例仍活着（${aliveIds.join(', ')}）：`
+        + 'round-first 建议降为 shadow（启动并发时首轮帧不可靠），避免按错误前提压预算'
+      : null,
+    message: othersAlive
+      ? `多实例：${alive.length}/${others.length} 个其它实例活着；round-first 建议 shadow`
+      : '单实例：未检测到同 memoryRoot 的其它活体实例',
+  };
+}

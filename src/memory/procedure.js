@@ -648,8 +648,13 @@ function saveProcedure(root, args, { now, today, sessionId = null, turn = null }
     key: null,
   });
   const extras = stampExtras({}, { sessionId: sessionId ?? MANUAL_SESSION, turn, at: now });
-  if (conflicts.length > 0) {
-    extras.conflict = `[${conflicts.map((row) => row.rel).join(', ')}]`;
+  // 2.3.1 B1：与 writeCard 对齐（cards.js:378-384）——新卡正面记 conflict + supersedes，
+  // 旧卡反面记 conflict_with + superseded_by。2.3.0 只写了 conflict，旧卡没有「被取代」
+  // 标记，冲突永远收敛不了（CHANGELOG 已知限制）。
+  const conflictRels = conflicts.map((row) => row.rel);
+  if (conflictRels.length > 0) {
+    extras.conflict = `[${conflictRels.join(', ')}]`;
+    extras.supersedes = `[${conflictRels.join(', ')}]`;
   }
 
   const card = {
@@ -671,7 +676,9 @@ function saveProcedure(root, args, { now, today, sessionId = null, turn = null }
   const marked = [];
   try {
     for (const conflict of conflicts) {
-      marked.push(appendConflictWith(root, conflict.rel, card.rel, { now }));
+      // 2.3.1 B1：传 supersededBy，旧程序卡才会写 superseded_by（被新卡取代的再巩固标记），
+      // 2.3.0 只写 conflict_with，导致冲突永远停在「有冲突、无结论」。
+      marked.push(appendConflictWith(root, conflict.rel, card.rel, { now, supersededBy: card.rel }));
     }
   } catch (error) {
     for (const row of marked.reverse()) {

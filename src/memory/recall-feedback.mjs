@@ -4,9 +4,10 @@
 //   - up  salience +0.5（clamp 0..5，只升）；down strength −0.5（clamp 0..9），salience 一列不动；
 //   - down 还要更新 last_used；每轮 ≤2 条、可按 entryId 回滚；反馈账本 feedback.jsonl
 //     （≤2,000 行 / 180d）；失败路径写 gate-log 事件 `hg.d20.fail`。
-//   - 工具入口 memory_feedback 的接线（tools.js）属 W7、本批不改（Q5 选 B）；工具入口当前
-//     不向模块传 config，因此无 memoryRoot 时按「未接线」抛 E_HG_RECALL_FEEDBACK_UNIMPLEMENTED，
-//     保持 fail-closed 与 tools_contract C19b 口径。
+//   - 2.3.0（W2.1 D20 接线）：tools.js 的 memory_feedback 入口已接上本模块（up/down/rollback/
+//     status 全部落盘 + 审计 + 回滚）；memory_recall 成功返回后由 tools.js 调 recordRecallUsage
+//     写 used 标记，下一轮召回用 applyFeedbackRanking 按有效 salience/strength 微调排序。
+//     无 memoryRoot 时仍 fail-closed（E_HG_D20_NO_ROOT），不伪造成功。
 //
 // fail-closed：任一判定/写卡失败都不静默成功；未落盘前不得改卡。
 
@@ -50,6 +51,14 @@ export const GATE_EVENT = 'hg.d20.fail';
 export const FEEDBACK_SCHEMA = 'hardgate-feedback/v1';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** 宿主没给 turn 时的「轮」回退粒度（10 分钟）：只用于每轮 ≤2 的额度计数，不改变账本语义。 */
+export const ROUND_FALLBACK_MS = 10 * 60 * 1000;
+
+function roundKeyOf(input, atMs) {
+  if (Number.isInteger(input?.turn) && input.turn >= 0) return input.turn;
+  const ms = Number.isFinite(Number(atMs)) ? Number(atMs) : Date.now();
+  return Math.floor(ms / ROUND_FALLBACK_MS);
+}
 
 function failWithGate(root, code, message) {
   try {
@@ -109,12 +118,35 @@ function clamp(value, min, max) {
 
 function resolveRoot(input, config) {
   // 只认显式 memoryRoot（input）或显式配置（config.memoryRoot），不落「隐式默认记忆根」：
-  // tools.js:3095 的 memory_feedback 入口不传 config（Q5 选 B，接线留批 E/H），必须按
-  // 「未接线」fail-closed 抛 E_HG_RECALL_FEEDBACK_UNIMPLEMENTED（test C19b 口径）。
+  // 工具入口（tools.js）接线后由入口把 memRoot(config) 解析结果显式传入；没有根时
+  // fail-closed 抛 E_HG_D20_NO_ROOT，不伪造成功、不写任何文件。
   const direct = typeof input?.memoryRoot === 'string' ? input.memoryRoot.trim() : '';
   if (direct !== '') return direct;
   const fromConfig = typeof config?.memoryRoot === 'string' ? config.memoryRoot.trim() : '';
   return fromConfig;
+}
+
+/** 成功反馈的审计行（gate-log）：只留 entryId + 卡 sha，不写原始 card 路径 / reason 文本。 */
+function auditFeedback(root, { sessionId, turn, action, row, extra = [] } = {}) {
+  try {
+    appendGateLog(root, {
+      sessionId: typeof sessionId === 'string' && sessionId !== '' ? sessionId : null,
+      turn: Number.isInteger(turn) ? turn : 0,
+      gate: 'd20',
+      decision: 'ok',
+      reason: `feedback-${action}`,
+      evidence: [
+        `entryId=${row?.entryId ?? 'none'}`,
+        `cardSha=${sha1Short(row?.card ?? '')}`,
+        `field=${row?.field ?? 'none'}`,
+        `before=${JSON.stringify(row?.before ?? null)}`,
+        `after=${JSON.stringify(row?.after ?? null)}`,
+        ...extra,
+      ],
+    });
+  } catch {
+    /* 审计写失败不推翻已经落盘的反馈账本：状态以 feedback.jsonl 为准 */
+  }
 }
 
 function readLedger(root) {
@@ -220,7 +252,8 @@ function tryEffective(root, rows, rel) {
 function perRoundRows(rows, sessionId, turn) {
   const sid = sessionId ?? null;
   const tn = Number.isInteger(turn) ? turn : 0;
-  return rows.filter((row) => row.sessionId === sid && row.turn === tn && row.action !== 'rollback').length;
+  // 只数 up/down；rollback / used 审计行不占每轮额度。
+  return rows.filter((row) => row.sessionId === sid && row.turn === tn && (row.action === 'up' || row.action === 'down')).length;
 }
 
 function appendRow(root, rows, row, atMs) {
@@ -273,13 +306,8 @@ export function memoryFeedback(input = {}, config = {}) {
   }
   const root = resolveRoot(input, config ?? {});
   if (root === '') {
-    // 工具入口（tools.js）尚未接线传 config：如实按「未接线」fail-closed，不伪造成功。
-    const error = new Error(`${UNIMPLEMENTED_CODE}: memoryFeedback requires memoryRoot (tool entry not wired until W7)`);
-    error.code = UNIMPLEMENTED_CODE;
-    error.status = 'UNSET';
-    error.implemented = false;
-    error.gate = GATE_EVENT;
-    throw error;
+    // 工具入口已接线（2.3.0）：没有根仍然 fail-closed，不伪造成功、不写任何文件。
+    failWithGate('', 'E_HG_D20_NO_ROOT', 'memoryFeedback requires memoryRoot (input.memoryRoot or config.memoryRoot)');
   }
   const action = input.action === undefined ? 'up' : String(input.action);
   try {
@@ -290,8 +318,16 @@ export function memoryFeedback(input = {}, config = {}) {
         ok: true,
         status: 'ok',
         implemented: true,
+        schema: FEEDBACK_SCHEMA,
         rows: rows.length,
         corrupt: corrupt.length,
+        usedRows: rows.filter((row) => row.action === 'used').length,
+        feedbackRows: rows.filter((row) => row.action === 'up' || row.action === 'down').length,
+        rollbackRows: rows.filter((row) => row.action === 'rollback').length,
+        perRound: perRoundRows(rows, input.sessionId, roundKeyOf(input, Date.now())),
+        maxPerRound: MAX_PER_ROUND,
+        maxRows: MAX_ROWS,
+        retentionDays: RETENTION_DAYS,
         lastAt: last?.at ?? null,
         file: ledgerPath(root),
       };
@@ -299,6 +335,8 @@ export function memoryFeedback(input = {}, config = {}) {
     const cardRel = input.card ?? input.cardPath;
     const atMs = nowMsOf(input.now);
     const { rows } = readLedger(root);
+    // 宿主没给 turn 时用 10 分钟桶充当「本轮」，避免每轮额度在 session 生命周期内耗尽。
+    const roundInput = { ...input, turn: roundKeyOf(input, atMs) };
 
     if (action === 'rollback') {
       const entryId = typeof input.entryId === 'string' ? input.entryId : '';
@@ -329,17 +367,21 @@ export function memoryFeedback(input = {}, config = {}) {
         delta: round(-delta),
         reason: typeof input.reason === 'string' ? input.reason : 'rollback',
         sessionId: typeof input.sessionId === 'string' ? input.sessionId : null,
-        turn: Number.isInteger(input.turn) ? input.turn : 0,
+        turn: roundInput.turn,
         at: isoOf(atMs),
         day: dayString(atMs),
       };
       const kept = appendRow(root, rows, row, atMs);
+      auditFeedback(root, {
+        sessionId: row.sessionId, turn: row.turn, action, row,
+        extra: [`rollbackOf=${entryId}`],
+      });
       return { ok: true, action, field, before: row.before, after: row.after, entryId: row.entryId, rollbackOf: entryId, perRound: perRoundRows(kept, row.sessionId, row.turn), total: kept.length };
     }
 
     if (action !== 'up' && action !== 'down') failWithGate(root, 'E_HG_D20_ACTION', `unknown feedback action: ${action}`);
-    const perRound = perRoundRows(rows, input.sessionId, input.turn);
-    if (perRound >= MAX_PER_ROUND) failWithGate(root, 'E_HG_D20_PER_ROUND', `per-round feedback limit ${MAX_PER_ROUND} reached (session=${input.sessionId ?? ''}, turn=${input.turn ?? 0})`);
+    const perRound = perRoundRows(rows, roundInput.sessionId, roundInput.turn);
+    if (perRound >= MAX_PER_ROUND) failWithGate(root, 'E_HG_D20_PER_ROUND', `per-round feedback limit ${MAX_PER_ROUND} reached (session=${roundInput.sessionId ?? ''}, turn=${roundInput.turn})`);
     const card = readCard(root, cardRel);
     const field = action === 'up' ? 'salience' : 'strength';
     const eff = effectiveValues(rows, card);
@@ -349,8 +391,12 @@ export function memoryFeedback(input = {}, config = {}) {
     else after = clamp(round(before + SALIENCE_DOWN, 2), STRENGTH_MIN, STRENGTH_MAX);
     // 卡面不写半分值：仅 down 按 Q4 更新 last_used（合法日期列），salience/strength 保持整数。
     if (action === 'down') writeCard(root, card, { last_used: dayString(atMs) });
-    const row = buildRow(root, input, card, action, field, before, after, atMs);
+    const row = buildRow(root, roundInput, card, action, field, before, after, atMs);
     const kept = appendRow(root, rows, row, atMs);
+    auditFeedback(root, {
+      sessionId: row.sessionId, turn: row.turn, action, row,
+      extra: [`reasonSha=${sha1Short(row.reason)}`],
+    });
     return {
       ok: true,
       action,
@@ -403,4 +449,100 @@ export function readFeedback(input = {}, config = {}) {
  */
 export function rollbackFeedback(input = {}, config = {}) {
   return memoryFeedback({ ...input, action: 'rollback' }, config);
+}
+
+/* ------------------------------------------------------------------ *
+ * W2.1：召回 used 标记 + 下一轮召回排序反映反馈
+ * ------------------------------------------------------------------ */
+
+/** 排序微调权重：有效 salience/strength 相对默认基线 3 的偏移（确定性、可复现，无概率）。 */
+export const FEEDBACK_SCORE_WEIGHTS = Object.freeze({ salience: 0.02, strength: 0.01, baseline: 3 });
+
+function boostOf(view) {
+  if (view === null || view === undefined) return 0;
+  const salience = Number(view.salience);
+  const strength = Number(view.strength);
+  if (!Number.isFinite(salience) || !Number.isFinite(strength)) return 0;
+  return round((salience - FEEDBACK_SCORE_WEIGHTS.baseline) * FEEDBACK_SCORE_WEIGHTS.salience
+    + (strength - FEEDBACK_SCORE_WEIGHTS.baseline) * FEEDBACK_SCORE_WEIGHTS.strength, 4);
+}
+
+/**
+ * recordRecallUsage：memory_recall 成功返回后写 used 标记（每个返回的卡一行）。
+ * - 只记 card / queryChars / queryKinds / sessionId / turn / at；不记 query 原文（隐私）。
+ * - best-effort：调用方负责 try/catch，账本读/写失败不得影响召回结果。
+ */
+export function recordRecallUsage(input = {}, config = {}) {
+  const root = resolveRoot(input, config);
+  if (root === '') return { ok: false, code: 'E_HG_D20_NO_ROOT', used: 0 };
+  const cards = Array.isArray(input.cards)
+    ? [...new Set(input.cards.filter((item) => typeof item === 'string' && item.trim() !== '').map((item) => item.trim()))]
+    : [];
+  if (cards.length === 0) return { ok: true, used: 0, total: readLedger(root).rows.length };
+  const atMs = nowMsOf(input.now);
+  const queryChars = Number.isInteger(input.queryChars) && input.queryChars >= 0 ? input.queryChars : 0;
+  const queryKinds = Array.isArray(input.queryKinds)
+    ? input.queryKinds.filter((kind) => typeof kind === 'string').slice(0, 8)
+    : [];
+  const sessionId = typeof input.sessionId === 'string' && input.sessionId !== '' ? input.sessionId : null;
+  const turn = Number.isInteger(input.turn) ? input.turn : 0;
+  let rows = readLedger(root).rows;
+  const entryIds = [];
+  for (const card of cards) {
+    const row = {
+      schema: FEEDBACK_SCHEMA,
+      entryId: '',
+      action: 'used',
+      card,
+      queryChars,
+      queryKinds,
+      sessionId,
+      turn,
+      at: isoOf(atMs),
+      day: dayString(atMs),
+    };
+    row.entryId = `fb-used-${sha1Short(`${card}|used|${row.at}|${sessionId ?? ''}|${turn}|${entryIds.length}`)}`;
+    rows = appendRow(root, rows, row, atMs);
+    entryIds.push(row.entryId);
+  }
+  return { ok: true, used: entryIds.length, entryIds, total: rows.length, file: ledgerPath(root) };
+}
+
+/** 单卡有效 salience/strength（无反馈 / 读卡失败返回 null）。 */
+export function effectiveFor(root, rel) {
+  try {
+    return tryEffective(root, readLedger(root).rows, rel);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * applyFeedbackRanking：把上一轮 up/down 反馈反映到召回排序。
+ * - 没有 up/down 行时原样返回（identity：零反馈、历史调用行为不变）。
+ * - 有反馈时 score 加确定性微调 0.02*(eff.salience-3)+0.01*(eff.strength-3)，
+ *   再按 adjusted desc / path asc 重排，返回带新 score 的新对象数组。
+ */
+export function applyFeedbackRanking(root, results) {
+  if (!Array.isArray(results) || results.length < 2) return results;
+  let rows;
+  try {
+    rows = readLedger(root).rows;
+  } catch {
+    return results;
+  }
+  if (!rows.some((row) => row.action === 'up' || row.action === 'down')) return results;
+  const decorated = [];
+  let changed = false;
+  for (const row of results) {
+    const rel = typeof row?.path === 'string' ? row.path : '';
+    const view = rel === '' ? null : tryEffective(root, rows, rel);
+    const boost = boostOf(view);
+    if (boost !== 0) changed = true;
+    decorated.push({ row, adjusted: round((Number(row?.score) || 0) + boost, 6) });
+  }
+  if (!changed) return results;
+  decorated.sort((left, right) => right.adjusted - left.adjusted
+    || String(left.row?.path ?? '').localeCompare(String(right.row?.path ?? '')));
+  return decorated.map(({ row, adjusted }) => ({ ...row, score: adjusted }));
 }

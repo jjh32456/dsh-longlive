@@ -8,7 +8,8 @@
 //     22 条只读路由 + 5 条动作路由 = 27 路由（POST preview/apply/undo、GET actions/audit 等）
 //     + G3 distill 详情前缀路由。宿主没有 Web server 时注册失败只 warn，不阻塞加载。
 //
-// 开关：由 src/index.js 读 `memoryV2.enabled`（默认 false）决定是否调用本模块；
+// 开关：由 src/index.js 读 `memoryV2.enabled` 决定是否调用本模块（2.3.x 的 Config
+// schema 默认 true；宿主未注入 DSH_LONGLIVE_PANEL_SECRET 时动作面 fail-closed）；
 // 未开启时本模块不注册任何路由、不创建任何文件。
 
 import os from 'node:os';
@@ -306,6 +307,11 @@ function makeResponder(handler) {
 
 /**
  * Register the panel API routes on the host Web server (memoryV2.enabled only).
+ *
+ * The 5 action routes are plain HTTP handlers. Unlike model tool calls they carry
+ * no session/turn, so the round-first gate cannot bind them: their audit rows are
+ * explicitly written with `actor:'panel'` (A11, 2.3.1) and must not be counted as
+ * round-first receipts — see docs/PANEL-INTEGRATION.md §9.
  * @returns {Promise<{api:object|null, registered:number}>} resolved after inject callback
  *   is set up (the actual registration happens when the web server is available).
  */

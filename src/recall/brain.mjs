@@ -12,6 +12,7 @@
 
 import { scanCards } from '../memory/index.js';
 import { scanProcedures } from '../memory/procedure.js';
+import { applyFeedbackRanking } from '../memory/recall-feedback.mjs';
 
 import { loadCards } from './cards.mjs';
 import { renderCurrentLine } from './current-line.mjs';
@@ -150,12 +151,18 @@ export function selectCards(memoryRoot, queryText, cfg = {}) {
   } catch {
     result = { items: [], hits: {} };
   }
-  const items = (Array.isArray(result.items) ? result.items : []).slice(0, maxItems).map((item) => ({
+  let items = (Array.isArray(result.items) ? result.items : []).map((item) => ({
     path: item.path,
     title: item.title,
     score: item.score,
     excerpt: item.excerpt,
   }));
+  // D20 融合点：上一轮 memory_feedback 的 up/down 反映到注入排序（零反馈 identity，失败 fail-open）。
+  try {
+    items = applyFeedbackRanking(memoryRoot, items).slice(0, maxItems);
+  } catch {
+    items = items.slice(0, maxItems);
+  }
   const droppedBy = {};
   for (const [key, value] of Object.entries(result.hits ?? {})) {
     if (typeof value === 'number' && value > 0 && key.startsWith('dropped')) droppedBy[key] = value;
@@ -181,7 +188,12 @@ export function selectProcedures(memoryRoot, queryText, maxItems = 2) {
     const total = totalWeight(queryWeights);
     const score = Math.min(1, matchedWeight(queryWeights, tokenSet(trigger)) / total);
     if (score <= 0) continue;
-    scored.push({ name: String(card.name ?? ''), trigger: Array.isArray(card.trigger) ? card.trigger.slice(0, 4) : [String(card.trigger ?? '')], score });
+    scored.push({
+      name: String(card.name ?? ''),
+      trigger: Array.isArray(card.trigger) ? card.trigger.slice(0, 4) : [String(card.trigger ?? '')],
+      path: String(card.rel ?? ''),
+      score,
+    });
   }
   scored.sort((left, right) => right.score - left.score || left.name.localeCompare(right.name));
   return scored.slice(0, Math.max(0, maxItems));
@@ -204,6 +216,22 @@ function userMessagesOf(messages) {
 function textOf(message) {
   const parts = textsOf(message);
   return parts.length > 0 ? parts.join('\n') : '';
+}
+
+/**
+ * 当前步最后一条真实用户消息的首段文本。与 recall/index.js 里 firstTextOf(lastUserMessage)
+ * 同源口径（取首个 content text 块，回退 data.text），供 continuity-volatile 匹配动作动词
+ * 选程序卡；注入消息 / 子代理消息不算用户消息（isRealUserMessage 过滤）。
+ */
+export function lastUserTextFromMessages(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  const lastUserMessage = [...list].reverse().find((message) => isRealUserMessage(message)) ?? null;
+  if (!lastUserMessage) return '';
+  const content = Array.isArray(lastUserMessage.content) ? lastUserMessage.content : [];
+  const block = content.find((item) => item?.type === 'text' && typeof item.text === 'string');
+  if (block) return block.text;
+  if (typeof lastUserMessage.text === 'string') return lastUserMessage.text;
+  return '';
 }
 
 function normalizeTurn(payload) {
@@ -391,13 +419,30 @@ export function renderPendingBlock({ pending, items = [], procedures = [], scann
   return { hit: true, block };
 }
 
-function hardgateEvidence({ pending, items = 0, procedures = 0, scanned = 0, extra = [] } = {}) {
+function hardgateEvidence({
+  pending,
+  items = 0,
+  procedures = 0,
+  scanned = 0,
+  procedureNames = [],
+  procedurePaths = [],
+  extra = [],
+} = {}) {
+  // 2.2.0 lane-B：程序卡回执（供 lane-C 动作门做匹配）。格式稳定：key=value，
+  // 最多 2 项、'|' 分隔、相对路径；无程序卡命中时不写这两行（旧行 sha 不变）。
+  const names = (Array.isArray(procedureNames) ? procedureNames : [])
+    .filter((name) => typeof name === 'string' && name !== '').slice(0, 2);
+  const paths = (Array.isArray(procedurePaths) ? procedurePaths : [])
+    .filter((item) => typeof item === 'string' && item !== '').slice(0, 2);
   return [
     `recallId=${pending?.recallId ?? 'unknown'}`,
     `items=${items}`,
     `procedures=${procedures}`,
     `scanned=${scanned}`,
     ...(Array.isArray(extra) ? extra : []),
+    // 仅追加在既有字段之后，2.1.0 面板按 key=value 读，旧字段位置不变。
+    ...(names.length > 0 ? [`procedureNames=${names.join('|')}`] : []),
+    ...(paths.length > 0 ? [`procedurePaths=${paths.join('|')}`] : []),
   ];
 }
 
@@ -412,6 +457,8 @@ export function finishPendingInjection({
   items = 0,
   procedures = 0,
   scanned = 0,
+  procedureNames = [],
+  procedurePaths = [],
   extra = [],
   metrics = null,
   warn,
@@ -453,7 +500,7 @@ export function finishPendingInjection({
     turn: pending?.turn,
     decision: resultVerdict.decision,
     reason: resultVerdict.reason,
-    evidence: hardgateEvidence({ pending, items, procedures, scanned, extra }),
+    evidence: hardgateEvidence({ pending, items, procedures, scanned, procedureNames, procedurePaths, extra }),
     metrics,
     warn,
   });
@@ -480,7 +527,9 @@ export function recordPendingFailure({ pending, reason = RECALL_FAIL_CODE_INJECT
 }
 
 /** 生产链尾命中/归档分支：文本已注入，只补写唯一一行 gate-log。 */
-export function recordPendingResult({ pending, hit, items = 0, procedures = 0, scanned = 0, extra = [], metrics = null, warn } = {}) {
+export function recordPendingResult({
+  pending, hit, items = 0, procedures = 0, scanned = 0, procedureNames = [], procedurePaths = [], extra = [], metrics = null, warn,
+} = {}) {
   // B3 P1 接线：ok/zero-hit 判决由统一判决函数给（命中 → ok/hit，零命中 → zero-hit/zero-hit）。
   const verdict = assertRecallInjectionDecision(resolveRecallInjectionDecision({ zeroHit: hit !== true }));
   return writeGateRow(pending?.memoryRoot ?? '', {
@@ -488,7 +537,7 @@ export function recordPendingResult({ pending, hit, items = 0, procedures = 0, s
     turn: pending?.turn,
     decision: verdict.decision,
     reason: verdict.reason,
-    evidence: hardgateEvidence({ pending, items, procedures, scanned, extra }),
+    evidence: hardgateEvidence({ pending, items, procedures, scanned, procedureNames, procedurePaths, extra }),
     metrics,
     warn,
   });

@@ -188,3 +188,35 @@ recallCount, recallIds}`；另带 `carried`、`components`、`raw`、`actual`、
 - 版本来源的读取顺序：Cordis ctx → `config.hostVersion` → `DSH_HOST_VERSION` → 宿主清单
   （桌面宿主为 `process.resourcesPath/app.asar/dsh/package.json`，也接受
   `DSH_HOST_PACKAGE` 显式指定）。探测过程只读、不抛错。
+
+## 9. 面板动作审计面（A11，2.3.1）
+
+面板动作（`/api/longlive/actions/preview|apply|undo`，以及 `POST /api/longlive/actions`）是**宿主 Web
+服务器上的普通 HTTP 路由**，不是模型工具调用：不经过 ToolsService，也没有 `session`/`turn`。因此
+round-first（`E_ROUND_FIRST_NEED_RECALL`）门对它们**不可绑定，也不应绑定**。2.3.1 的做法是把这条事实
+显式写进审计行，而不是伪造 session/turn：
+
+- 动作面写审计行时带 `actor:"panel"`，并把同一写入面绑进**已签名**的 `actorId` 前缀
+  （`panel:<8hex>`）。`actor` 本身不进 8 个签名字段（`canonicalAuditBody` 保持 2.3.0 形状，无
+  `actor` 的旧行在相同 `auditKey` 下仍可验证），所以真正防篡改的是 `actorId` 前缀；`verify()` 额外
+  强制 `actor` 与 `actorId` 前缀一致——把 `actor` 单独改成 `host` 会得到 `E_AUDIT_BROKEN`
+  （`reason:"actor marker mismatch"`）。2.3.1 F1 起 `verify()` 还强制 `panel:` 行必须带 `actor`：
+  删掉标记不会静默降级成旧 host 行，同样 `E_AUDIT_BROKEN`（`reason:"actor marker missing"`）。
+- `append()` 拒绝 `actor` / `actorId` 面不一致（`E_ACTOR_KIND`），也拒写 `actorId` 以 `panel:` 开头
+  却不带 `actor:"panel"` 的行（同一错误码，F1 append 侧补齐，保证不会写出 `verify()` 必判坏的行）；
+  `hashActorId(raw, kind)` 只接受 `ACTOR_KINDS = ['host','panel']`；无 `actor` 的旧 host 行保持兼容。
+- 面板动作**不产生 round-first 回执**，也不应被计为回执；round-first 只覆盖模型工具调用
+  （`src/gate/round-first.mjs`）。
+- 审计行内容：`action`（18 个动作名之一）/ `target`（`{kind,id,version}`）/ `beforeHash` / `afterHash`
+  （前后快照哈希）/ `seq`（严格 +1）/ `prevHash`（上一行 hmac 链接）/ `ts`。动作面行（含 `undo`、
+  `dry-run`）的 `actor` 恒为 `panel`。
+- 控制面不变：一次性 capability 令牌（`x-longlive-cap` / `x-longlive-nonce`，
+  `DSH_LONGLIVE_PANEL_SECRET`）+ `integrity.checkBeforeAction()`（`E_PANEL_INTEGRITY`）+ 预览 TTL /
+  幂等 / undo 窗口。审计与回执是两件事：审计证明「发生过什么」，回执证明「模型本轮先回忆过」。
+- **为什么不改走 ToolsService**：面板请求由宿主 Web 服务器在 HTTP 里直接触发，没有 agent 上下文；
+  要拿到 session/turn 需要新做「面板请求 → 会话绑定」协议（跨模块，且需真机会话才能验证），改动面
+  超出本版范围（本版只动 panel 文件 + test + docs）。因此 2.3.1 选「显式标记 + 文档」，把
+  「走 ToolsService / 绑定 session」留作后续版本的可选项。
+- 验收：`test/actions-audit.test.mjs` 的 A11 用例（`audit: A11 panel rows carry an explicit actor
+  marker bound into the signature`）与动作面服务用例（断言每行 `actor:"panel"`、`actorId` 前缀
+  `panel:`）。

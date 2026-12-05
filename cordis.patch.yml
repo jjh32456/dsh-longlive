@@ -1,3 +1,6 @@
+# 2.3.1: 回忆门/回执/记忆/遗忘修复
+# 2.3.0: 并发安全与备份保留（state 跨进程锁、定向回滚、恢复演练）+ journal 月轮转修复与自动消化真产出（含手动触发/积压读取脚本）+ 动作门强化（90s 窗/命令动词/kind+会话回执）与 D20 召回反馈闭环 + 自动冲突候选、遗忘/衰减调度、工作帧任务状态 + 索引幂等与手动重建 + golden 评测集与成本 A/B；默认关闭项：autoProcedure、state crashRecovery（WAL）、working-frame 跨 compaction 补注。随包新增 sheets/scripts 见 docs/OPERATIONS.md。
+# 2.2.0: 蒸馏自动化（每日维护槽自动处理提案积压）+ procedure 卡召回（召回面/volatile/截断 2→3）+ 动作前回忆门（默认 enforce）；面板独立发布（2.1.0），只要求与核心主版本一致。
 # 2.0.0: package renamed to @jjh32456/longlive (npm); hard-gate + memory governance release; install/path docs synced.
 # Defaults are intentionally complete: the plugin works with this file as-is.
 # The memory root defaults to <DSH home>/longlive-memory (created on first use)

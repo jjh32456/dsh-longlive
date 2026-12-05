@@ -8,7 +8,7 @@
 
 **读完你会得到什么**：从一台已经装好 DSH 的 Windows 机器出发，装好 longlive，用 `dryrun` 看它「打算怎么剪」，再切到 `request`，最后安全地完成第一次真截断，并且知道怎么退回去。
 
-> 适合谁：第一次拿到 `jjh32456-longlive-2.0.0.tgz` 的人。全程约 20 分钟，其中真截断那一步应用会自己关闭再打开（VM 实测约 31.5 秒），请挑你不用电脑的时候做。
+> 适合谁：第一次拿到 `jjh32456-longlive-2.3.1.tgz` 的人。全程约 20 分钟，其中真截断那一步应用会自己关闭再打开（VM 实测约 31.5 秒），请挑你不用电脑的时候做。
 >
 > 本文默认 DSH home 是 `%USERPROFILE%\.dsh`；如果你设过 `DSH_HOME`，把命令里的这段整体换掉。
 
@@ -38,13 +38,13 @@ $TGZ = '<path-to-tgz>'   # 换成真实绝对路径
 & $NODE "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\@jjh32456\longlive\scripts\longlive-doctor.mjs" --profile desktop
 ```
 
-**你应该看到**：`list` 里出现 `@jjh32456/longlive@2.0.0`；doctor 打印一张表，最后是「全部可选依赖已启用。」或只有 engram 缺失的提示。
+**你应该看到**：`list` 里出现 `@jjh32456/longlive@2.3.1`；doctor 打印一张表，最后是「全部可选依赖已启用。」或只有 engram 缺失的提示。
 
 **报错了怎么办**：
 - `ENOENT` → `file:` 后面必须是**真实存在的绝对路径**，用正斜杠；不要把 `~` 写进去。
 - 提示版本冲突或 `1 entry did not activate` → 先确认装的是 1.8.0；仍报错就把完整 stderr 发出来，别反复重装。
 - 装完没变化 → CLI 安装**不会**影响正在运行的进程，必须完全退出宿主再启动；新 profile 第一次可能只是准备性加载，要再启动一次。
-- 缺 `@kenz1117/dsh-engram` → 只是少 `engram_*` / `memory_save`，22 个工具和截断照常，可以先不装。
+- 缺 `@kenz1117/dsh-engram` → 只是少 `engram_*` / `memory_save`，27 个工具和截断照常，可以先不装。
 
 ## 2. 跑一次 doctor（只读）
 
@@ -56,7 +56,7 @@ $TGZ = '<path-to-tgz>'   # 换成真实绝对路径
 
 **你应该看到**：JSON 里每个依赖有 `status`；退出码 `0`（全齐）或 `1`（只缺可选项，或没检测到 profile）都算正常。
 
-**报错了怎么办**：退出码 `1` 先看缺的是不是 `@kenz1117/dsh-engram`——只缺它不影响 22 个工具和截断；`2` = 参数写错。doctor **不会**自动安装，想让它给安装计划就加 `--setup`，它会要求你输入大写 `YES`。
+**报错了怎么办**：退出码 `1` 先看缺的是不是 `@kenz1117/dsh-engram`——只缺它不影响 27 个工具和截断；`2` = 参数写错。doctor **不会**自动安装，想让它给安装计划就加 `--setup`，它会要求你输入大写 `YES`。
 
 ## 3. 先「只看不动」：切到 dryrun
 

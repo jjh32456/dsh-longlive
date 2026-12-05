@@ -11,7 +11,7 @@
 
 import { memoryError, memoryRootFromConfig } from './paths.js';
 import { memoryRecall } from './recall.js';
-import { scanCards } from './index.js';
+import { scanCards, RECALL_SCAN_DIRS } from './index.js';
 import { appendAuditRecord } from './audit-records.js';
 // M11: 统一召回入口（brain.mjs）——空命中时给出候选线索，不改变 hits/证据门形状。
 import { selectCards as brainSelectCards } from '../recall/brain.mjs';
@@ -132,7 +132,8 @@ export function recallV2(args = {}, config = {}) {
   const root = memoryRootFromConfig(config);
 
   const recalled = memoryRecall({ query, topK: Math.max(topK, 5), status: includeForgotten ? 'any' : 'active' }, { memoryRoot: root });
-  const cards = new Map((scanCards(root) || []).map((card) => [card.rel, card]));
+  // 召回面与 memoryRecall 一致：topics + journal + procedures（程序卡）。
+  const cards = new Map((scanCards(root, { dirs: RECALL_SCAN_DIRS }) || []).map((card) => [card.rel, card]));
   let hits = [];
   for (const row of Array.isArray(recalled.results) ? recalled.results : []) {
     if (row?.type === 'event') continue; // D2: event/AutoCard layer is cold archive, not recalled.
@@ -169,7 +170,8 @@ export function recallV2(args = {}, config = {}) {
   }
   const gate = evidenceGate({ hits, question: query });
   // 1.8.2 D2: no auto-card read; hits are curated cards only.
-  const curatedHits = hits.slice(0, Math.min(2, topK));
+  // 2.2.0 lane-B：hits 截断 2→3，避免 procedure 命中被 topics 挤掉。
+  const curatedHits = hits.slice(0, Math.min(3, topK));
   hits = [...curatedHits].slice(0, topK);
   const finalGate = evidenceGate({ hits, question: query });
   const fastAnswer = finalGate.fastEligible ? buildFastAnswer({ question: query, hit: hits[0], gate: finalGate }) : null;

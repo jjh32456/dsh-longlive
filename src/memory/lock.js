@@ -37,16 +37,49 @@ function nowMs(now) {
 }
 
 /**
- * Acquire a lease. Returns { ok:true, holder, acquiredAt, expiresAt, staleTakenOver }
- * or throws LockError E_LOCKED with the current holder.
+ * Cross-platform synchronous sleep. `Atomics.wait` on a fresh SharedArrayBuffer
+ * works on the main thread in Node (unlike browsers) and needs no dependency.
  */
+export function sleepSync(ms) {
+  const value = Number(ms);
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  const cell = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(cell, 0, 0, Math.ceil(value));
+  return Math.ceil(value);
+}
+
+/**
+ * Acquire a lease. Returns { ok:true, holder, acquiredAt, expiresAt, staleTakenOver }
+ * or throws LockError:
+ *   * `E_LOCKED`      — an active lease is held elsewhere and no waiting was asked for;
+ *   * `E_LOCK_TIMEOUT`— waiting was requested (`waitTimeoutMs`) and the deadline passed.
+ *
+ * 2.3.0: optional bounded wait. `waitTimeoutMs` (default 0 = old fail-fast path) and
+ * `retryMs` (default 25) make a contended lease retry instead of failing the
+ * read-modify-write immediately; the deadline uses the real wall clock so an
+ * injected `now` cannot make the wait loop spin forever.
+ */
+export const DEFAULT_LOCK_RETRY_MS = 25;
+export const DEFAULT_LOCK_WAIT_TIMEOUT_MS = 0;
+
 export function acquireLease(lockFile, options = {}) {
   const file = path.resolve(String(lockFile));
   const holder = typeof options.holder === 'string' && options.holder !== '' ? options.holder : `pid-${process.pid}`;
   const ttlMs = Number.isInteger(options.ttlMs) && options.ttlMs > 0 ? options.ttlMs : DEFAULT_LOCK_TTL_MS;
   const now = options.now;
+  const waitTimeoutMs = Number.isFinite(options.waitTimeoutMs) && options.waitTimeoutMs > 0
+    ? Number(options.waitTimeoutMs)
+    : DEFAULT_LOCK_WAIT_TIMEOUT_MS;
+  const retryMs = Number.isFinite(options.retryMs) && options.retryMs >= 0
+    ? Number(options.retryMs)
+    : DEFAULT_LOCK_RETRY_MS;
+  const deadline = Date.now() + waitTimeoutMs;
+  const startedAt = Date.now();
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  let staleTakeovers = 0;
+  let attempts = 0;
+  for (;;) {
+    attempts += 1;
     const acquiredAt = nowMs(now);
     const lease = { holder, pid: process.pid, acquiredAt, expiresAt: acquiredAt + ttlMs };
     try {
@@ -56,31 +89,39 @@ export function acquireLease(lockFile, options = {}) {
       } finally {
         fs.closeSync(fd);
       }
-      return { ok: true, holder, acquiredAt, expiresAt: lease.expiresAt, lockFile: file, staleTakenOver: attempt > 0 };
+      return { ok: true, holder, acquiredAt, expiresAt: lease.expiresAt, lockFile: file, staleTakenOver: staleTakeovers > 0, attempts };
     } catch (error) {
       if (error?.code !== 'EEXIST') throw new LockError('E_LOCK_IO', `无法创建锁文件：${error?.message ?? error}`);
       const current = readLease(file);
       const currentAt = Number(current?.expiresAt ?? 0);
       if (current && current.holder === holder) {
-        return { ok: true, holder, acquiredAt: Number(current.acquiredAt) || acquiredAt, expiresAt: currentAt, lockFile: file, alreadyHeld: true };
+        return { ok: true, holder, acquiredAt: Number(current.acquiredAt) || acquiredAt, expiresAt: currentAt, lockFile: file, alreadyHeld: true, attempts };
       }
       if (!current || !Number.isFinite(currentAt) || currentAt < nowMs(now)) {
-        // stale / corrupt lease: take it over exactly once
+        // stale / corrupt lease: take it over, but never loop forever on a
+        // lease that keeps being re-created by a racing contender.
+        if (staleTakeovers >= 3) {
+          throw new LockError('E_LOCKED', '写锁竞争失败（stale takeover 多次被抢先）', { attempts });
+        }
+        staleTakeovers += 1;
         try {
           fs.rmSync(file, { force: true });
         } catch {
-          /* raced with another taker; loop retries once */
+          /* raced with another taker; loop retries */
         }
         continue;
       }
-      throw new LockError('E_LOCKED', `写锁被 ${current.holder} 持有（pid=${current.pid}）`, {
-        holder: current.holder,
-        pid: current.pid,
-        expiresAt: currentAt,
-      });
+      const detail = { holder: current.holder, pid: current.pid, expiresAt: currentAt, attempts };
+      if (Date.now() < deadline) {
+        sleepSync(retryMs);
+        continue;
+      }
+      if (waitTimeoutMs > 0) {
+        throw new LockError('E_LOCK_TIMEOUT', `等待写锁超时（${Date.now() - startedAt}ms）：被 ${current.holder} 持有（pid=${current.pid}）`, detail);
+      }
+      throw new LockError('E_LOCKED', `写锁被 ${current.holder} 持有（pid=${current.pid}）`, detail);
     }
   }
-  throw new LockError('E_LOCKED', '写锁竞争失败（stale takeover 两次均被抢先）');
 }
 
 /** Release only if the recorded holder matches (never steal someone else's lease). */

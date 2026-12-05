@@ -30,7 +30,7 @@ import { resolveAnaphora, expandQueryWithAnaphora } from './anaphora.mjs';
 import { appendAuditRecord } from '../memory/audit-records.js';
 import { buildEvidencePackage, writeEvidencePackage } from '../memory/evidence.js';
 import { fastAnswerFromRecallItems } from '../memory/recall-v2.js';
-import { buildQueryText, chooseRecall, decideTrigger, estimateTokens, renderInjection } from './recall-core.mjs';
+import { buildQueryText, chooseRecall, decideTrigger, emptyRecallResult, estimateTokens, renderInjection } from './recall-core.mjs';
 import { buildRecallLogRecord } from './explain.mjs';
 // B3 C6：召回车道字符账（990 = 头 60 + 卡区 750 + 程序卡 120 + 当前线 60）。
 import {
@@ -84,16 +84,39 @@ import {
 import { applyClaimGuard } from '../answer/claim-guard.mjs';
 // 2.0.0 W3b（M32）：冷档不可用 + 有检索需求时写唯一一行 hg.d19.fail（A6 五码族，行内带 code）。
 import { appendGateLog } from './gate-log.mjs';
-import { appendFileSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { dshHome } from '../home.js';
 import { DEFAULT_MEMORY_DIRNAME } from '../memory/paths.js';
 import { lifecycleRank, readCardLifecycle } from '../memory/lifecycle.js';
 import { startPrestepPhase, notePrestepDegrade, setPrestepMeta } from '../metrics/prestep-latency.mjs';
 import { sampleContentHash } from '../memory/auto-cards.js';
+// 2.1.0（集成 lane）：volatile 连续性快照（lane-core 模块）/ 链路直连 / MemoryReader 索引读取。
+import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { MemoryReader } from '../memory/memory-reader.mjs';
+import { LinkFastPath, readHits } from './link-fastpath.mjs';
+import { createContinuityVolatile, probeVolatileHost, sessionIdOf } from './continuity-volatile.mjs';
+import { continuityEvidence, writeTurnRow } from './continuity-log.mjs';
 
 export const name = 'dsh-auto-recall';
 export const inject = [];
+
+// 2.1.0（集成 lane）：链路直连的可复算调用计数。只做观测，不参与任何决策；测试用
+// resetLaneCounters() + 断言 getCardsCalls/embeddingEnsureCalls/chooseRecallCalls==0
+// 来证明「fastpath 命中即直连」确实跳过了全量召回（而不是靠日志推断）。
+export const laneCounters = {
+  getCardsCalls: 0,
+  embeddingEnsureCalls: 0,
+  chooseRecallCalls: 0,
+  fastpathHits: 0,
+  fastpathMisses: 0,
+};
+
+/** 归零 laneCounters（测试用；运行时不需要调用）。 */
+export function resetLaneCounters() {
+  for (const key of Object.keys(laneCounters)) laneCounters[key] = 0;
+}
 
 /** Env names shared with src/memory/paths.js (single naming scheme). */
 const MEMORY_ROOT_ENV = 'DSH_LONGLIVE_MEMORY_ROOT';
@@ -131,6 +154,10 @@ const DEFAULTS = Object.freeze({
   forceOnUserMessage: true,
   // 1.8.8 M2：链路直连 + 在线学习（默认开；关闭后不读、不写、不学 links.jsonl）。
   links: { ...LINKS_DEFAULTS },
+  // 2.1.0：连续性 volatile 快照（'auto' = 有宿主哨兵才启用；false = 全关）。
+  continuity: { enabled: 'auto', fallbackToPersistent: false, maxCards: 3, maxCardChars: 600 },
+  // 2.1.0：MemoryReader 索引读取（默认关：索引模式补读正文，先显式开关；旧 loadCards 作回落）。
+  readGate: { index: false },
 });
 
 function normalize(config = {}) {
@@ -150,6 +177,27 @@ function normalize(config = {}) {
   cfg.links = normalizeLinksConfig(config.links);
   // 测试/嵌入时可注入消息工厂，避免依赖 @deepseek-ai/dsh-llm 的解析环境。
   cfg.createUserMessage = typeof config.createUserMessage === 'function' ? config.createUserMessage : null;
+  // 2.1.0（用户裁定 2026-12-05）：linkSupplement **默认 false** = 链路命中即直连
+  // （readHits 正文 → 跳过 getCards/embedding/chooseRecall），0 命中才回落原链路；
+  // 显式 true = opt-in 保留 2.0.0「链路命中 + 文本召回合并」补漏模式。
+  cfg.links.linkSupplement = Boolean(config.links && typeof config.links === 'object' && config.links.linkSupplement === true);
+  // 连续性 volatile 快照：'auto'（默认）= 有宿主哨兵才注入；true = 强制（无哨兵走 v0.2 持久块回落）；
+  // false = 全关。默认 auto 保证未装宿主补丁时 2.0.0 行为不变。
+  const rawContinuity = config.continuity && typeof config.continuity === 'object' ? config.continuity : {};
+  cfg.continuity = {
+    enabled: rawContinuity.enabled === false ? false : rawContinuity.enabled === true ? true : 'auto',
+    fallbackToPersistent: rawContinuity.fallbackToPersistent === true,
+    maxCards: Math.max(1, Math.min(10, Number(rawContinuity.maxCards) || 3)),
+    maxCardChars: Math.max(120, Math.min(4000, Number(rawContinuity.maxCardChars) || 600)),
+    personaHeader: typeof rawContinuity.personaHeader === 'string' ? rawContinuity.personaHeader : '',
+    subagentIdentity: typeof rawContinuity.subagentIdentity === 'string' ? rawContinuity.subagentIdentity : '子代理',
+  };
+  // MemoryReader 索引读取：默认关；readGate.index:true 时 getCards 走索引，旧路径作回落。
+  const rawReadGate = config.readGate && typeof config.readGate === 'object' ? config.readGate : {};
+  cfg.readGate = {
+    index: rawReadGate.index === true,
+    indexPath: typeof rawReadGate.indexPath === 'string' && rawReadGate.indexPath.trim() !== '' ? rawReadGate.indexPath.trim() : '',
+  };
   // embedding 由 embedding.mjs 自己归一化（enabled 默认 false、modelPath 必填）。
   cfg.embedding = config.embedding && typeof config.embedding === 'object' ? { ...config.embedding } : { enabled: true };
   cfg.evidencePackage = cfg.evidencePackage !== false;
@@ -355,10 +403,21 @@ export function apply(ctx, config = {}) {
   let cards = null;
   let cardsSignature = '';
   const getCards = () => {
+    laneCounters.getCardsCalls += 1;
     const signature = cardSignature();
     if (cards && signature === cardsSignature) return cards;
     cardsSignature = signature;
     cards = null;
+    // 2.1.0：readGate.index:true 走 MemoryReader 索引读取；失败回落旧 loadCards（索引绝不挡召回）。
+    if (cfg.readGate.index) {
+      try {
+        cards = loadCardsFromIndex();
+        return cards;
+      } catch (error) {
+        warn('READER_INDEX_FAILED', error?.code ?? error?.message ?? error);
+        cards = null;
+      }
+    }
     try {
       cards = loadCards(cfg.memoryRoot, { dirs: cfg.dirs });
     } catch (error) {
@@ -388,6 +447,83 @@ export function apply(ctx, config = {}) {
       warn('CREATE_MESSAGE_UNAVAILABLE', error?.code ?? error?.message ?? error);
     }
     return createUserMessage;
+  };
+
+  // 2.1.0（集成 lane）：MemoryReader 单例。索引默认写系统临时目录（memoryRoot 只读契约不破）。
+  const readerIndexPath = (() => {
+    if (cfg.readGate.indexPath !== '') return cfg.readGate.indexPath;
+    const digest = createHash('sha256').update(cfg.memoryRoot).digest('hex').slice(0, 16);
+    return join(tmpdir(), 'dsh-longlive-reader', `${digest}.idx.json`);
+  })();
+  let memoryReader = null;
+  let memoryReaderBroken = false;
+  const getReader = () => {
+    if (memoryReader || memoryReaderBroken) return memoryReader;
+    try {
+      memoryReader = new MemoryReader(cfg.memoryRoot, { indexPath: readerIndexPath });
+    } catch (error) {
+      memoryReaderBroken = true;
+      memoryReader = null;
+      warn('READER_INIT_FAILED', error?.code ?? error?.message ?? error);
+    }
+    return memoryReader;
+  };
+
+  /** readGate.index:true：MemoryReader 索引 → 召回卡形状（四类卡，正文按 getCard 补读）。 */
+  const loadCardsFromIndex = () => {
+    const reader = getReader();
+    if (!reader) throw new Error('READER_UNAVAILABLE');
+    reader.ensureIndex();
+    const doc = JSON.parse(readFileSync(reader.indexPath, 'utf8'));
+    const entries = Array.isArray(doc?.entries) ? doc.entries : [];
+    const wanted = new Set(cfg.dirs);
+    const out = [];
+    for (const entry of entries) {
+      const relPath = String(entry?.path ?? '').replace(/\\/g, '/');
+      if (relPath === '') continue;
+      const top = relPath.split('/')[0];
+      if (wanted.size > 0 && !wanted.has(top)) continue;
+      let card;
+      try { card = reader.getCard(relPath); } catch { continue; }
+      if (!card || card.blocked === true || typeof card.body !== 'string' || card.body === '') continue;
+      const fields = card.frontmatter?.fields ?? {};
+      const listOf = (value) => (Array.isArray(value) ? value.map(String) : typeof value === 'string' && value !== '' ? [value] : []);
+      out.push({
+        path: card.path,
+        title: card.title,
+        body: card.body,
+        dir: top,
+        scopeIn: listOf(fields.scope_in ?? fields.scopeIn),
+        scopeOut: listOf(fields.scope_out ?? fields.scopeOut),
+        aliases: listOf(card.aliases),
+        localOnly: card.localOnly === true,
+        salience: Number.isFinite(Number(fields.salience)) ? Number(fields.salience) : null,
+        strength: Number.isFinite(Number(fields.strength)) ? Number(fields.strength) : null,
+        date: typeof fields.date === 'string' ? fields.date : null,
+        hasFrontmatter: card.frontmatter?.hasFrontmatter === true,
+        warnings: [],
+      });
+    }
+    return out;
+  };
+
+  // 2.1.0（集成 lane）：链路 fastpath 单例（term→卡 字面直连，不扫全索引）。
+  let linkFastPath = null;
+  let linkFastPathBroken = false;
+  const getLinkFastPath = () => {
+    if (linkFastPath || linkFastPathBroken) return linkFastPath;
+    try {
+      linkFastPath = new LinkFastPath(cfg.memoryRoot, {
+        minWeight: cfg.links.minWeight,
+        maxCardsPerTerm: cfg.links.maxCardsPerTerm,
+        maxCardsPerTurn: Math.min(5, Math.max(1, cfg.links.maxCardsPerTurn)),
+      });
+    } catch (error) {
+      linkFastPathBroken = true;
+      linkFastPath = null;
+      warn('LINK_FASTPATH_INIT_FAILED', error?.code ?? error?.message ?? error);
+    }
+    return linkFastPath;
   };
 
   // 1.8.8 M2：链路表 = <memoryRoot>/.longlive/recall/links.jsonl（种子 + 学习边）。
@@ -551,6 +687,65 @@ export function apply(ctx, config = {}) {
         warn('LINKS_FEEDBACK_FAILED', error?.code ?? error?.message ?? error);
       }
     }
+    // 2.1.0（集成 lane）链路直连：强路径先跑 term→卡 快路径。命中 → readHits 直接拿正文，
+    // 本轮不再跑 getCards / embedding / 边扩展；0 命中 / 不可用 → 回落原链路。
+    let fastpathHit = false;
+    let fastpathItems = [];
+    let fastpathCards = [];
+    let fastpathStats = null;
+    let fastpathMatchedTerms = [];
+    if (cfg.links.enabled && lastUserText !== '') {
+      try {
+        const fastpath = getLinkFastPath();
+        if (fastpath) {
+          const matched = fastpath.match(lastUserText, { privacyHook: privacyScan });
+          if (matched.loaded === true && matched.unavailable !== true
+            && Array.isArray(matched.items) && matched.items.length > 0) {
+            const rows = readHits(matched.items, { reader: getReader() });
+            const seenFast = new Set(st.seen);
+            const items = [];
+            const cardsOut = [];
+            for (let index = 0; index < matched.items.length; index += 1) {
+              const source = matched.items[index];
+              const row = rows[index];
+              if (!row || typeof row !== 'object' || row.error || row.blocked === true) continue;
+              const relPath = typeof row.path === 'string' ? row.path : '';
+              const body = typeof row.body === 'string' ? row.body : '';
+              if (relPath === '' || body.trim() === '' || seenFast.has(relPath)) continue;
+              seenFast.add(relPath);
+              const title = typeof row.title === 'string' && row.title !== '' ? row.title : relPath;
+              items.push({
+                path: relPath,
+                title,
+                score: Number.isFinite(Number(source?.score)) ? Number(source.score) : 0,
+                reason: 'link',
+                source: 'link',
+                excerpt: body.length <= 240 ? body : `${body.slice(0, 239)}…`,
+                link: {
+                  weight: Number.isFinite(Number(source?.weight)) ? Number(source.weight) : 0,
+                  terms: String(source?.term ?? ''),
+                },
+              });
+              cardsOut.push({ path: relPath, title, body });
+            }
+            if (items.length > 0) {
+              fastpathHit = true;
+              fastpathItems = items;
+              fastpathCards = cardsOut;
+              fastpathMatchedTerms = Array.isArray(matched.matchedTerms) ? matched.matchedTerms : [];
+              fastpathStats = { ...(matched.stats ?? {}), catalogScan: false, fastpath: true };
+              laneCounters.fastpathHits += 1;
+            }
+          }
+        }
+      } catch (error) {
+        warn('LINK_FASTPATH_FAILED', error?.code ?? error?.message ?? error);
+      }
+      if (!fastpathHit) laneCounters.fastpathMisses += 1;
+    }
+    // 2.1.0：直连判定（用户裁定：默认 linkSupplement=false）；true 才退回 2.0.0 补漏模式。
+    const directMode = fastpathHit && cfg.links.linkSupplement !== true;
+
     // M2-C R1–R6: shared visibility block is injected on the FIRST turn only.
     const rawSharedNow = payload?.at ?? payload?.eventTime ?? payload?.now ?? null;
     const sharedNow = rawSharedNow === null || rawSharedNow === undefined
@@ -647,7 +842,8 @@ export function apply(ctx, config = {}) {
         gateInfo = gate;
       }
 
-      const loaded = getCards();
+      // 2.1.0：直连模式命中时不再整树扫卡（loaded=[]）；0 命中/补漏模式照旧 getCards。
+      const loaded = directMode ? [] : getCards();
       // 1.8.2 D2: auto-cards are no longer read as recall candidates.
       const loadedForRecall = loaded;
       // 路径级排除：identity-router 本轮已经注入过的卡，不再注入第二遍。
@@ -661,7 +857,15 @@ export function apply(ctx, config = {}) {
       // 命中即注入（日志 source:'link'）。隐私（整卡丢弃）/去重/预算/卡片存在性都在
       // selectLinkItems 内部处理；这里的任何异常都只让链路静默失效，不影响常规检索。
       let linkResolution = { items: [], matchedTerms: [], tokens: 0, stats: null };
-      if (cfg.links.enabled && lastUserText !== '' && linksStore
+      if (fastpathHit) {
+        // 2.1.0：命中即用 readHits 正文构造 link item；catalogScan:false = 未扫全索引。
+        linkResolution = {
+          items: fastpathItems,
+          matchedTerms: fastpathMatchedTerms,
+          tokens: estimateTokens(renderInjection({ items: fastpathItems }, { privacyScan })),
+          stats: fastpathStats,
+        };
+      } else if (cfg.links.enabled && lastUserText !== '' && linksStore
         && Array.isArray(linksStore.edges) && linksStore.edges.length > 0) {
         try {
           linkResolution = selectLinkItems({
@@ -693,8 +897,9 @@ export function apply(ctx, config = {}) {
       // （模型缺失、onnxruntime-node 没装、tokenizer 坏）都静默退回纯关键词。
       let queryVector = null;
       let vectors = null;
-      if (embedding.enabled) {
+      if (embedding.enabled && !directMode) {
         try {
+          laneCounters.embeddingEnsureCalls += 1;
           const ready = await embedding.ensure(loaded, { signature: cardsSignature });
           if (ready.ok) {
             queryVector = await embedding.embedQuery(queryText);
@@ -716,6 +921,10 @@ export function apply(ctx, config = {}) {
       }
 
       // B3: budget phase = ranking + budget trimming inside chooseRecall.
+      const chooseRecallStep = (input) => {
+        laneCounters.chooseRecallCalls += 1;
+        return chooseRecall(input);
+      };
       const budgetPhase = startPrestepPhase(key, turn, 'budget');
       const recallInput = {
         queryText: expandedQuery,
@@ -742,7 +951,11 @@ export function apply(ctx, config = {}) {
           },
         },
       };
-      let result = chooseRecall(recallInput);
+      // 2.1.0：直连模式跳过 chooseRecall（不扫候选、不算分），用同形状零结果占位，
+      // 下游审计/预算记账字段（hits.eligible 等）保持齐全。
+      let result = directMode
+        ? emptyRecallResult({ contextBoosted: queryTimeRefs.length > 0 || aliases.present === true })
+        : chooseRecallStep(recallInput);
       budgetPhase.end();
       // 1.8.0 two-layer quota: at most 2 curated cards + 1 AutoCard per turn;
       // curated hits always render first (tier weight 1.12 only affects order
@@ -754,7 +967,7 @@ export function apply(ctx, config = {}) {
         const eventItems = result.items.filter(isAuto).slice(0, 1);
         // Curated floor: event cards may never squeeze curated cards out.
         if (curatedItems.length === 0 && loaded.length > 0) {
-          const curatedOnly = chooseRecall({ ...recallInput, cards: loaded });
+          const curatedOnly = chooseRecallStep({ ...recallInput, cards: loaded });
           if (curatedOnly.items.length > 0) {
             result = curatedOnly;
             curatedItems = curatedOnly.items.slice().sort((a, b) => (b.score * 1.12) - (a.score * 1.12));
@@ -984,6 +1197,9 @@ export function apply(ctx, config = {}) {
         matchedTerms: Array.isArray(linkResolution.matchedTerms) ? linkResolution.matchedTerms : [],
         injectedCount: linkItems.length,
         tokens: linkTokens,
+        // 2.1.0：链路直连命中时 catalogScan=false（没扫全索引），供 gate-log/recall-log 取证。
+        catalogScan: linkResolution.stats?.catalogScan === false ? false : null,
+        fastpath: fastpathHit === true,
       };
       let archiveUnavailable = false;
       let archiveBlock = null;
@@ -1042,6 +1258,7 @@ export function apply(ctx, config = {}) {
         let zeroRendered = null;
         let zeroLane = null;
         let zeroProcedures = 0;
+        let zeroProcedureList = [];
         if (hardgatePending) {
           let procedures = [];
           try {
@@ -1050,6 +1267,7 @@ export function apply(ctx, config = {}) {
             warn('HARDGATE_PROCEDURES_FAILED', error?.code ?? error?.message ?? error);
           }
           zeroProcedures = procedures.length;
+          zeroProcedureList = procedures;
           zeroRendered = renderPendingBlock({
             pending: hardgatePending,
             items: [],
@@ -1116,6 +1334,8 @@ export function apply(ctx, config = {}) {
             factory: zeroFactory,
             items: 0,
             procedures: zeroProcedures,
+            procedureNames: zeroProcedureList.map((item) => String(item?.name ?? '')),
+            procedurePaths: zeroProcedureList.map((item) => String(item?.path ?? '')),
             scanned: result.hits.eligible,
             extra: zeroBudget === null ? [] : [zeroBudget.evidence],
             metrics: zeroMetrics,
@@ -1139,6 +1359,7 @@ export function apply(ctx, config = {}) {
       // 当前线都在块里，capBlock 保证 ≤ budget。
       let hardgateHit = null;
       let hardgateProcedures = 0;
+      let hardgateProcedureList = [];
       if (hardgatePending && !fromArchive) {
         let procedures = [];
         try {
@@ -1150,6 +1371,7 @@ export function apply(ctx, config = {}) {
         finalText = rendered.block;
         hardgateHit = rendered.hit;
         hardgateProcedures = procedures.length;
+        hardgateProcedureList = procedures;
       }
       // B3 C6/C4：最终块（硬门块或 legacy 块）统一过 990 字车道并产出注入度量；
       // 该度量写进 recall-log（injectedChars/injectedTokens）与 gate-log（B1/C1）。
@@ -1214,7 +1436,7 @@ export function apply(ctx, config = {}) {
             turn,
             messageText: lastUserText,
             injected: logItems,
-            cards: loaded,
+            cards: directMode ? fastpathCards : loaded,
             edges: linksStore?.edges ?? [],
             now: Date.now(),
             config: cfg.links,
@@ -1264,6 +1486,8 @@ export function apply(ctx, config = {}) {
           hit: fromArchive ? true : hardgateHit === true,
           items: fromArchive ? archiveItems.length : result.items.length,
           procedures: fromArchive ? 0 : hardgateProcedures,
+          procedureNames: fromArchive ? [] : hardgateProcedureList.map((item) => String(item?.name ?? '')),
+          procedurePaths: fromArchive ? [] : hardgateProcedureList.map((item) => String(item?.path ?? '')),
           scanned: result.hits.eligible,
           extra: [turnBudget.evidence],
           metrics: laneMetrics,
@@ -1307,6 +1531,116 @@ export function apply(ctx, config = {}) {
     }
   }, { prepend: false });
 
+  // 2.1.0（集成 lane）volatile 连续性：外层包装监听器（prepend:true，在 identity-router 之外）。
+  // - 有宿主哨兵：每步在 next() 后的 decision 上挂 volatileMessages（不写 session、不改 kind），
+  //   step1 ≤990 / step>1 ≤400 / 子代理 ≤250（lane-core 模块经字符硬断言保证）。
+  // - 无哨兵：enabled:'auto' 不注入（2.0.0 行为）；显式 true 或 fallbackToPersistent:true 才回落 v0.2 持久块。
+  // - 审计：每轮聚合一行 continuity.jsonl + 一行 gate:'continuity' gate-log（evidence 带 cont 片段）。
+  const continuityRows = new Map(); // `${sessionId}\u0000${turn}` → record[]
+  const flushContinuity = (mapKey) => {
+    const records = continuityRows.get(mapKey);
+    if (!records || records.length === 0) return null;
+    continuityRows.delete(mapKey);
+    const sep = mapKey.lastIndexOf('\u0000');
+    const sessionId = sep >= 0 ? mapKey.slice(0, sep) : 'unknown';
+    const turn = sep >= 0 ? Number(mapKey.slice(sep + 1)) : 0;
+    if (typeof cfg.memoryRoot !== 'string' || cfg.memoryRoot === '') return null;
+    let row = null;
+    try {
+      row = writeTurnRow(cfg.memoryRoot, records, { turn })?.row ?? null;
+    } catch (error) {
+      warn('CONTINUITY_LOG_FAILED', error?.code ?? error?.message ?? error);
+      return null;
+    }
+    if (row) {
+      try {
+        appendGateLog(cfg.memoryRoot, {
+          sessionId,
+          turn: Number.isFinite(turn) ? turn : 0,
+          gate: 'continuity',
+          decision: row.mode === 'volatile' ? 'ok' : row.mode === 'fail' ? 'fail' : 'warn',
+          reason: String(row.mode ?? 'off'),
+          evidence: [continuityEvidence(row)],
+        });
+      } catch (error) {
+        warn('CONTINUITY_GATE_LOG_FAILED', error?.code ?? error?.message ?? error);
+      }
+    }
+    return row;
+  };
+  let continuity = null;
+  const getContinuity = async () => {
+    if (continuity) return continuity;
+    const factory = await getCreateUserMessage();
+    const readCards = async ({ maxCards, maxCardChars } = {}) => {
+      const limit = Number.isFinite(Number(maxCards)) ? Math.max(1, Number(maxCards)) : cfg.continuity.maxCards;
+      const cap = Number.isFinite(Number(maxCardChars)) ? Math.max(120, Number(maxCardChars)) : cfg.continuity.maxCardChars;
+      const list = getCards();
+      const picked = [];
+      let dropped = 0;
+      for (const card of list) {
+        if (picked.length >= limit) break;
+        if (!card || card.localOnly === true || typeof card.body !== 'string' || card.body.trim() === '') { dropped += 1; continue; }
+        let privacy = null;
+        try { privacy = privacyScan(`${card.title ?? ''}\n${card.body}`); } catch { privacy = null; }
+        if (privacy?.verdict === 'local_only') { dropped += 1; continue; }
+        picked.push({
+          title: card.title,
+          text: card.body.length <= cap ? card.body : `${card.body.slice(0, Math.max(1, cap - 1))}…`,
+          maxChars: cap,
+        });
+      }
+      return { cards: picked, dropped, source: 'memory-reader' };
+    };
+    continuity = createContinuityVolatile({
+      enabled: cfg.continuity.enabled !== false,
+      memoryRoot: cfg.memoryRoot,
+      createUserMessage: factory,
+      readCards,
+      personaHeader: cfg.continuity.personaHeader,
+      subagentIdentity: cfg.continuity.subagentIdentity,
+      maxCards: cfg.continuity.maxCards,
+      maxCardChars: cfg.continuity.maxCardChars,
+    });
+    return continuity;
+  };
+  // 2.1.0 裁定：无哨兵 + enabled:'auto' 时不注册包装监听器 → 2.0.0 的钩子数量保持不变
+  // （rc.4/rc.5 的「only the always-on hardgate handler」计数回归依赖这一点）。
+  const continuityActive = cfg.continuity.enabled === true
+    || (cfg.continuity.enabled !== false
+      && (probeVolatileHost() === true || cfg.continuity.fallbackToPersistent === true));
+  const registerContinuityWrapper = () => ctx.on('agent/pre-step', async (payload, next) => {
+    const decision = await next();
+    try {
+      if (!decision || decision.kind === 'reject') return decision;
+      const mode = cfg.continuity.enabled;
+      if (mode === false) return decision;
+      const hostVolatile = probeVolatileHost() === true;
+      if (!hostVolatile && mode !== true && cfg.continuity.fallbackToPersistent !== true) return decision;
+      const sessionId = sessionIdOf(payload);
+      const turn = Number.isFinite(Number(payload?.turn)) ? Math.max(0, Number(payload.turn)) : 0;
+      // turn 切换时先把上一轮聚合行落盘（turn/end 事件顺序由宿主决定，双保险）。
+      for (const mapKey of [...continuityRows.keys()]) {
+        const sep = mapKey.lastIndexOf('\u0000');
+        const otherTurn = sep >= 0 ? Number(mapKey.slice(sep + 1)) : NaN;
+        if (!Number.isFinite(otherTurn) || otherTurn !== turn) flushContinuity(mapKey);
+      }
+      const cont = await getContinuity();
+      const out = await cont.inject(payload, decision);
+      if (out?.continuity) {
+        const mapKey = `${sessionId}\u0000${turn}`;
+        const list = continuityRows.get(mapKey) ?? [];
+        list.push(out.continuity);
+        continuityRows.set(mapKey, list);
+      }
+      return out ?? decision;
+    } catch (error) {
+      warn('CONTINUITY_INJECT_FAILED', error?.code ?? error?.message ?? error);
+      return decision;
+    }
+  }, { prepend: true });
+  if (continuityActive) registerContinuityWrapper();
+
   // 首条用户消息 + 轮数 + 压缩标记
   ctx.on('session/event', (session, event) => {
     try {
@@ -1324,6 +1658,13 @@ export function apply(ctx, config = {}) {
       if (event?.type === 'turn/end') {
         const t = Number(event?.data?.turn);
         st.turn = Number.isFinite(t) ? Math.max(st.turn, t) : st.turn + 1;
+        // 2.1.0：一轮结束落盘 continuity 审计行（每轮一行，聚合全部 step 记录）。
+        // 按 turn 匹配而非 sessionId：payload 里未必带 session，记录里的 sessionId 可能是 unknown。
+        for (const mapKey of [...continuityRows.keys()]) {
+          const sep = mapKey.lastIndexOf('\u0000');
+          const rowTurn = sep >= 0 ? Number(mapKey.slice(sep + 1)) : NaN;
+          if (Number.isFinite(t) ? rowTurn === t : rowTurn === st.turn) flushContinuity(mapKey);
+        }
       }
       if (/compaction/i.test(String(event?.type ?? ''))) st.compacted = true; // 上线前先核事件名（WIRING §8）
     } catch (error) {

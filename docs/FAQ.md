@@ -8,13 +8,13 @@
 
 大概率是正常的。这个插件**没有自带界面**，默认 `mode: "log"` 也只会在后台写一行评估日志，不会弹窗、不会剪东西。
 
-按顺序确认：`dsh plugin --profile desktop list --depth 0` 有 `@jjh32456/longlive@2.0.0`；doctor 没有硬错误（退出码 0，或只有 engram 缺失导致的 1）；重启后新会话里能数到 34 个工具；聊到超过阈值后，`%USERPROFILE%\.dsh\longlive-memory\.longlive\logs\auto-truncate.log` 才出现评估行（默认阈值 12000000（≈60MB 日志；默认 dryrun 不切），所以短时间内没有是正常的）。
+按顺序确认：`dsh plugin --profile desktop list --depth 0` 有 `@jjh32456/longlive@2.3.1`；doctor 没有硬错误（退出码 0，或只有 engram 缺失导致的 1）；重启后新会话里能数到 34 个工具；聊到超过阈值后，`%USERPROFILE%\.dsh\longlive-memory\.longlive\logs\auto-truncate.log` 才出现评估行（默认阈值 12000000（≈60MB 日志；默认 dryrun 不切），所以短时间内没有是正常的）。
 
 如果这四样都没有，先看宿主启动 stderr 有没有 `1 entry did not activate`。
 
 ## 2. 侧栏没有「潜望镜」？
 
-「潜望镜」不是 longlive 本体自带的，它来自独立可选包 `@jjh32456/dsh-longlive-panel@2.0.0`。不装那个包，就永远不会有这个侧栏——这不是故障。2.0.0 面板侧只读状态接口（`PANEL_API_VERSION=3`；ROUTES 16、18 个受控动作）；「本轮想起」审计入口读 `.longlive/recall-log.jsonl`。
+「潜望镜」不是 longlive 本体自带的，它来自独立可选包 `@jjh32456/dsh-longlive-panel@2.1.0`。不装那个包，就永远不会有这个侧栏——这不是故障。2.0.0 面板侧只读状态接口（`PANEL_API_VERSION=3`；ROUTES 16、18 个受控动作）；「本轮想起」审计入口读 `.longlive/recall-log.jsonl`。
 
 装了还没有，按顺序查：
 
@@ -25,11 +25,11 @@
 
 ## 3. 工具列表里没有 22 个？
 
-22 是 longlive 自己注册的数量，不是「整个会话只有 22 个工具」。先确认你看的是**新会话**，且是装插件的那个 profile。
+22 是 longlive 自己注册的数量，不是「整个会话只有 27 个工具」。先确认你看的是**新会话**，且是装插件的那个 profile。
 
 - 一个都没有 → 插件没激活，看 stderr 的 `1 entry did not activate` 和紧随其后的错误。
 - 少几个 → 可能被 profile 的工具过滤挡住，或版本不是 1.8.10。
-- 只有 `engram_*` 缺失 → 那是可选依赖没装，和 22 个工具无关。
+- 只有 `engram_*` 缺失 → 那是可选依赖没装，和 27 个工具无关。
 
 ## 4. 401 和 404 到底差在哪？
 
@@ -86,13 +86,13 @@
 & $DSH plugin --profile desktop remove @jjh32456/longlive
 ```
 
-然后重启宿主，`list` 里不再出现即成功。卸载**不会**删 `longlive-memory`、会话的 `.bak-YYYYMMDD`、`session.v4.jsonl.zstd.archive/` 和 `.longlive/` 状态文件；要清就自己确认后手动删。面板是独立可选包 `@jjh32456/dsh-longlive-panel@2.0.0`，得单独 `remove @jjh32456/dsh-longlive-panel`。
+然后重启宿主，`list` 里不再出现即成功。卸载**不会**删 `longlive-memory`、会话的 `.bak-YYYYMMDD`、`session.v4.jsonl.zstd.archive/` 和 `.longlive/` 状态文件；要清就自己确认后手动删。面板是独立可选包 `@jjh32456/dsh-longlive-panel@2.1.0`，得单独 `remove @jjh32456/dsh-longlive-panel`。
 
 ## 10. 怎么确认它真的生效了，而不是「装了个寂寞」？
 
 四个独立证据，至少看到两个：
 
-1. `plugin list` 显示 `@2.0.0`；
+1. `plugin list` 显示 `@2.3.1`；
 2. doctor 没有硬错误（0，或只有 engram 缺失导致的 1）；
 3. 新会话能调用 `session_health`，返回里有 `sessionPath` / `events` / `visibleMessages`；
 4. 聊到超过阈值后，`auto-truncate.log` 出现评估行（`action` 是 `planned` / `dryrun-planned` / `none` 都算插件在评估）。

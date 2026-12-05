@@ -30,8 +30,12 @@ config:
 - 纯应答不刷屏：消息去掉空白/标点后 ≤6 字符且没有任务动词（如「好」「嗯」「ok」「继续」
   「谢谢」「收到」）→ 不强制召回，走原来的按轮次/话题切换路径。
 - 链路直连：`<memoryRoot>/.longlive/recall/links.jsonl` 里的「词 → 卡」边，按 `weight`
-  从高到低命中用户消息里的词（中文按子串、拉丁词按词边界）；**命中即注入**，日志记
-  `source:"link"`；之后仍跑一遍原来的 `chooseRecall` 补漏，同一张卡只注入一次。
+  从高到低命中用户消息里的词（中文按子串、拉丁词按词边界）；**命中即直连**：用
+  MemoryReader 只读命中卡的正文（`readHits`），本轮不再整树扫卡、不跑 embedding、
+  不跑 `chooseRecall` 补漏，日志记 `source:"link"`。0 命中/链路不可用才回落原链路
+  （`getCards` + `chooseRecall`），不会因为没命中而少召回。
+  `recall.links.linkSupplement: true` 是 opt-in 的 2.0.0 兼容模式（链路命中照旧，
+  之后再跑一遍 `chooseRecall` 补漏）；默认 `false` = 命中去补漏。
 - 每轮注入上限：≤5 张卡 / ≤2000 tokens（沿用 `chooseRecall` 的预算裁剪与 `minScore`）；
   已注入过的卡（`collectInjectedTexts`）去重；隐私命中卡（`local_only` / `privacyScan`）
   **整卡不注入**；召回异常 fail-open，不挡这一轮。
@@ -49,6 +53,7 @@ config:
     links:
       enabled: true          # 1.8.8 新增；false = 回落 1.8.7
       learn: true            # 在线学习（确认加权 / 否认减权 / 衰减）
+      linkSupplement: false  # 2.1.0：默认直连；true = 命中后再补一轮 chooseRecall（2.0.0 行为）
 ```
 
 ### ② 高频词学习（self-learning links）
@@ -187,7 +192,8 @@ config:
 
 - 每条真实用户任务消息都强制召回一次（`gate.why = "forced"`），不看上面那套门控；
 - 纯应答（≤6 字符且无任务动词）→ 不强制，回落上面那套；
-- 强制/周期触发都会先跑链路直连，再跑 `chooseRecall` 补漏。
+- 强制/周期触发都会先跑链路直连；2.1.0 默认命中即直连（不再跑 `chooseRecall` 补漏，
+  0 命中才回落原链路），`recall.links.linkSupplement:true` 才保留「命中 + 补漏」的旧行为。
 
 ## 注入放在哪、为什么看不见
 

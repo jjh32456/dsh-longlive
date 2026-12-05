@@ -94,7 +94,7 @@
 | `memory_index` | 重建 `INDEX.md` 的生成区 | `apply` 默认 `false` | 是（仅 apply，先备份） | L1 | 以为 dry-run 也会修 INDEX；手工改生成区后不重跑 |
 | `memory_consolidate` | 扫 journal，产出"哪段该进哪张卡"的**提案报告** | `since?`（默认 `memory-state.json` 的 `lastConsolidated`） | 是（`.longlive/reports/consolidate-<day>.md` + 状态） | L1 | 以为它会改卡——它只写报告，永不编辑卡片 |
 | `memory_reinforce` | 记一次真实使用：strength+1（≤9）、last_used=今天、revisions+1 | `path` 必填；`reason?` 默认"被真实使用" | 是（卡片 + `.longlive/backups/`） | L2 | 对同一张卡刷次数；把"我读了一遍"当"用成功了一次" |
-| `memory_forget` | 按衰减规则提议遗忘，`FORGET` 才执行（移入 archive/epochs，从不删除） | `confirm?`（缺省 = dry-run） | 是（备份、`tombstones.md`、`audit.log`、移动卡片） | L3 | 把 dry-run 当已归档；salience ≥5 的卡不会被提议，误以为工具坏了 |
+| `memory_forget` | 按衰减规则提议遗忘，`FORGET` 才执行（移入 archive/epochs，从不删除）；2.3.1 起执行前宿主还会向用户弹一次审批 | `confirm?`（缺省 = dry-run） | 是（备份、`tombstones.md`、`audit.log`、`records.jsonl`、移动卡片） | L3 | 把 dry-run 当已归档；以为模型自己传 `confirm:"FORGET"` 就能执行——2.3.1 起还要宿主用户审批 `allowed-once`，无审批通道即拒绝；salience ≥5 的卡不会被提议，误以为工具坏了 |
 | `memory_procedure` | 程序卡：save/list/get/report | `action` 必填；`name?`、`slug?`、`trigger?[]`、`when?`、`steps?[]`、`failureModes?`、`example?`、`salience?` 1..5、`strength?` 0..9、`outcome?`（report 必填）、`reason?`、`limit?` 默认 50（≤500） | 是（`procedures/<slug>.md`，旧版进备份） | L2 | 用 save 覆盖而不带旧字段（省略字段会保留旧值，这点是安全的）；对坏 frontmatter 的卡硬 save → `E_PROCEDURE_INVALID`，不会覆盖 |
 | `memory_recall` | 关键词/短语混合检索卡片 | `query` 必填；`topK` 默认 3（夹到 1..20）；`room?`（`topics`/`journal` 或其子目录）；`status?` 默认 `active+locked`，可选 `archived`/`any` | 否 | L0 | 空 query → `E_RECALL_EMPTY_QUERY`；没命中返回 `ok:true, results:[]`（不是错误） |
 
@@ -105,6 +105,23 @@
   半对标记 → `E_INDEX_MARKERS`。
 - `memory_forget` 的审计行是 TAB 分隔的 `ISO \t action \t object \t result`，写在
   `<memoryRoot>/.longlive/audit.log`，可以直接 `Import-Csv -Delimiter "`t"` 看。
+- **2.3.1 · 遗忘执行要用户审批**：模型自己传 `confirm:"FORGET"` 只是「模型确认」，
+  真执行还要宿主用户审批（`approval` 服务返回 `allowed-once`）：
+  - 审批请求/授予/拒绝/执行放行各写一行 `.longlive/audit/records.jsonl`
+    （`forget-approval-requested` / `forget-approval-granted` / `forget-approval-denied` /
+    `forget-execute-approved`，`readerTier:"host"`），错误码 `E_FORGET_APPROVAL_*`；
+  - 没有审批通道（headless / 子代理 / 无 agent 会话）→ 直接拒绝执行，不静默放行；
+  - dry-run（不带 `confirm`）不弹审批，行为与 2.3.0 相同。
+- **2.3.1 · 遗忘逾期 N=7 天**：每日 dry-run 会维护 `state.forgetPending`；
+  某张提案卡从「首见日」起满 **7 天**仍未执行即算逾期（`FORGET_PENDING_OVERDUE_DAYS=7`，
+  `src/memory/forget-pending.js`）。逾期升级写一行 `memory_forget_overdue` 到
+  `.longlive/audit/records.jsonl`（只在「未逾期 → 逾期」跃迁写一次），
+  B2 报告 `forget-pending-<day>.md` 增加「逾期升级」段；报告里的 `tags` 段已脱敏
+  （`redactForgetReportText`，2.3.1 C2b）。
+- **2.3.1 · 多实例检测**：`detectMultiInstance()`（`src/live.js`）读取
+  `<memoryRoot>/.longlive/live/` 心跳 + 同 host pid 存活，发现同 `memoryRoot`
+  还有别的活实例时披露并把 round-first 建议降为 `shadow`（`recommendation.roundFirstMode`）；
+  只读，不写注册表。
 - `memory_recall` 的排序是确定性的：title×5 + tags×3 + 正文词频（封顶 3）+ 整句加分 + 字符 bigram
   Dice；同一棵树、同一 query 字节级可复现。
 
@@ -116,7 +133,7 @@
 |---|---|---|
 | `memory_save` | engram 插件 | 本插件只在 R1 里拦它（`routerRuntime: on` 时可能拒绝高风险写） |
 | `send_meme` / `web_search` / `acp_*` | 宿主或其他插件 | 与本插件无关，不要写进本插件的运维文档当能力 |
-| `router_status` / `router_tick` / `router_ask` / `router_report` | 本插件（1.1.0，默认关闭） | `routerEnabled: true` 才注册；打开后 22→26。`routerProposalEnabled: true` 再加 `router_propose` / `router_proposals` / `router_apply`（26→29）；这三个里的 apply 还要 `routerApplyEnabled: true` 才真正写盘。默认配置下**一个都不会出现** |
+| `router_status` / `router_tick` / `router_ask` / `router_report` | 本插件（1.1.0，默认关闭） | `routerEnabled: true` 才注册；打开后 22→26。`routerProposalEnabled: true` 再加 `router_propose` / `router_proposals` / `router_apply`（31→34）；这三个里的 apply 还要 `routerApplyEnabled: true` 才真正写盘。默认配置下**一个都不会出现** |
 | 常驻守护 / 定时任务 | **没有** | 1.1.0 仍不注册计划任务、不起 daemon。RouterService 是插件进程内的后台服务，随 `apply()` 起停；`auto-truncate-run.ps1` 是**一次性**脚本（见 `OPERATIONS.md`） |
 | scope 打分 / 过滤器 | **规划中** | 面板"过滤器决策"页 `implemented:false`；没有对应工具或配置（Router 的 L1/L2 是上下文注入，不是 scope 打分） |
 

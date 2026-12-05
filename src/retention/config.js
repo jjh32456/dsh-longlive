@@ -4,6 +4,18 @@
 // `dryRun` stays true until an operator explicitly opts into deletion. Every
 // number is clamped here (one source of truth for config schema, docs and
 // tests) so a typo can never turn a limit into a negative deletion window.
+//
+// 2.3.1 C3 (docs/why the default stays off — do not flip it silently):
+// `enabled: false` is a safety default, not an unfinished feature. The janitor
+// is the only component allowed to *delete* memory layers (hot layer truncation,
+// tool-output retention, index artifacts, handoff/backup pruning); once enabled
+// with `dryRun: false` it removes data outside the human-reviewed forget path
+// (forget only ever renames/backs up). Default off therefore means: a fresh or
+// upgraded install can never lose memory records merely by starting the host.
+// An operator must opt in twice — `enabled: true` (register the schedule) and
+// `dryRun: false` (allow deletion) — and `runOnStart: false` keeps the first
+// tick away from process start. Any change to these defaults needs a test that
+// proves the double opt-in (see test/retention.test.mjs) before it can land.
 
 export const GIB = 1024 * 1024 * 1024;
 

@@ -169,9 +169,10 @@ export function buildRuleDraft({
     return result.text;
   };
 
-  const userItem = items.find((item) => item.kind === 'message' && item.role === 'user' && item.text.trim() !== '');
-  const rawUserText = userItem ? userItem.text : '';
-  const userText = sanitize(rawUserText, 300) ?? '';
+  // 2.3.1 B3（模板去原文）：用户原句只用于判定会话是否「有任务」，绝不进入候选——
+  // 不引用、不摘要、不截断。候选的四段文本 + name + trigger 全部由结构化描述
+  // （工具名 / 工具链 / 轮次与调用统计）生成，因此候选正文与 sidecar 都不会出现
+  // 用户原文片段（样例审计见 test/autoprocedure/a-mode.test.mjs test 11）。
 
   const evidence = [];
   const steps = [];
@@ -233,27 +234,25 @@ export function buildRuleDraft({
     return { eligible: false, reason: 'no_steps', stats };
   }
 
-  const trigger = triggerCandidates(userText, calledToolNames).slice(0, 5);
+  // 结构化 trigger：只取工具名（确定性、已过隐私门），不再从用户原句分词。
+  const trigger = triggerCandidates('', calledToolNames).slice(0, 5);
   if (trigger.length === 0) {
     return { eligible: false, reason: 'no_trigger', stats };
   }
 
   const toolSequence = calledToolNames.join(' → ') || '（未记录工具名）';
-  const when = userText !== ''
-    ? `当用户提出与「${clip(userText, 120)}」类似的任务时，按本次成功路径执行。`
-    : `当需要复现本次工具链（${toolSequence}）时使用。`;
+  const when = `当需要完成同类任务（本次工具链：${toolSequence}）时，按本次成功路径执行。`;
   const failureModes = failureLines.length > 0
     ? failureLines.join('\n')
     : '（本次轨迹未记录失败；成功路径见「怎么做」，复用时仍需自行验证。）';
   const example = `第 ${turn} 轮，共 ${completed.length} 次工具调用（成功 ${successful.length} 次）。`
-    + `工具序列：${toolSequence}。`
-    + (userText !== '' ? `触发任务：${clip(userText, 80)}。` : '');
+    + `工具序列：${toolSequence}。`;
   const cleanWhen = sanitize(when, 600) ?? `当需要复现本次工具链（${toolSequence}）时使用。`;
   const cleanFailure = sanitize(failureModes, 1000) ?? '（本次轨迹未记录失败。）';
   const cleanExample = sanitize(example, 600) ?? `第 ${turn} 轮：${toolSequence}。`;
 
-  const baseName = userText !== '' ? clip(userText, 60) : toolSequence;
-  const name = clip(`自动候选·第${turn}轮：${baseName}`, RULES_NAME_MAX);
+  // 2.3.1 B3：name 同样只用结构化描述（工具链），不含用户原文。
+  const name = clip(`自动候选·第${turn}轮：${toolSequence}`, RULES_NAME_MAX);
   const slug = slugOf(sessionId, turn);
 
   return {

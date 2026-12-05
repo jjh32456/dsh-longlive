@@ -230,12 +230,19 @@ Copy-Item -LiteralPath $BAK -Destination $S -Force
 - 反模式：升级/降级后"顺手恢复一下记忆"——会把升级后新增的卡片和状态一起抹掉。
   0.8.0 的升级不需要动记忆根。
 
+- **2.3.0 起自动保留**：state 每次写入前按「30 天 / ≤2 GiB / sha256 去重」清理 `.longlive/backups/`，
+  并给 STATE.md、INDEX.md 等根文件留快照（`backup-meta.json` 记账）；被清理的备份写 `backup.retention` 审计行。
+  策略是内部默认值，2.3.0 不提供配置键。
+- **恢复演练（只读）**：`node scripts/restore-drill.mjs --root <memoryRoot> [--dir .longlive/backups] [--out <dir>] [--json]`。
+  D1–D5 检查备份清单、备份可读、卡片哈希、state 结构、根文件快照；只写 `--out` 目录，退出 0 = PASS、1 = FAIL。
+  演练只回答「备份能否恢复」，真正的覆盖仍走本节手工流程。
+
 ### 5.3 插件本体
 
 - 回滚三件套：`package.json`、`pnpm-lock.yaml`、`cordis.patch.yml`（profile 下）。
   三个一起恢复，再 `pnpm install --prefer-offline`，然后启动两次。
 - 别只改 `package.json` 不恢复 lock——版本会漂。
-- 恢复后确认：`--dump-config` 只有一个 `session-longlive` 条目、22 个工具、stderr 无
+- 恢复后确认：`--dump-config` 只有一个 `session-longlive` 条目、27 个工具、stderr 无
   `did not activate`。
 
 ---
@@ -244,7 +251,7 @@ Copy-Item -LiteralPath $BAK -Destination $S -Force
 
 ### 6.1 升级
 
-1. 校验 tgz：大小、sha256、`package.json` 里的版本号（本版 = `1.8.10`）。
+1. 校验 tgz：大小、sha256、`package.json` 里的版本号（本版 = `2.3.1`）；也可用 `node scripts/assert-install.mjs --profile "<PROFILE>" --tgz "<TGZ>" --pack-receipt "<pack.json>" --mode all` 做装后核对。
 2. 停应用（不是"关窗口"，确认进程没了）。
 3. `dsh plugin --profile desktop add "file:<tgz 绝对路径>"`；不要同时跑第二条安装命令。
 4. 启动**两次**；第二次仍无 `1 entry did not activate` 才算激活。
@@ -279,7 +286,7 @@ Copy-Item -LiteralPath $BAK -Destination $S -Force
 | 应用 exe | 不要假设应用装在固定目录 | `autoTruncate.appExe` 写本机实际路径；runner 也会用 `request.app.exe` |
 | node | 本机 `node` 可能不在 PATH | runner 依次找 `DSH_NODE`、应用运行时目录、PATH；手工调 CLI 时用应用自带 node |
 | sessions 根 | runner 默认 `$DSH_HOME/sessions`，否则 `%USERPROFILE%\.dsh\sessions` | 自定义过就用 `-SessionsRoot`；越界会 `SESSION_PATH_OUTSIDE_ROOT`（exit 2） |
-| 面板（@jjh32456/dsh-longlive-panel@2.0.0） | 插件配了 `memoryRoot` ≠ 面板读同一个根 | 面板单独配 `memoryRoot`/`sessionsRoot`，或用 `DSH_LONGLIVE_MEMORY_ROOT` |
+| 面板（@jjh32456/dsh-longlive-panel@2.1.0） | 插件配了 `memoryRoot` ≠ 面板读同一个根 | 面板单独配 `memoryRoot`/`sessionsRoot`，或用 `DSH_LONGLIVE_MEMORY_ROOT` |
 | 路径分隔符 | YAML 双引号里的 `\` 是转义 | 用 `/` 或单引号 |
 
 跨机器复制记忆库时：先停两边应用，复制后跑 `memory_index`（dry-run）+ `memory_recall` 冒烟；
@@ -300,7 +307,7 @@ Copy-Item -LiteralPath $BAK -Destination $S -Force
 3. **不要手工删 inflight/tmp**。宿主的 `sweepInflight(home)` 在启动时收尾或回滚
    （`recoverOnStart !== false`，`src/index.js:230-236`）；先让宿主启动一次，再看它们是否消失。
 4. **启动宿主一次，立刻看三件事**：
-   - 22 个工具在（工具列表）；
+   - 27 个工具在（工具列表）；
    - `session_health` 对目标会话返回 `status: ok`（不是 `corrupt`/`missing`）；
    - `auto-truncate.log` 没有新的 `exception`。
 5. **结构校验**：对每个最近被截断过的会话跑 `verify-truncation.mjs`。`VIOLATIONS=0` 才继续；
@@ -437,3 +444,83 @@ Copy-Item -LiteralPath $BAK -Destination $S -Force
 
 回滚前先复制当前文件留证；回滚后跑一次 `verify-truncation`，再启动宿主。
 回滚不会改 `surgery-state.json`——它是历史回执，不要为了「看起来干净」删掉它。
+
+---
+
+## 11. 2.3.0 维护槽与随包运维脚本
+
+2.3.0 把几件原来靠人记得的维护动作接进 maintenance 批次，并让常用运维动作有随包命令。
+默认一律取安全侧：只报告的默认开，会改写记忆的默认要显式命令。
+
+> 2.3.1 为「记忆 / 回忆 / 遗忘」修复版，不新增维护槽与运维脚本；修复清单与验收证据待回填（TBD，见 `CHANGELOG.md` 2.3.1 段与 `docs/CLAIMS-EVIDENCE.md` §H）。
+
+### 11.1 自动维护槽
+
+| 槽位 | 触发 | 作用 | 默认 | 怎么关 |
+| --- | --- | --- | --- | --- |
+| B1b 提案补跑 | 跨日补跑（state 里 `lastAutoResolveAttemptDate` 与 `lastAutoResolveDate` 不一致） | 消化 consolidation 提案：accepted/rejected/reviewed + mutation 审计 | 开 | `consolidate.autoResolveProposals: false` |
+| B6 冲突扫描 | 每日一次（按日记 `lastConflictScanDate`，幂等） | 新卡写入/合并后扫候选，落 `.longlive/conflicts/candidates.jsonl` | 开 | `autoMaintenance.conflictScan: false` |
+| 遗忘衰减 | 每日一次 | **只出报告** `.longlive/forget-decay-pending-<day>.md` | 开（只报告） | 删报告不会触发执行；执行永远要人工 confirm |
+| journal 轮转 | capture 之后 | 月文件超限按时段轮转，失败写 errors | 开 | — |
+
+B1b 与 B6 都幂等：同一天重跑不会重复写。`state.forgetRuns` 记账的是「报告跑了几次」，
+不是「立了几块碑」——遗忘执行链在任何情况下都会抛 `E_FORGET_SCHEDULER_EXECUTED`（fail-closed）。
+
+### 11.1a 2.3.1 遗忘执行链与安全默认
+
+- **真执行要用户审批**：`memory_forget {confirm:"FORGET"}` 到的只是模型确认；真执行前
+  `forget-v2.executeForget` 会向宿主 `approval` 服务请求一次用户审批（`allowed-once`）。
+  无审批通道（headless / 子代理 / 无 agent 会话）一律拒绝执行，错误码
+  `E_FORGET_APPROVAL_UNAVAILABLE`；请求/授予/拒绝/放行各写一行 `.longlive/audit/records.jsonl`
+  （`forget-approval-requested` / `-granted` / `-denied` / `forget-execute-approved`）。
+  dry-run（不带 `confirm`）不弹审批，行为与 2.3.0 相同。
+- **逾期 N=7 天**：每日 dry-run 维护 `state.forgetPending`；提案卡从首见日起满 **7 天**仍未执行
+  即算逾期（`FORGET_PENDING_OVERDUE_DAYS`，`src/memory/forget-pending.js`）。只在
+  「未逾期 → 逾期」跃迁写一行 `memory_forget_overdue` 审计（`.longlive/audit/records.jsonl`），
+  B2 报告 `forget-pending-<day>.md` 增加「逾期升级」段并披露逾期计数。
+- **报告脱敏**：B2 报告里的 `tags:` 段统一走 `redactForgetReportText` → `tags: （已脱敏）`，
+  报告仍过 `scanReportPrivacy`（绝对路径 / 家目录 / UUID 检查）。2.3.1 残留修复后
+  `tombstones.md`（`forget.js#tombstoneLine`、`forget-v2#richTombstoneLine` 两处渲染）也走
+  同一函数——墓碑行同样是可被复制/外传的记忆产物；in-memory 提案对象 `epitaph.affects` 保持原样。
+- **多实例检测**：`detectMultiInstance()`（`src/live.js`）读 `.longlive/live/` 心跳与同 host
+  pid 存活；发现同 `memoryRoot` 其它活实例时披露，并给出 round-first 降为 `shadow` 的建议
+  （`recommendation.roundFirstMode`）。只读，不写注册表、不改配置。
+- **retention 默认关**：`RETENTION_DEFAULTS.enabled=false` 且 `dryRun=true`、`runOnStart=false`
+  是刻意的双保险——retention 是唯一会删除热层 / 工具输出等记忆产物的组件，必须由运维显式
+  两级 opt-in（`enabled:true` 注册调度 + `dryRun:false` 才真删）；2.3.1 不改默认，只把理由
+  写进 `src/retention/config.js` 头注释与本文件。
+
+### 11.2 随包脚本
+
+| 脚本 | 用途 | 关键参数 | 退出码 |
+| --- | --- | --- | --- |
+| `scripts/install-230.mjs` | 安装 / 校验 / 回滚 / 卸载，失败自动回滚快照 | `install --profile <dir> --tgz <tgz> [--panel-tgz <tgz>] [--dry-run] [--json] [--receipt <f>]`；`verify --profile <dir> --tgz <tgz>`；`rollback --profile <dir> [--backup <dir>\|--last]`；`uninstall --profile <dir>` | 0 成功 / 1 运行期失败（已回滚）/ 2 用法前置错误（未写盘） |
+| `scripts/watchdog-230.mjs` | 世代健康检查（端口 + generation） | `check --state <generation.json> [--previous-receipt <f>] [--receipt <out>] [--json]` | 0 healthy/restarted_healthy / 1 其余判决 / 2 配置错误 |
+| `scripts/restore-drill.mjs` | 备份恢复演练（只读） | `--root <memoryRoot> [--dir .longlive/backups] [--out <dir>] [--json]` | 0 PASS / 1 FAIL |
+| `scripts/run-autoresolve.mjs` | 手动触发提案自动消化 | `--memory-root <dir> [--consolidate] [--max-accept 100] [--max-accept-new 10] [--max-span 10] [--max-text 800] [--json]` | 0 成功 / 1 失败 |
+| `scripts/backlog-report.mjs` | 只读看积压（sidecar + 复算 drift） | `--memory-root <dir> [--json]` | 0 成功 / 1 读失败 |
+| `scripts/rebuild-index.mjs` | 手动全量重建 INDEX + 事件索引 | `--memory-root <dir> [--apply] [--force] [--skip-events] [--events-only] [--json]`（默认 dry-run） | 0 成功 / 1 失败 |
+| `scripts/assert-install.mjs` | 装后内容核对（content-id / files-tree / 全部） | `--profile <dir> --tgz <tgz> --pack-receipt <pack.json> [--mode all]` | 0 PASS / 1 FAIL（列全） / 2 用法错误 |
+
+`scripts/lib/eng-common.mjs` 是上面三个工程脚本共用的公共件（tgz 读写、脱敏、fail-closed 工具），
+随包但不直接调用。`scripts/install-drill-230.mjs` 是挂在仓库里的「合成干净树全链演练」，
+用 `--package-root` 指向源码树，不随包；2.1.0/2.2.0 的门禁与评测脚本
+（`check-no-personal-strings.mjs`、`scan-privacy.mjs`、`scan-abs-portable.mjs`、`lint-plugin-independence.mjs`、
+`golden-eval.mjs`、`eval-all.mjs`、`answer-eval/*`）同样仓库-only。
+
+装前演练顺序：先在合成干净树跑 `install-drill-230.mjs` 全链 PASS，再对真实 profile 跑
+`install-230.mjs install --profile <profileDir> --tgz <tgz> --receipt <file>`；
+任何一步失败先看 receipt 里的 `rolledBack`，不要手工删目录。
+
+### 11.3 WAL / crashRecovery 默认关
+
+2.3.0 的 state 写默认走「租约 + 原子写 + 定向回滚」，**不创建** `.longlive/index` 下的 WAL：
+只有显式传 `crashRecovery: true`（`updateState(root, patch, { crashRecovery: true })`）才写意图日志。
+默认关的原因：默认路径不能给从未开过索引的调用者造出索引目录（2.2.0 的兼容承诺）。
+打开后的崩溃恢复语义见 `SPEC.md` §9.4；没有显式开启时，断电恢复按 §8 检查单做。
+
+### 11.4 面板 #28 工作帧
+
+`GET /api/longlive/workframe` 只读返回脱敏后的工作帧；无文件回 `E_WORKFRAME_ABSENT`，
+超过 24h 标 stale。该路由没有写入口，工作帧由 `src/memory/task-state.mjs` 在工具步骤中写入，
+跨 mid-session compaction 不会补注（只在新进程或新会话首步重新水合）。

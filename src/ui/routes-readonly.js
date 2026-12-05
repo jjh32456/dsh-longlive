@@ -1,7 +1,7 @@
-// src/ui/routes-readonly.js — M2-F 面板只读数据面（16 条 /api/longlive/*）
+// src/ui/routes-readonly.js — M2-F 面板只读数据面（28 条 /api/longlive/*）
 //
 // 契约（MEMORY-RECALL-V2-PROPOSAL v2.6.3 §12.3 / §12.7-G2/G3/G4 / §12.11-R9）：
-//   22 条只读路由，全部过同一道能力令牌门（panel-auth），面板只走 HTTP、
+//   28 条只读路由，全部过同一道能力令牌门（panel-auth），面板只走 HTTP、
 //   不直连 SQLite、不读 `.longlive/` 之外的路径。
 //   #16 GET /api/longlive/integrity 返回 R8 manifest 校验状态；ok=false 时
 //   **只读展示保留**，动作面由 actions.js 判 401 E_PANEL_INTEGRITY。
@@ -24,6 +24,13 @@ import { readRecallLogRows, summarizeRecallRows } from '../recall/explain.mjs';
 import { readChannels } from '../role/channels.js';
 import { readAttentionView, readPersonalityView, readRelationshipsView } from '../role/readers.js';
 import { readHandoffBoard } from '../handoff/store.js';
+import {
+  renderTaskStateLine,
+  sanitizeAnchorFile,
+  sanitizeTaskText,
+  TASK_STATE_FRESH_MS,
+  TASK_STATE_SCHEMA,
+} from '../memory/task-state.mjs';
 
 import { REVIEW_SCHEMA, normalizeReviewRow } from './actions.js';
 
@@ -33,7 +40,7 @@ export const EVENTS_LIMIT_MAX = 200;
 export const LOG_LIMIT_MAX = 200;
 
 /** Producer module that will fill each file in later M2 slices (Gate-1 honesty). */
-/** R4 P1-6：27 条只读路由的显式 id 预留表（先冻结名字与 id，实现按表注册，不改号段）。 */
+/** R4 P1-6：28 条只读路由的显式 id 预留表（先冻结名字与 id，实现按表注册，不改号段）。 */
 export const ROUTE_ID_BY_NAME = Object.freeze({
   flags: 1,
   board: 2,
@@ -65,6 +72,8 @@ export const ROUTE_ID_BY_NAME = Object.freeze({
   personality: 26,
   // 27 release-check：channels
   channels: 27,
+  // 28 W5 体验：workframe（2.3.0 W2.4 task-state 只读展示）
+  workframe: 28,
 })
 
 export const READONLY_ROUTES = Object.freeze([
@@ -97,6 +106,8 @@ export const READONLY_ROUTES = Object.freeze([
   { id: 26, path: '/api/longlive/personality', schema: 'personality/v1', producer: 'src/role/personality.js（state-truth）', dynamic: false },
   // #27 channels：release-check 注册（state-truth 只提供 src/role/channels.js#readChannels 读取器）。
   { id: 27, path: '/api/longlive/channels', schema: 'channels/v1', producer: 'src/role/channels.js#readChannels（state-truth 读取器）+ release-check 注册 #27', dynamic: false },
+  // #28 workframe：W5 体验只读展示（W2.4 写 `.longlive/workframe/current.json`；面板不新增写路径）。
+  { id: 28, path: '/api/longlive/workframe', schema: 'workframe/v1', producer: 'src/memory/task-state.mjs#createTaskStateStore（W2.4 写、W5 只读展示，脱敏）', dynamic: false },
 ]);
 
 /** G3 detail route lives under #12 (one logical route, exact list + `/<id>`). */
@@ -471,6 +482,52 @@ function createDefaultReaders(options) {
     personality: () => readPersonalityView({ memoryRoot, now, auditKey }),
     // #27 channels：只读状态（1.8.0 只做宿主内注册与只读，不接真实 QQ 协议，§16.7）。
     channels: () => readChannels({ memoryRoot, now, auditKey }),
+    // #28 workframe：只读展示 `.longlive/workframe/current.json`（W2.4 写、W5 面板展示）。
+    // 隐私：面板只回显已 scrub 的短字段，再洗一遍；不暴露 store.inspect() 的 memoryRoot/file 绝对路径；
+    // anchorFiles 只回 basename；未知字段一律不回显（白名单）。不新增任何写路径。
+    workframe: () => {
+      const read = readJson(path.join(base, 'workframe', 'current.json'));
+      if (!read.ok) {
+        return {
+          schema: 'workframe/v1',
+          present: false,
+          code: read.code === 'ENOENT' ? 'E_WORKFRAME_ABSENT' : read.code,
+        };
+      }
+      const raw = read.value && typeof read.value === 'object' && !Array.isArray(read.value) ? read.value : null;
+      if (raw === null || raw.schema !== TASK_STATE_SCHEMA) {
+        return { schema: 'workframe/v1', present: false, code: 'E_WORKFRAME_SCHEMA' };
+      }
+      const updatedMs = typeof raw.updatedAt === 'string' ? Date.parse(raw.updatedAt) : NaN;
+      const ageMs = Number.isFinite(updatedMs) ? Math.max(0, now().getTime() - updatedMs) : null;
+      const waiting = raw.waitingFor;
+      const waitingFor =
+        waiting && typeof waiting === 'object' && (waiting.kind === 'decision' || waiting.kind === 'question')
+        && typeof waiting.text === 'string' && waiting.text.trim() !== ''
+          ? { kind: waiting.kind, text: sanitizeTaskText(waiting.text, { maxChars: 60 }) }
+          : null;
+      const anchorFiles = Array.isArray(raw.anchorFiles)
+        ? [...new Set(raw.anchorFiles.map((file) => sanitizeAnchorFile(file)).filter(Boolean))].slice(0, 5)
+        : [];
+      const view = {
+        schema: 'workframe/v1',
+        present: true,
+        // 24h 之外标 stale（与 W2.4 注入的新鲜度窗口同口径），仍只读展示，不让旧任务“假装新鲜”。
+        fresh: ageMs !== null && ageMs <= TASK_STATE_FRESH_MS,
+        stale: !(ageMs !== null && ageMs <= TASK_STATE_FRESH_MS),
+        updatedAt: Number.isFinite(updatedMs) ? new Date(updatedMs).toISOString() : null,
+        ageMs,
+        sessionId: sanitizeTaskText(raw.sessionId, { maxChars: 64 }),
+        turn: Number.isInteger(raw.turn) && raw.turn >= 0 ? raw.turn : 0,
+        step: Number.isInteger(raw.step) && raw.step >= 0 ? raw.step : 0,
+        frameId: typeof raw.frameId === 'string' ? sanitizeTaskText(raw.frameId, { maxChars: 32 }) : null,
+        doing: sanitizeTaskText(raw.doing),
+        waitingFor,
+        nextStep: sanitizeTaskText(raw.nextStep),
+        anchorFiles,
+      };
+      return { ...view, preview: renderTaskStateLine(view) };
+    },
     integrity: () => {
       if (options.integrity && typeof options.integrity.status === 'function') {
         return { schema: 'integrity/v1', ...options.integrity.status() };
@@ -643,6 +700,7 @@ export function createReadonlyRouter(options = {}) {
     [25, () => readers.relationships()],
     [26, () => readers.personality()],
     [27, () => readers.channels()],
+    [28, () => readers.workframe()],
   ]);
   for (const route of READONLY_ROUTES) {
     if (!HANDLERS_BY_ID.has(route.id)) {
@@ -673,7 +731,7 @@ function warnOnce(key, error) {
 }
 
 /**
- * Register the 16 read-only routes on the host Web server.
+ * Register the 28 read-only routes on the host Web server.
  * A profile without a Web server simply gets no route; activation never depends on it.
  */
 export function registerReadonlyRoutes(ctx, options = {}) {
@@ -737,7 +795,7 @@ export function registerReadonlyRoutes(ctx, options = {}) {
         }
       }
       // G3 detail route (`/api/longlive/distill/<id>`) is served by a prefix
-      // route so it does not widen the documented 16-route count.
+      // route so it does not widen the documented 28-route count.
       try {
         const dispose = webServer.register({ kind: 'prefix', path: DISTILL_DETAIL_PREFIX, handler: handleRequest });
         if (typeof dispose === 'function' && typeof webCtx.effect === 'function') {

@@ -16,11 +16,29 @@
 // rewritten atomically, one three-question epitaph per card (reason / affects /
 // stillUseful), BEFORE that card moves; the move is rename — never unlink/rm.
 // One audit line records the run.
+//
+// 2.3.1 (C1, R3-F07): execution now additionally requires a host-user approval
+// grant (config.forgetApproval, only issued by the host approval channel through
+// forget-v2.executeForget). `confirm: "FORGET"` alone is the model's own
+// declaration: it is recorded separately (modelConfirm) from the user approval
+// (userApproval) and never triggers a move by itself.
+//
+// 2.3.1 (C2, R3-F08): a dry-run also tracks how long each proposal has been
+// pending (firstSeen) and escalates once it is >= FORGET_PENDING_OVERDUE_DAYS
+// (7) days old — see forget-pending.js; no state/audit write happens on a root
+// that has no memory-state.json (the legacy "dry-run writes nothing" contract).
 
 import fs from 'node:fs';
 import path from 'node:path';
 
 import { appendAuditRecord, resolveAuditKey } from './audit-records.js';
+import {
+  FORGET_APPROVAL_AUDIT, assertForgetApproval, forgetApprovalSummary,
+} from './forget-approval.js';
+import {
+  FORGET_PENDING_OVERDUE_DAYS, computeForgetPending, recordForgetPendingEscalation,
+} from './forget-pending.js';
+import { redactForgetReportText } from './forget-privacy.js';
 import { isProtectedPath } from './retention.js';
 import { memoryRootFromConfig, resolveInside, relativePath, memoryError } from './paths.js';
 import { withWriteEvidence as landWithWriteEvidence, UNIMPLEMENTED_CODE as LAND_UNIMPLEMENTED_CODE } from './land.mjs';
@@ -148,8 +166,10 @@ function tombstoneLine(now, item, backupRel) {
   const stillUseful = backupRel
     ? `${item.epitaph.stillUseful}；备份 ${backupRel}`
     : `${item.epitaph.stillUseful}；执行时先备份到 .longlive/backups/`;
+  // 2.3.1 C2b（R3-F08 残留）：tombstones.md 也是可被复制/外传的记忆产物，
+  // `affects` 里的 `tags: a, b` 原文在渲染边界脱敏；in-memory 提案对象保持原样。
   return `- ${isoStamp(now)} | ${item.path} | ${item.kind} | reason: ${item.epitaph.reason}` +
-    ` | affects: ${item.epitaph.affects} | stillUseful: ${stillUseful} | recoverable: ${item.destRel}`;
+    ` | affects: ${redactForgetReportText(item.epitaph.affects)} | stillUseful: ${stillUseful} | recoverable: ${item.destRel}`;
 }
 
 function proposalFor(card, todayDay) {
@@ -222,13 +242,25 @@ export function forgetStatus(args = {}, config = {}) {
   try { state = readState(root); } catch { state = null; }
   const runs = Array.isArray(state?.forgetRuns) ? state.forgetRuns : [];
   const scaffold = forgetScaffold(root);
+  const pendingState = state?.forgetPending && typeof state.forgetPending === 'object' ? state.forgetPending : null;
+  const pendingOverdue = Array.isArray(pendingState?.overdue) ? pendingState.overdue : [];
+  const approval = forgetApprovalSummary();
   return {
     ok: true,
     status: 'forget-status',
     readOnly: true,
     root,
     enabled: true,
-    executeRequires: `confirm:"${CONFIRM_WORD}" + host auditKey`,
+    executeRequires: `confirm:"${CONFIRM_WORD}" + host auditKey + host user approval (approval:allowed-once)`,
+    approval,
+    pending: {
+      schema: 'forget-pending/v1',
+      overdueDays: FORGET_PENDING_OVERDUE_DAYS,
+      tracked: Array.isArray(pendingState?.items) ? pendingState.items.length : 0,
+      overdue: pendingOverdue.length,
+      escalated: pendingState?.escalated === true,
+      items: pendingOverdue,
+    },
     runs: runs.slice(-20),
     runCount: runs.length,
     lastRun: runs.length > 0 ? runs[runs.length - 1] : null,
@@ -237,8 +269,8 @@ export function forgetStatus(args = {}, config = {}) {
     backupsExists: fs.existsSync(backupsDir(root)),
     scaffold,
     message: runs.length > 0
-      ? `遗忘路径已启用；已记录 ${runs.length} 次（真实/ dry-run），最近一次 ${runs[runs.length - 1]?.at ?? 'unknown'}`
-      : '遗忘路径已启用但尚未运行；dry-run 有 state 时会记录，执行需 confirm:"FORGET" + host key',
+      ? `遗忘路径已启用；已记录 ${runs.length} 次（真实/ dry-run），最近一次 ${runs[runs.length - 1]?.at ?? 'unknown'}；执行需 confirm:"${CONFIRM_WORD}" + 宿主用户审批`
+      : `遗忘路径已启用但尚未运行；dry-run 有 state 时会记录；执行需 confirm:"${CONFIRM_WORD}" + host key + 宿主用户审批`,
   };
 }
 
@@ -316,24 +348,40 @@ function memoryForgetLegacy(args = {}, config = {}) {
     // the memory root already has a state file, record the dry-run there; a
     // fresh fixture root stays byte-identical (legacy tests).
     let dryRunRecord = null;
+    let pending = null;
     try {
       if (fs.existsSync(path.join(root, '.longlive', 'memory-state.json'))) {
         const state = readState(root);
+        // C2: firstSeen / 逾期（>= 7 天）记在 state.forgetPending；只在 state 已存在时写。
+        const pendingPlan = computeForgetPending({
+          proposals: planned,
+          previous: state.forgetPending,
+          today,
+          now,
+        });
+        const wasEscalated = state.forgetPending?.escalated === true;
         const forgetRuns = [...state.forgetRuns, {
           at: now.toISOString(),
           dryRun: true,
           proposed: planned.length,
           moved: 0,
         }].slice(-50);
-        dryRunRecord = updateState(root, { forgetRuns }, { now });
+        dryRunRecord = updateState(root, { forgetRuns, forgetPending: pendingPlan.state }, { now });
+        pending = pendingPlan.report;
         appendAudit(root, {
           action: 'memory_forget_dry_run',
           object: root,
-          result: `proposed=${planned.length} moved=0`,
+          result: `proposed=${planned.length} moved=0 overdue=${pending.overdue} threshold=${FORGET_PENDING_OVERDUE_DAYS}d`,
           now,
         });
+        // 升级告警只在「未逾期 → 逾期」的跃迁写一次审计行；逾期持续期间每日报告
+        // 仍会披露（state.escalated=true + 报告逾期段），避免每日审计刷屏。
+        if (pending.escalated && !wasEscalated) {
+          const escalation = recordForgetPendingEscalation(root, { today, now, pending });
+          pending = { ...pending, escalatedNow: true, escalation };
+        }
       }
-    } catch { dryRunRecord = null; }
+    } catch { dryRunRecord = null; pending = null; }
     return {
       ok: true,
       status: 'dry-run',
@@ -347,12 +395,15 @@ function memoryForgetLegacy(args = {}, config = {}) {
       undated,
       rules: DECAY_RULES,
       scaffold,
+      pending,
+      approvalRequired: true,
       dryRunRecorded: dryRunRecord !== null,
       audit: { file: auditRel, appended: dryRunRecord !== null ? 2 : 0, willAppend: 1 },
       message:
         `dry-run：${cards.length} 张卡 → ${proposals.length} 个遗忘提案（立碑 ${proposals.filter((item) => item.kind === 'tombstone').length}，降级 ${proposals.filter((item) => item.kind === 'epochs').length}），` +
         `${immune.length} 张核心记忆免疫；脚手架${scaffold.missing.length ? `缺 ${scaffold.missing.join('/')}` : '齐全'}，` +
-        `${dryRunRecord !== null ? '已记录本次 dry-run 到 memory-state/audit' : '未写任何文件（root 尚无 state 文件；显式执行或已有 state 时记录）'}；执行需 confirm:"${CONFIRM_WORD}"`,
+        `${dryRunRecord !== null ? '已记录本次 dry-run 到 memory-state/audit' : '未写任何文件（root 尚无 state 文件；显式执行或已有 state 时记录）'}` +
+        `${pending?.escalated ? `；**逾期告警：${pending.overdue} 个提案首见已 >= ${FORGET_PENDING_OVERDUE_DAYS} 天**` : ''}；执行需 confirm:"${CONFIRM_WORD}" + 宿主用户审批`,
     };
   }
 
@@ -389,11 +440,36 @@ function memoryForgetLegacy(args = {}, config = {}) {
       fs.mkdirSync(auditDir, { recursive: true });
       const row = { schema: 'audit-records/v1', questionId: 'unknown', expectedTurns: null, answerText: null, recordId: item.path, readerTier: 'host', action: 'denied', at: now.toISOString(), code: 'E_PROTECTED', protectedId: item.path };
       fs.appendFileSync(path.join(auditDir, 'records.jsonl'), `${JSON.stringify(row)}\n`, 'utf8');
-      appendAuditRecord({ memoryRoot: root, action: 'denied', recordId: item.path, readerTier: 'host', questionId: 'unknown', expectedTurns: null, answerText: null, extra: { code: 'E_PROTECTED', protectedId: hit.id } });
+      appendAuditRecord({ memoryRoot: root, action: 'denied', recordId: item.path, readerTier: 'host', questionId: 'unknown', expectedTurns: null, answerText: null, extra: { code: 'E_PROTECTED', protectedId: item.path } });
     } catch {
       /* audit write failure must not downgrade the protected refusal */
     }
     throw memoryError('E_PROTECTED', `卡片在保护名单中，memory_forget 拒绝移动/删除：${item.path}（如需处理请经面板/人判入口）`);
+  }
+  // 2.3.1 C1（红队 R3-F07）：执行前必须有宿主用户审批 grant。grant 由
+  // forget-v2.executeForget 经宿主 approval 服务签发（一次性、进程内 registry）；
+  // confirm:"FORGET" 只是模型确认，与用户审批分开记账（见 forget-approval.js）。
+  const approval = assertForgetApproval(args, config);
+  try {
+    appendAuditRecord({
+      memoryRoot: root,
+      action: FORGET_APPROVAL_AUDIT.executeApproved,
+      recordId: planned.length === 1 ? planned[0].path : `batch:${planned.length}`,
+      readerTier: 'host',
+      questionId: 'unknown',
+      expectedTurns: null,
+      answerText: null,
+      at: now.toISOString(),
+      extra: {
+        modelConfirm: approval.modelConfirm,
+        userApproval: approval.userApproval,
+        channel: approval.channel,
+        callId: approval.callId,
+        paths: planned.map((item) => item.path),
+      },
+    });
+  } catch {
+    /* 审批已通过；审批行写失败不改变执行决定（最终 memory_forget 行仍会记录） */
   }
   const created = createScaffold(root);
 
@@ -464,7 +540,7 @@ function memoryForgetLegacy(args = {}, config = {}) {
   appendAudit(root, {
     action: 'memory_forget',
     object: moved.map((item) => item.path).join(', ').slice(0, 400),
-    result: `moved=${moved.length} tombstones=${tombstoneLines} backups=${moved.length} confirm=${CONFIRM_WORD}`,
+    result: `moved=${moved.length} tombstones=${tombstoneLines} backups=${moved.length} confirm=${CONFIRM_WORD} userApproval=${approval.userApproval}`,
     now,
   });
   const state = readState(root);
@@ -503,6 +579,12 @@ function memoryForgetLegacy(args = {}, config = {}) {
     tombstones: tombFile,
     tombstoneBackup: tombstoneBackupRel,
     tombstoneLines,
+    approval: {
+      modelConfirm: approval.modelConfirm,
+      userApproval: approval.userApproval,
+      channel: approval.channel,
+      callId: approval.callId,
+    },
     scaffold: { ...forgetScaffold(root), created },
     audit: { file: auditRel, appended: 1, willAppend: 0 },
     manifest,

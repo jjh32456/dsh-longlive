@@ -4,15 +4,15 @@
 > 1.6.0–1.6.3 为 `dsh-longlive`），显示名「久视」（英文 Longlive）。原名
 > `dsh-session-longlive`（2026-10-30 定），1.6.0 起迁移；拼写是 longlive，不是 longevity。
 >
-> 当前版本：**2.0.0**（1.6.0 改名基座 + 1.6.3 热截断 + 1.8.3 的 350K 策略触发 / 保留 4 轮（1.6.4 历史 300k） + 1.6.7 热截断加固 + 1.8.0 有据才答/默认全开 +
-> 1.8.0 共享大脑活动流与共享板状态诚实性；D2/D6 等插件功能 1.8.0 起默认开启（显式 false 关闭）；1.8.11 记忆网络 + 蒸馏（edges/lifecycle/迁移 CLI）；1.8.13 发布包修复（验收 fixture 随包、真根已迁移时验收显式拒绝、隐私清理：真实记忆计划与验收脚本不随包）；2.0.0 硬门与记忆治理（D12–D23，10 条 breaking、34 工具口径：27 longlive + 7 面板 router_*）；安装包 `jjh32456-longlive-2.0.0.tgz`）。
+> 当前版本：**2.3.1**（1.6.0 改名基座 + 1.6.3 热截断 + 1.8.3 的 350K 策略触发 / 保留 4 轮（1.6.4 历史 300k） + 1.6.7 热截断加固 + 1.8.0 有据才答/默认全开 +
+> 1.8.0 共享大脑活动流与共享板状态诚实性；D2/D6 等插件功能 1.8.0 起默认开启（显式 false 关闭）；1.8.11 记忆网络 + 蒸馏（edges/lifecycle/迁移 CLI）；1.8.13 发布包修复（验收 fixture 随包、真根已迁移时验收显式拒绝、隐私清理：真实记忆计划与验收脚本不随包）；2.0.0 硬门与记忆治理（D12–D23，10 条 breaking、34 工具口径：27 longlive + 7 面板 router_*）；2.2.0 蒸馏自动化 + procedure 卡召回 + 动作前回忆门；2.3.0 并发安全与记忆闭环（state 跨进程租约与定向回滚、备份保留与恢复演练、journal 轮转与自动消化真产出、动作门重写与召回反馈闭环、自动冲突候选 / 衰减遗忘调度 / 工作帧任务状态、索引幂等与手动重建、golden 评测与成本 A/B、面板工作帧只读路由）；安装包 `jjh32456-longlive-2.3.1.tgz`）。
 
 ## 1.8.3 阈值（策略 vs 可强制）
 
 - 官方：1M 是**输入+输出共享窗口**；384K 是 `max_tokens` 上限；超限 `finish_reason=length`。
 - 固定策略：正常预留 192K / 长输出预留 350K；input≥350K 策略折叠线；输入硬截断触发线正常 **757K**、长输出 **599K**（`input+reserve+50K ≥ 1M`，等号算超）；safety 50K。
 - 可强制边界：hotTruncate.autoMinTokens=350K / autoTruncate turn-end 评估可由插件执行；主模型 `max_tokens` 不可配（仅 router face 1024），350K 只是策略预留+告警/分段提示，**不能本轮强制折叠**。
-- 折叠后对外口径：实测中位约 **52K**（23 次压缩）；目标 **84K（52–84K）**未实现（无 targetTokens），未测出前不宣称 84K。详见仓库内文档 [docs/THRESHOLDS.md](docs/THRESHOLDS.md)（npm 包不含）。
+- 折叠后对外口径：实测中位约 **52K**（23 次压缩）；目标 **84K（52–84K）**未实现（无 targetTokens），未测出前不宣称 84K。详见 `docs/THRESHOLDS.md`（仓库文档，不随包）。
 
 ## 零、安全性承诺（2026-10-30 要求：不能出错，出错就死了）
 
@@ -199,13 +199,14 @@ src/memory/
 
 ### 9.4 失败语义
 
-- 所有写路径统一走 `writeFileAtomic`：先备份（`.longlive/backups/`）、写 tmp、rename、读回逐字节校验；校验失败或抛错时用备份盖回原文件，回滚也失败则抛 `E_ROLLBACK_FAILED`。
+- 所有写路径统一走 `writeFileAtomic`：先备份（`.longlive/backups/`）、写 tmp、rename、读回逐字节校验；校验失败或抛错时**用备份恢复本次写入的单个文件**，不得回滚其它文件或整个目录。
+- state 读-改-写另加跨进程租约（`<memoryRoot>/.longlive/memory-state.lock`，默认 5s 内重试）：补丁在锁内基于最新 state 合并；写失败只回滚**本进程本次合并的条目**，不用整文件备份盖回而抹掉其他进程刚写的内容；回滚也失败则抛 `E_ROLLBACK_FAILED`。
 - 失败路径显式抛错并携带 `.code`（`E_BAD_ARGUMENT` / `E_CARD_NOT_FOUND` / `E_CONFIRM_REQUIRED` / `E_PATH_OUTSIDE_ROOT` / `E_STATE_CORRUPT` / `E_INDEX_INCOMPLETE` / `E_REINFORCE_VERIFY` / `E_FORGET_MOVE` 等），没有空 catch 吞异常。
 - 唯一允许的 `catch {}` 是清理 tmp / 备份副本的 best-effort，且随后必定抛出原始错误。
 
 ### 9.5 验收
 
-`test/memory.test.mjs` 提供 6 个用例，挂在 `test/run.mjs` 的 P6 之前：M1 索引 dry-run/完整性/幂等/人工内容保留；M2 巩固只读；M3 加固 +1/封顶/备份/正文逐字节一致；M4 遗忘 dry-run 零写入、confirm 门、记忆切片行数=移动数；M5 六条越界路径全部 `E_PATH_OUTSIDE_ROOT`；M6 严格模式下 `memoryRoot` 未配置时四个工具全部 `E_MEMORY_ROOT_UNSET`（默认根行为由 `PORT1`–`PORT3` 覆盖）。`test/portability.test.mjs` 另提供 PORT1–PORT5：默认根创建、优先级链、严格/缺失语义、宿主版本区间、随包代码与脚本零本机路径（PORT5 递归扫描 `src/**`（按 `files` 白名单）、`scripts/`、`test/`，并扫描根目录随包文件与 `docs/ERRORS.md`；其余 `docs/` 不在扫描清单内，其中标注「本机示例」的示例路径不算违规）。`TOOLS` 注册数为 22。
+`test/memory.test.mjs` 提供 6 个用例，挂在 `test/run.mjs` 的 P6 之前：M1 索引 dry-run/完整性/幂等/人工内容保留；M2 巩固只读；M3 加固 +1/封顶/备份/正文逐字节一致；M4 遗忘 dry-run 零写入、confirm 门、记忆切片行数=移动数；M5 六条越界路径全部 `E_PATH_OUTSIDE_ROOT`；M6 严格模式下 `memoryRoot` 未配置时四个工具全部 `E_MEMORY_ROOT_UNSET`（默认根行为由 `PORT1`–`PORT3` 覆盖）。`test/portability.test.mjs` 另提供 PORT1–PORT5：默认根创建、优先级链、严格/缺失语义、宿主版本区间、随包代码与脚本零本机路径（PORT5 递归扫描 `src/**`（按 `files` 白名单）、`scripts/`、`test/`，并扫描根目录随包文件与 `docs/ERRORS.md`；其余 `docs/` 不在扫描清单内，其中标注「本机示例」的示例路径不算违规）。`TOOLS` 注册数为 27（含 `worker_spawn` / `worker_status` / `worker_kill`、`memory_feedback` / `memory_conflicts` / `memory_wake`，清单见 9.3；本版未增删工具）。
 
-打包（仓库内开发脚本，npm 包不含）：`node scripts/pack.mjs` 产出 `dist/jjh32456-longlive-<version>.tgz`；是否发布到 npm registry 由维护者决定
+打包（`scripts/pack.mjs` **随包**，供维护者构包；payload 由 `package.json` 的 `files` 白名单决定，测试不随包）：`node scripts/pack.mjs --expect-version <version> --out <dir>` 产出 `jjh32456-longlive-<version>.tgz` + `.tgz.sha256`（内含 `package/build-info.json`：文件清单、逐文件 sha256、`sourceTreeSha256`）；`node scripts/pack.mjs --verify <tgz> --expect-version <version>` 复算校验。是否发布到 npm registry 由维护者决定
 （当前 registry 上查无此包，安装请用本地 tarball，见 `QUICKSTART.md`）。

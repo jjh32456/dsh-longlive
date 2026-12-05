@@ -44,6 +44,9 @@ import {
 } from './state.js';
 import { sourceStamp, stampExtras, MANUAL_SESSION } from './provenance.js';
 import { CARD_DIRS, manifestPath, refreshManifest } from './manifest.js';
+// 2.3.0 W2.2：写卡后的自动冲突扫描（候选落盘 / conflicts_with 边 / 再巩固收口）。
+// 运行时才调用，模块环（conflict-scan → conflicts → records → cards）不会在求值期取到未初始化绑定。
+import { applyWriteConflictScan } from './conflict-scan.mjs';
 
 const REL_PATTERN = /^(topics|journal|procedures)\/[^\r\n]+\.md$/i;
 // The conflict marker is a single-line list. A comma or bracket inside a path
@@ -65,6 +68,14 @@ function normalizeKey(value) {
   if (value === undefined || value === null) return null;
   const text = singleLine('key', value);
   return text.toLowerCase();
+}
+
+/** frontmatter 里 `[a, b]` 或裸 `a` 形态的单行列表 → 去重前的字符串数组。 */
+function parseCardList(value) {
+  const text = String(value ?? '').trim();
+  if (text === '') return [];
+  const inner = /^\[(.*)\]$/.test(text) ? text.slice(1, -1) : text;
+  return inner.split(',').map((part) => part.trim()).filter(Boolean);
 }
 
 /**
@@ -217,21 +228,31 @@ function formatCardList(rels) {
  * restored from the pre-write backup if it moved. Returns
  * `{rel, changed, backup?, backupRel?, sha256}`.
  */
-export function appendConflictWith(root, oldRel, newRel, { now = new Date() } = {}) {
+export function appendConflictWith(root, oldRel, newRel, { now = new Date(), supersededBy = null } = {}) {
   const abs = resolveInside(root, oldRel);
   if (!fs.existsSync(abs)) {
     throw memoryError('E_CARD_NOT_FOUND', `冲突标记目标不存在：${oldRel}`);
   }
   const text = fs.readFileSync(abs, 'utf8');
   const before = parseFrontmatter(text);
-  const existing = before.extras.conflict_with ?? '';
-  const current = /^\[(.*)\]$/.test(existing.trim())
-    ? existing.trim().slice(1, -1).split(',').map((part) => part.trim()).filter(Boolean)
-    : (existing.trim() === '' ? [] : [existing.trim()]);
-  if (current.includes(newRel)) {
-    return { rel: oldRel, changed: false, sha256: sha256Text(text) };
+  const current = parseCardList(before.extras.conflict_with ?? '');
+  const supersededTarget = supersededBy === null || supersededBy === undefined || String(supersededBy).trim() === ''
+    ? null
+    : String(supersededBy).trim();
+  const supersededCurrent = parseCardList(before.extras.superseded_by ?? '');
+  const nextSuperseded = supersededTarget === null || supersededCurrent.includes(supersededTarget)
+    ? supersededCurrent
+    : [...supersededCurrent, supersededTarget];
+  // 2.3.0 W2.2：同一次事务里写 conflict_with（双向冲突标记）与 superseded_by（旧结论被新卡取代），
+  // 旧卡正文一个字节都不动；两者都已存在则整卡不改（幂等）。
+  const addConflict = !current.includes(newRel);
+  const addSuperseded = supersededTarget !== null && !supersededCurrent.includes(supersededTarget);
+  if (!addConflict && !addSuperseded) {
+    return { rel: oldRel, changed: false, superseded: false, sha256: sha256Text(text) };
   }
-  const updated = updateExtras(text, { conflict_with: formatCardList([...current, newRel]) });
+  const extrasUpdate = { conflict_with: formatCardList([...current, newRel]) };
+  if (nextSuperseded.length > 0) extrasUpdate.superseded_by = formatCardList(nextSuperseded);
+  const updated = updateExtras(text, extrasUpdate);
   const backup = backupFile(root, abs, { now });
   try {
     writeFileAtomic(root, abs, updated, { backup: false, now });
@@ -245,6 +266,7 @@ export function appendConflictWith(root, oldRel, newRel, { now = new Date() } = 
     return {
       rel: oldRel,
       changed: true,
+      superseded: addSuperseded,
       backup: backup.path,
       backupRel: backup.rel,
       sha256: sha256Text(readBack),
@@ -354,10 +376,11 @@ export function writeCard(rootOrSpec, specOrOptions = {}, maybeOptions = {}) {
   const fields = normalizeFields(root, spec, title, now);
   const extras = normalizeExtras(root, spec, stampInput);
   if (conflictRels.length > 0) {
-    const explicit = typeof extras.conflict === 'string' && extras.conflict.trim().startsWith('[')
-      ? extras.conflict.trim().slice(1, -1).split(',').map((part) => part.trim()).filter(Boolean)
-      : [];
+    const explicit = parseCardList(extras.conflict ?? '');
     extras.conflict = formatCardList([...explicit, ...conflictRels]);
+    // 2.3.0 W2.2：新卡正面记 supersedes（它取代了哪些旧结论），旧卡反面记 superseded_by。
+    const supersedes = parseCardList(extras.supersedes ?? '');
+    extras.supersedes = formatCardList([...new Set([...supersedes, ...conflictRels])]);
   }
 
   const text = buildCardText(fields, extras, body);
@@ -371,7 +394,7 @@ export function writeCard(rootOrSpec, specOrOptions = {}, maybeOptions = {}) {
   const marked = [];
   try {
     for (const conflict of conflicts) {
-      marked.push(appendConflictWith(root, conflict.rel, rel, { now }));
+      marked.push(appendConflictWith(root, conflict.rel, rel, { now, supersededBy: rel }));
     }
   } catch (error) {
     // All-or-nothing from the caller's point of view: remove the new card and
@@ -388,6 +411,27 @@ export function writeCard(rootOrSpec, specOrOptions = {}, maybeOptions = {}) {
     throw error instanceof Error && error.code
       ? error
       : memoryError('E_CARD_VERIFY', `冲突标记失败，新卡已回滚：${rel}`, error);
+  }
+
+  // 2.3.0 W2.2：卡与 superseded 标记都已落盘后，自动记录冲突候选并形成 conflicts_with 边
+  // （幂等；失败只返回 warning，不回滚已成立的新卡/标记——候选留 pending 供 memory_conflicts 裁决）。
+  let conflictScan = null;
+  const conflictWarnings = [];
+  try {
+    conflictScan = applyWriteConflictScan({
+      memoryRoot: root,
+      newCard: { rel, title: fields.title, key: candidateKey },
+      conflicts,
+      config: isPlainObject(options.config) ? options.config : {},
+      now,
+    });
+    if (conflictScan.ok === false) {
+      conflictWarnings.push({ code: conflictScan.code ?? 'E_HG_CONFLICT_SCAN', message: conflictScan.message ?? null });
+    }
+    for (const warning of conflictScan.warnings ?? []) conflictWarnings.push(warning);
+  } catch (error) {
+    conflictScan = null;
+    conflictWarnings.push({ code: error?.code ?? 'E_HG_CONFLICT_SCAN', message: error?.message ?? String(error) });
   }
 
   let manifest = null;
@@ -416,6 +460,23 @@ export function writeCard(rootOrSpec, specOrOptions = {}, maybeOptions = {}) {
     source: { session: stamp.source_session, turn: stamp.source_turn, written_at: stamp.written_at },
     conflicts: conflicts.map((row) => ({ rel: row.rel, title: row.title, reasons: row.reasons })),
     conflictWith: marked.map((row) => row.rel),
+    supersedes: conflictRels,
+    supersededBy: marked.filter((row) => row.superseded === true).map((row) => row.rel),
+    conflictCandidates: conflictScan && conflictScan.file
+      ? {
+          file: relativePath(root, conflictScan.file),
+          written: conflictScan.written ?? 0,
+          pending: conflictScan.pending ?? null,
+          accepted: conflictScan.accepted ?? 0,
+          edges: Array.isArray(conflictScan.edges) ? conflictScan.edges.length : 0,
+          disabled: conflictScan.disabled === true,
+        }
+      : null,
+    conflictEdges: (conflictScan?.edges ?? []).map((row) => (row.ok === true
+      ? { from: row.from, to: row.to, ...(row.duplicate === true ? { duplicate: true } : {}) }
+      : { from: row.from, to: row.to, ok: false, code: row.code ?? 'E_HG_EDGE_WRITE' })),
+    conflictScan,
+    ...(conflictWarnings.length === 0 ? {} : { conflictWarnings }),
     manifest,
     ...(manifestWarning === null ? {} : { manifestWarning }),
   };

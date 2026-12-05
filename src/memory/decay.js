@@ -33,6 +33,18 @@ export const DECAY_POLICY = Object.freeze({
   mergeNoiseOnly: true,
 });
 
+/**
+ * 2.3.0 W2.3：衰减公式（可见文本，报告/返回值里直接带着它）。
+ * 记录分支：decayed = ageDays > unreferencedDays && strength <= 3 && useCount === 0
+ * 卡片分支：fields.last_used 超过 unreferencedDays 且不是核心卡（salience>=5）/锁定卡 → distill 提案；
+ * 阈值语义是 strict（`>` 而不是 `>=`）。公式只提案，不删除、不改写任何卡片。
+ */
+export const DECAY_FORMULA = 'decayed = ageDays > unreferencedDays && strength <= 3 && useCount === 0（strict: > 不是 >=）';
+export const DECAY_LIMITS = Object.freeze({
+  unreferencedDays: Object.freeze({ min: 1, max: 3650 }),
+  dailyCap: Object.freeze({ min: 1, max: 1000 }),
+});
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 const ISO_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -63,61 +75,163 @@ function contentKeyOf(record) {
   return sha256Text(norm(raw));
 }
 
+function clampInt(value, fallback, range) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || !Number.isInteger(number)) return fallback;
+  return Math.min(range.max, Math.max(range.min, number));
+}
+
+/**
+ * 2.3.0 W2.3：把 raw config 的衰减策略归一化成显式 policy（默认 = DECAY_POLICY）。
+ * 只读 `config.decay` / `config.autoMaintenance.decay` 这两个整块 passthrough 键
+ * （与 recall links / proactive / handoff / tiering 同法：不新增 schemastery 叶子，
+ * 设置面板 leaf 数不变）。可配字段：unreferencedDays（1..3650）、dailyCap（1..1000）、
+ * mergeNoiseOnly（boolean）。越界/非法值 clamp 回默认，不抛错。
+ */
+export function normalizeDecayPolicy(raw = {}) {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  return Object.freeze({
+    unreferencedDays: clampInt(source.unreferencedDays, DECAY_POLICY.unreferencedDays, DECAY_LIMITS.unreferencedDays),
+    dailyCap: clampInt(source.dailyCap, DECAY_POLICY.dailyCap, DECAY_LIMITS.dailyCap),
+    mergeNoiseOnly: typeof source.mergeNoiseOnly === 'boolean' ? source.mergeNoiseOnly : DECAY_POLICY.mergeNoiseOnly,
+    strict: DECAY_POLICY.strict,
+    formula: DECAY_FORMULA,
+  });
+}
+
+/**
+ * config + 显式参数 → 最终 policy。优先级：显式参数（days/cap）> config.decay >
+ * config.autoMaintenance.decay > DECAY_POLICY 默认。返回值带 source，报告里可核。
+ */
+export function decayPolicyFromConfig(config = {}, overrides = {}) {
+  let raw = null;
+  let source = 'default';
+  const top = config?.decay;
+  const nested = config?.autoMaintenance?.decay;
+  if (top && typeof top === 'object' && !Array.isArray(top)) {
+    raw = top;
+    source = 'config.decay';
+  } else if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+    raw = nested;
+    source = 'autoMaintenance.decay';
+  }
+  const policy = normalizeDecayPolicy(raw ?? {});
+  const out = { ...policy, source };
+  const hasDays = overrides?.days !== undefined && overrides?.days !== null;
+  const hasCap = overrides?.cap !== undefined && overrides?.cap !== null;
+  if (hasDays) out.unreferencedDays = clampInt(overrides.days, policy.unreferencedDays, DECAY_LIMITS.unreferencedDays);
+  if (hasCap) out.dailyCap = clampInt(overrides.cap, policy.dailyCap, DECAY_LIMITS.dailyCap);
+  if (hasDays || hasCap) out.source = `${source}+args`;
+  return Object.freeze(out);
+}
+
 /** Pure decay score for one assertion/card: older + weaker => more decayed. */
-export function decayScore(record, now = new Date()) {
+export function decayScore(record, now = new Date(), policy = DECAY_POLICY) {
+  const unreferencedDays = clampInt(policy?.unreferencedDays, DECAY_POLICY.unreferencedDays, DECAY_LIMITS.unreferencedDays);
   const day = record?.lastUsed ?? record?.last_used ?? record?.createdAt ?? null;
   const ageDays = day === null ? null : daysSince(day, now);
   const strength = Number.isFinite(record?.strength) ? Number(record.strength) : 3;
   const useCount = Number.isInteger(record?.useCount) ? record.useCount : 0;
-  return { ageDays, strength, useCount, decayed: ageDays !== null && ageDays > DECAY_POLICY.unreferencedDays && strength <= 3 && useCount === 0 };
+  return {
+    ageDays,
+    strength,
+    useCount,
+    threshold: unreferencedDays,
+    decayed: ageDays !== null && ageDays > unreferencedDays && strength <= 3 && useCount === 0,
+  };
 }
 
 /**
- * Time-decay proposals (read-only): same-topic records unreferenced for >90 days
- * become distill candidates. Never deletes, never writes.
+ * Time-decay proposals (read-only): same-topic records/cards unreferenced for
+ * >unreferencedDays become distill candidates. Never deletes, never writes.
+ *
+ * 2.3.0 W2.3：①策略可配（raw passthrough，见 decayPolicyFromConfig / DECAY_FORMULA）；
+ * ②cards 分支补齐核心卡（salience>=5）/锁定卡/无日期免疫，并修掉「last_used=null 被
+ * dayOf 当成 1970 年、算出 2 万天」的老问题——无日期只能进 immune，绝不出提案。
  */
-export function proposeDecay({ records = [], cards = [], now = new Date(), days = DECAY_POLICY.unreferencedDays, cap = DECAY_POLICY.dailyCap } = {}) {
+export function proposeDecay({ records = [], cards = [], now = new Date(), days, cap, policy, config, root } = {}) {
+  const resolved = policy && typeof policy === 'object'
+    ? { ...decayPolicyFromConfig({}, {}), ...policy }
+    : decayPolicyFromConfig(config, { days, cap });
+  const limitDays = clampInt(resolved.unreferencedDays, DECAY_POLICY.unreferencedDays, DECAY_LIMITS.unreferencedDays);
+  const limitCap = clampInt(resolved.dailyCap, DECAY_POLICY.dailyCap, DECAY_LIMITS.dailyCap);
   const topics = new Map();
   const immune = [];
+  const bucketOf = (topic) => {
+    const bucket = topics.get(topic) ?? { topic, ids: [], ageDays: 0, recordCount: 0, cardCount: 0 };
+    topics.set(topic, bucket);
+    return bucket;
+  };
   for (const record of records) {
     const topic = norm(record?.subject?.entity ?? record?.subject ?? record?.topic ?? record?.kind ?? 'unknown');
     const references = Array.isArray(record?.referencedBy) ? record.referencedBy : [];
     const day = record?.lastUsed ?? record?.last_used ?? null;
     const ageDays = day === null ? null : daysSince(day, now);
-    if (Number(record?.salience) >= 5 || record?.state === 'locked' || references.length > 0 || ageDays === null || ageDays <= days) {
-      immune.push({ id: record?.id ?? null, reason: ageDays === null ? 'no-date' : ageDays <= days ? `age=${ageDays}<=${days}` : 'protected-or-referenced' });
+    if (Number(record?.salience) >= 5 || record?.state === 'locked' || references.length > 0 || ageDays === null || ageDays <= limitDays) {
+      immune.push({ id: record?.id ?? null, reason: ageDays === null ? 'no-date' : ageDays <= limitDays ? `age=${ageDays}<=${limitDays}` : 'protected-or-referenced' });
       continue;
     }
-    const bucket = topics.get(topic) ?? { topic, ids: [], ageDays };
+    const bucket = bucketOf(topic);
     bucket.ids.push(record.id);
+    bucket.recordCount += 1;
     bucket.ageDays = Math.max(bucket.ageDays, ageDays);
-    topics.set(topic, bucket);
   }
   for (const card of cards) {
-    if (isProtectedPath({ memoryRoot: card.memoryRoot ?? '', relPath: card.rel ?? '' })) {
-      immune.push({ id: card.rel ?? null, reason: 'protected-card' });
+    const rel = card.rel ?? '';
+    const cardRoot = card.memoryRoot ?? root ?? '';
+    if (cardRoot !== '' && isProtectedPath({ memoryRoot: cardRoot, relPath: rel })) {
+      immune.push({ id: rel || null, reason: 'protected-card' });
       continue;
     }
+    const salience = Number(card.fields?.salience ?? card.salience);
+    if (Number.isFinite(salience) && salience >= 5) {
+      immune.push({ id: rel || null, reason: 'core-card' });
+      continue;
+    }
+    if (card.status === 'locked' || card.fields?.status === 'locked') {
+      immune.push({ id: rel || null, reason: 'locked-card' });
+      continue;
+    }
+    const rawDay = card.fields?.last_used ?? card.last_used ?? null;
+    if (rawDay === null || rawDay === undefined || rawDay === '') {
+      immune.push({ id: rel || null, reason: 'no-date' });
+      continue;
+    }
+    const ageDays = daysSince(rawDay, now);
+    if (ageDays === null) {
+      immune.push({ id: rel || null, reason: 'no-date' });
+      continue;
+    }
+    if (ageDays <= limitDays) continue;
     const topic = norm(card.fields?.tags?.[0] ?? card.title ?? 'unknown');
-    const ageDays = daysSince(card.fields?.last_used ?? null, now);
-    if (ageDays === null || ageDays <= days) continue;
-    const bucket = topics.get(topic) ?? { topic, ids: [], ageDays };
-    bucket.ids.push(card.rel);
+    const bucket = bucketOf(topic);
+    bucket.ids.push(rel);
+    bucket.cardCount += 1;
     bucket.ageDays = Math.max(bucket.ageDays, ageDays);
-    topics.set(topic, bucket);
   }
   const proposals = [...topics.values()]
     .filter((bucket) => bucket.ids.length > 0)
     .sort((left, right) => right.ageDays - left.ageDays)
-    .slice(0, cap)
+    .slice(0, limitCap)
     .map((bucket) => ({
       action: 'distill',
       topic: bucket.topic,
       sourceIds: [...bucket.ids].sort(),
+      records: bucket.recordCount,
+      cards: bucket.cardCount,
       ageDays: bucket.ageDays,
-      reason: `同主题 ${bucket.ids.length} 条事件 ${bucket.ageDays} 天未被引用（>${days}）→ 可合成为 distill 摘要（原文保留）`,
+      reason: `同主题 ${bucket.ids.length} 条事件（记录 ${bucket.recordCount} / 卡片 ${bucket.cardCount}）${bucket.ageDays} 天未被引用（>${limitDays}）→ 可合成为 distill 摘要（原文保留）`,
     }));
-  return { schema: DECAY_SCHEMA, policy: { ...DECAY_POLICY, days, cap }, proposals, immune, executed: false };
+  const policyView = {
+    ...DECAY_POLICY,
+    ...resolved,
+    unreferencedDays: limitDays,
+    dailyCap: limitCap,
+    days: limitDays,
+    cap: limitCap,
+    formula: DECAY_FORMULA,
+  };
+  return { schema: DECAY_SCHEMA, policy: policyView, proposals, immune, executed: false };
 }
 
 /** Duplicate groups by normalized content: keep first, mark the rest duplicateOf. */

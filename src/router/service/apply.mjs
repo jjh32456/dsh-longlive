@@ -30,6 +30,8 @@ import {
 } from './store.mjs';import { ensureDir } from './paths.mjs';
 import { sortQueueEntries } from './queue.mjs';
 import { isSubagentCaller } from './caller.mjs';
+import { detectConflicts } from '../../memory/cards.js';
+import { applyWriteConflictScan } from '../../memory/conflict-scan.mjs';
 
 const SNAPSHOT_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 const TMP_MAX_AGE_MS = 60 * 60 * 1000;
@@ -200,6 +202,87 @@ export class Applier {
       buffer,
       text: buffer.toString('utf8'),
       absolute,
+    };
+  }
+
+  #topicCardTitle(proposal) {
+    const explicit = String(proposal.title ?? '').trim();
+    if (explicit !== '') return explicit;
+    const heading = /^#\s+(.+)$/mu.exec(String(proposal.content ?? ''));
+    if (heading) return heading[1].trim();
+    return path.basename(String(proposal.target ?? ''), '.md');
+  }
+
+  /**
+   * 2.3.1 B1b — `topic.append` is a card write, but it lands straight on the
+   * canonical file, so it used to skip the `cards.writeCard` conflict chain.
+   * Once the append is verified on disk, run that same chain: `detectConflicts`
+   * (its appended block is the candidate body) then `applyWriteConflictScan`
+   * (pending candidates + `conflicts_with` edges, the same ledger `memory_conflicts`
+   * reads). The scan writes only `.longlive` metadata: canonical bytes stay
+   * exactly the approved `afterText`, and a scan failure is a warning, never a
+   * rollback of a write whose readback already proved it landed.
+   * `journal.append` deliberately stays a direct append: a journal is a
+   * chronological log, not a conclusion card, so candidate/supersede semantics
+   * do not apply to it.
+   */
+  #scanTopicAppendConflicts(proposal) {
+    if (proposal.op !== 'topic.append') return null;
+    const memoryRoot = typeof this.memoryRoot === 'string' ? this.memoryRoot.trim() : '';
+    if (memoryRoot === '') return null;
+    const rel = proposal.target;
+    const title = this.#topicCardTitle(proposal);
+    let conflicts = [];
+    try {
+      // Appending to a card is not a disagreement with that same card, so drop
+      // the self row (`same-slug`) the append itself would otherwise produce.
+      conflicts = detectConflicts(memoryRoot, {
+        rel,
+        title,
+        body: String(proposal.content ?? ''),
+        key: null,
+      }).filter((row) => row.rel !== rel);
+    } catch (error) {
+      this.#warn('TOPIC_CONFLICT_SCAN_FAILED');
+      return {
+        ok: false,
+        detected: 0,
+        candidates: 0,
+        accepted: 0,
+        pending: null,
+        code: error?.code ?? 'E_HG_CONFLICT_SCAN',
+        message: String(error?.message ?? error),
+      };
+    }
+    if (conflicts.length === 0) return { ok: true, detected: 0, candidates: 0, accepted: 0, pending: null };
+    let scan = null;
+    try {
+      scan = applyWriteConflictScan({
+        memoryRoot,
+        newCard: { rel, title, key: null },
+        conflicts,
+        config: this.config ?? {},
+        now: this.now(),
+      });
+    } catch (error) {
+      this.#warn('TOPIC_CONFLICT_SCAN_FAILED');
+      return {
+        ok: false,
+        detected: conflicts.length,
+        candidates: 0,
+        accepted: 0,
+        pending: null,
+        code: error?.code ?? 'E_HG_CONFLICT_SCAN',
+        message: String(error?.message ?? error),
+      };
+    }
+    if (scan.ok === false) this.#warn('TOPIC_CONFLICT_SCAN_FAILED');
+    return {
+      ok: scan.ok !== false,
+      detected: conflicts.length,
+      candidates: scan.written ?? 0,
+      accepted: scan.accepted ?? 0,
+      pending: scan.pending ?? null,
     };
   }
 
@@ -608,6 +691,12 @@ export class Applier {
         return { ok: false, code: 'E_RESTORE_REQUIRED', id: proposalId, ticket, state: 'conflict', restoreRequired: true, actualSha: actual };
       }
 
+      // STEP 8b — 2.3.1 B1b: the append has landed and been verified, so run the
+      // card conflict chain (detectConflicts → applyWriteConflictScan) that
+      // cards.writeCard runs for a normal card write. Metadata only; canonical
+      // bytes stay exactly afterText.
+      const conflictScan = this.#scanTopicAppendConflicts(proposal);
+
       // STEP 9 — WAL apply.done, proposal done, lease release, queue advance, audit.
       const result = {
         appliedAt: isoNow(this.now()),
@@ -616,6 +705,16 @@ export class Applier {
         bytesAdded: afterBuffer.length - (target.bytes ?? 0),
         snapshot: snapshot.relative,
       };
+      if (conflictScan) {
+        // Additive evidence only: what the card conflict chain produced for this
+        // append (0/0/0 when nothing disagreed). Kept out of afterSha/baseSha.
+        result.conflicts = {
+          detected: conflictScan.detected,
+          candidates: conflictScan.candidates,
+          accepted: conflictScan.accepted,
+          pending: conflictScan.pending,
+        };
+      }
       this.wal.append('apply.done', { ticket, proposalId, beforeSha: baseSha, afterSha, snapshot: snapshot.relative });
       this.#updateProposal(proposalId, (current) => ({
         ...current,

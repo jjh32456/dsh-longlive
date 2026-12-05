@@ -15,6 +15,8 @@ import path from 'node:path';
 
 import { appendAuditRecord, resolveAuditKey, verifyAuditChain } from './audit-records.js';
 import { memoryForget, DECAY_RULES } from './forget.js';
+import { requestForgetApproval } from './forget-approval.js';
+import { redactForgetReportText } from './forget-privacy.js';
 import { daysBetween, dayString, isDayString, parseFrontmatter } from './frontmatter.js';
 import { memoryError, memoryRootFromConfig, relativePath, resolveInside } from './paths.js';
 import { isProtectedPath } from './retention.js';
@@ -40,17 +42,26 @@ export function isPureNoisePath(relPath) {
 }
 
 /**
- * 选择性遗忘评分（D13 唯一公式源）：score = salience*2 + strength + 30/(30+ageDays)。
+ * 选择性遗忘评分（D13 唯一公式源）：score = salience*salienceWeight + strength*strengthWeight
+ * + recencyWindowDays/(recencyWindowDays+ageDays)。默认权重 (2,1,30) 与 D13 原公式逐字节等价。
  *
  * 原始分、全程不四舍五入；参数缺失/非法返回 null（绝不返回 0 冒充有效分）。
- * 阈值 7.50 的比较一律用本函数原始返回值，展示层才允许 toFixed(2)。
+ * 阈值比较一律用本函数原始返回值，展示层才允许 toFixed(2)。
+ * 2.3.0 W2.3：policy 可选（raw passthrough，见 normalizeForgetScorePolicy），不传时行为不变。
  */
-export function score({ salience, strength, ageDays } = {}) {
+export function score({ salience, strength, ageDays } = {}, policy = null) {
   const s = Number(salience);
   const t = Number(strength);
   const a = Number(ageDays);
   if (!Number.isFinite(s) || !Number.isFinite(t) || !Number.isFinite(a) || a < 0) return null;
-  return s * 2 + t + 30 / (30 + a);
+  const weights = policy && typeof policy === 'object' ? policy : {};
+  const salienceWeight = Number(weights.salienceWeight ?? 2);
+  const strengthWeight = Number(weights.strengthWeight ?? 1);
+  const recencyWindowDays = Number(weights.recencyWindowDays ?? 30);
+  const safeSalienceWeight = Number.isFinite(salienceWeight) ? salienceWeight : 2;
+  const safeStrengthWeight = Number.isFinite(strengthWeight) ? strengthWeight : 1;
+  const safeRecencyWindow = Number.isFinite(recencyWindowDays) && recencyWindowDays > 0 ? recencyWindowDays : 30;
+  return s * safeSalienceWeight + t * safeStrengthWeight + safeRecencyWindow / (safeRecencyWindow + a);
 }
 
 /** 计划 §4② 术语里的别名；两个名字指向同一实现。 */
@@ -64,6 +75,71 @@ export const SUGGESTION_RETENTION_DAYS = 90;
 export const SUGGESTION_AGE_DAYS_MIN = 30;
 export const SUGGESTION_SALIENCE_BELOW = 4;
 export const SUGGESTION_GATE_EVENT = 'hg.d13.fail';
+
+/**
+ * 2.3.0 W2.3：遗忘评分策略默认值（可见；公式与阈值都在返回值里暴露）。
+ * 与上面的 D13 常量逐项一致——不配置时行为与 2.2.x 完全相同。
+ */
+export const FORGET_SCORE_FORMULA =
+  'score = salience * salienceWeight + strength * strengthWeight + recencyWindowDays / (recencyWindowDays + ageDays)；原始分不四舍五入，非法参数返回 null';
+export const FORGET_SCORE_POLICY = Object.freeze({
+  salienceWeight: 2,
+  strengthWeight: 1,
+  recencyWindowDays: 30,
+  threshold: SCORE_THRESHOLD,
+  ageDaysMin: SUGGESTION_AGE_DAYS_MIN,
+  salienceBelow: SUGGESTION_SALIENCE_BELOW,
+  maxItems: SUGGESTION_MAX_ITEMS,
+  retentionDays: SUGGESTION_RETENTION_DAYS,
+  formula: FORGET_SCORE_FORMULA,
+});
+export const FORGET_SCORE_LIMITS = Object.freeze({
+  salienceWeight: Object.freeze({ min: 0, max: 10 }),
+  strengthWeight: Object.freeze({ min: 0, max: 10 }),
+  recencyWindowDays: Object.freeze({ min: 1, max: 3650 }),
+  threshold: Object.freeze({ min: 0, max: 100 }),
+  ageDaysMin: Object.freeze({ min: 0, max: 36500 }),
+  salienceBelow: Object.freeze({ min: 0, max: 10 }),
+});
+
+function clampNumber(value, fallback, range, integer = false) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return fallback;
+  const bounded = Math.min(range.max, Math.max(range.min, number));
+  return integer ? Math.round(bounded) : bounded;
+}
+
+/**
+ * 2.3.0 W2.3：把 raw config 的遗忘评分策略归一化（整块 passthrough，不新增 schemastery 叶子）。
+ * 只读 `config.forgetV2` / `config.autoMaintenance.forgetV2`；越界/非法值 clamp 回默认，不抛错。
+ */
+export function normalizeForgetScorePolicy(raw = {}) {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  return Object.freeze({
+    salienceWeight: clampNumber(source.salienceWeight, FORGET_SCORE_POLICY.salienceWeight, FORGET_SCORE_LIMITS.salienceWeight, true),
+    strengthWeight: clampNumber(source.strengthWeight, FORGET_SCORE_POLICY.strengthWeight, FORGET_SCORE_LIMITS.strengthWeight, true),
+    recencyWindowDays: clampNumber(source.recencyWindowDays, FORGET_SCORE_POLICY.recencyWindowDays, FORGET_SCORE_LIMITS.recencyWindowDays, true),
+    threshold: clampNumber(source.threshold, FORGET_SCORE_POLICY.threshold, FORGET_SCORE_LIMITS.threshold),
+    ageDaysMin: clampNumber(source.ageDaysMin, FORGET_SCORE_POLICY.ageDaysMin, FORGET_SCORE_LIMITS.ageDaysMin, true),
+    salienceBelow: clampNumber(source.salienceBelow, FORGET_SCORE_POLICY.salienceBelow, FORGET_SCORE_LIMITS.salienceBelow, true),
+    maxItems: FORGET_SCORE_POLICY.maxItems,
+    retentionDays: FORGET_SCORE_POLICY.retentionDays,
+    formula: FORGET_SCORE_FORMULA,
+  });
+}
+
+/** config → 遗忘评分 policy；source 供报告/回执核对（default / config.forgetV2 / autoMaintenance.forgetV2）。 */
+export function forgetScorePolicyFromConfig(config = {}) {
+  const top = config?.forgetV2;
+  if (top && typeof top === 'object' && !Array.isArray(top)) {
+    return Object.freeze({ ...normalizeForgetScorePolicy(top), source: 'config.forgetV2' });
+  }
+  const nested = config?.autoMaintenance?.forgetV2;
+  if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+    return Object.freeze({ ...normalizeForgetScorePolicy(nested), source: 'autoMaintenance.forgetV2' });
+  }
+  return Object.freeze({ ...FORGET_SCORE_POLICY, source: 'default' });
+}
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -203,6 +279,8 @@ export function proposeForget(args = {}, config = {}) {
     ? config.now
     : new Date(config.now ?? args.now ?? Date.now());
   const todayDay = isDayString(config.today) ? config.today : dayString(at);
+  // 2.3.0 W2.3：评分策略 raw passthrough（默认 = D13 常量，不配置时行为不变）。
+  const scorePolicy = forgetScorePolicyFromConfig(config);
 
   let cards;
   try {
@@ -248,12 +326,12 @@ export function proposeForget(args = {}, config = {}) {
       missingMeta += 1;
       continue;
     }
-    const value = score({ salience: meta.salience, strength: meta.strength, ageDays });
+    const value = score({ salience: meta.salience, strength: meta.strength, ageDays }, scorePolicy);
     if (value == null) {
       missingMeta += 1;
       continue;
     }
-    if (!(value < SCORE_THRESHOLD && meta.salience < SUGGESTION_SALIENCE_BELOW && ageDays > SUGGESTION_AGE_DAYS_MIN)) {
+    if (!(value < scorePolicy.threshold && meta.salience < scorePolicy.salienceBelow && ageDays > scorePolicy.ageDaysMin)) {
       skipped += 1;
       continue;
     }
@@ -261,7 +339,7 @@ export function proposeForget(args = {}, config = {}) {
       schema: FORGET_SUGGESTIONS_SCHEMA,
       rel: card.rel,
       score: value,
-      threshold: SCORE_THRESHOLD,
+      threshold: scorePolicy.threshold,
       salience: meta.salience,
       strength: meta.strength,
       ageDays,
@@ -292,7 +370,17 @@ export function proposeForget(args = {}, config = {}) {
   return {
     ...base,
     autoApply: false,
-    scoreThreshold: SCORE_THRESHOLD,
+    scoreThreshold: scorePolicy.threshold,
+    scorePolicy: {
+      source: scorePolicy.source,
+      salienceWeight: scorePolicy.salienceWeight,
+      strengthWeight: scorePolicy.strengthWeight,
+      recencyWindowDays: scorePolicy.recencyWindowDays,
+      threshold: scorePolicy.threshold,
+      ageDaysMin: scorePolicy.ageDaysMin,
+      salienceBelow: scorePolicy.salienceBelow,
+      formula: scorePolicy.formula,
+    },
     scanned: cards.length,
     missingMeta,
     immune,
@@ -426,8 +514,10 @@ function sourceAnchorFor(memoryRoot, rel) {
 
 function richTombstoneLine({ prefix, moved, planned, source, rule, params }) {
   const backup = { path: moved.backupRel, sha256: moved.sha256 };
+  // 2.3.1 C2b（R3-F08 残留）：与 forget.js tombstoneLine 相同的渲染边界脱敏，
+  // P0 富墓碑行（带签名/链/锚点）也不得把 `tags:` 原文写进 tombstones.md。
   return `${prefix} | ${moved.path} | ${moved.kind} | reason: ${planned.epitaph.reason}` +
-    ` | affects: ${planned.epitaph.affects} | stillUseful: ${planned.epitaph.stillUseful}` +
+    ` | affects: ${redactForgetReportText(planned.epitaph.affects)} | stillUseful: ${planned.epitaph.stillUseful}` +
     ` | recoverable: ${moved.destRel} | sha256: ${moved.sha256}` +
     ` | sourceAnchor: ${JSON.stringify(source.anchor)}` +
     ` | sourceEventIds: ${JSON.stringify(source.sourceEventIds)}` +
@@ -495,18 +585,30 @@ function enrichForgottenLedger({ root, result, anchorsByPath, args, now, key }) 
 /**
  * Execute forgets (confirm gate stays in forget.js). P0: tombstone lines carry
  * source anchor + backup sha + frozen rule/params; audit rows carry hash chain.
+ *
+ * 2.3.1 C1 (red-team R3-F07): moving cards additionally requires a genuine
+ * host-user approval — `confirm:"FORGET"` is only the model's declaration.
+ * The approval is requested here (before any destructive step) through the DSH
+ * approval channel; a one-shot grant is then passed to forget.js, which refuses
+ * to execute without it. Protected cards and no-op plans never prompt.
  */
-export function executeForget(args = {}, config = {}) {
+export async function executeForget(args = {}, config = {}) {
   const root = memoryRootFromConfig(config);
   const now = config.now instanceof Date ? config.now : new Date();
   const key = requireKey(root, now, 'forget-denied', null);
   requireAuditChain(root, now, 'forget-denied', null);
   const plan = proposeForget(args, config);
+  const movable = (Array.isArray(plan.proposals) ? plan.proposals : [])
+    .filter((item) => item && item.kind && !isProtectedPath({ memoryRoot: root, relPath: item.path }));
+  let approval = null;
+  if (movable.length > 0) {
+    approval = await requestForgetApproval({ root, now, config, plan });
+  }
   const anchorsByPath = new Map();
   for (const item of Array.isArray(plan.proposals) ? plan.proposals : []) {
     anchorsByPath.set(item.path, sourceAnchorFor(root, item.path));
   }
-  const result = memoryForget({ ...args, confirm: 'FORGET' }, config);
+  const result = memoryForget({ ...args, confirm: 'FORGET' }, { ...config, forgetApproval: approval });
   if (result?.applied === true) {
     const enriched = enrichForgottenLedger({ root, result, anchorsByPath, args, now, key });
     return { ...result, tombstoneEnriched: enriched.enriched, tombstoneEnrichMissing: enriched.missingLines };
@@ -671,10 +773,18 @@ export function restoreForgotten({ root, path: relPath, by = 'admin', now = new 
   return { ok: true, schema: FORGET_V2_SCHEMA, status: 'restored', path: rel, from, to: rel, restored: true, backupVerified };
 }
 
-/** Facade: mode=propose|execute|restore. */
+/**
+ * Facade: mode=propose|execute|restore.
+ *
+ * propose / restore stay synchronous (host callers and the tool layer rely on
+ * the immediate result); execute returns a Promise because it asks the host
+ * user for approval first, so the caller must await it.
+ */
 export function forgetV2({ mode = 'propose', path: relPath = null, by = 'admin', now = new Date(), ...rest } = {}, config = {}) {
   if (mode === 'propose') return { schema: FORGET_V2_SCHEMA, mode, ...proposeForget(rest, config) };
-  if (mode === 'execute') return { schema: FORGET_V2_SCHEMA, mode, ...executeForget(rest, config) };
+  if (mode === 'execute') {
+    return executeForget(rest, config).then((result) => ({ schema: FORGET_V2_SCHEMA, mode, ...result }));
+  }
   if (mode === 'restore') return { schema: FORGET_V2_SCHEMA, mode, ...restoreForgotten({ root: config.memoryRoot, path: relPath, by, now }) };
   throw memoryError('E_FORGET_V2_MODE', `未知 mode=${mode}（propose|execute|restore）`);
 }
