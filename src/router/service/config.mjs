@@ -359,3 +359,29 @@ export function normalizeRouterConfig(config) {
 export function normalizeRouterConfigFromPlugin(config = {}) {
   return normalizeRouterConfig(isPlainObject(config) ? config : {});
 }
+
+/**
+ * C-02：starvationAlertMs 的消费点。status() 用它把「最老排队时长」折算成
+ * queue.starvation；配置未归一化或键缺失时回退默认值。
+ *
+ * @param {object} config
+ * @returns {number}
+ */
+export function resolveStarvationAlertMs(config) {
+  const value = Number(config?.starvationAlertMs);
+  return Number.isFinite(value) && value > 0 ? value : ROUTER_DEFAULTS.starvationAlertMs;
+}
+
+/**
+ * @param {number[]} waitsMs 每个排队项已等待的毫秒数
+ * @param {object} config
+ * @returns {boolean} 最老一项是否已等待到 starvationAlertMs
+ */
+export function isQueueStarved(waitsMs, config) {
+  let oldest = 0;
+  for (const value of Array.isArray(waitsMs) ? waitsMs : []) {
+    const ms = Number(value);
+    if (Number.isFinite(ms) && ms > oldest) oldest = ms;
+  }
+  return oldest >= resolveStarvationAlertMs(config);
+}

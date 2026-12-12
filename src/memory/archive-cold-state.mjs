@@ -73,6 +73,17 @@ function isInside(root, target) {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+// F-W7A-CS2：layer 来自 manifest，未经验证就被 path.join 拼进落盘路径。
+// 旧代码用 isInside(path.join(coldAbs, layer), dest) 自证——两边同源于 layer，
+// layer='../../x' 时一起折叠，检查恒真。现在先钉死 layer 目录必须在 coldAbs 内。
+function coldLayerDir(coldAbs, layer) {
+  const layerDir = path.join(coldAbs, layer);
+  if (!isInside(coldAbs, layerDir)) {
+    throw coldError(COLD_CODES.coldMismatch, `冷盘层级越出冷盘根：${String(layer)}`, { layer: String(layer), coldRoot: coldAbs });
+  }
+  return layerDir;
+}
+
 function normRel(value) {
   return String(value ?? '').replace(/\\/g, '/').replace(/^\/+/, '');
 }
@@ -131,6 +142,17 @@ export function planColdManifest({ memoryRoot, layer = 'handoff', entries = [], 
   };
   const manifestSha256 = sha256Hex(Buffer.from(JSON.stringify(canonical), 'utf8'));
   const manifest = { ...canonical, generatedAt: iso(now), manifestSha256 };
+  // F-W6-41（P2 wave6）：先读状态并判 MANIFEST_STALE，再落盘新 manifest。
+  // 旧顺序先写盘（覆盖盘上旧清单）再抛 stale，留下「状态指旧 sha、盘上已是新 sha」的错位：
+  // 调用方按异常处理，但盘上旧清单已被破坏，后续 approve/read 全部对不上。
+  const current = readColdState({ memoryRoot: root });
+  const cold = current.cold;
+  if (cold.migrated === true && cold.coldManifestSha !== manifestSha256) {
+    throw coldError(COLD_CODES.manifestStale, '已有 migrated 状态但清单 sha 不同：拒绝静默重扫（先重新走 approve）', {
+      stateManifestSha: cold.coldManifestSha,
+      manifestSha256,
+    });
+  }
   const manifestPath = path.join(root, COLD_MANIFEST_REL);
   const payload = `${JSON.stringify(manifest, null, 2)}\n`;
   const tmp = `${manifestPath}.tmp-${process.pid}-${Date.now()}`;
@@ -146,20 +168,12 @@ export function planColdManifest({ memoryRoot, layer = 'handoff', entries = [], 
   const fileSha256 = sha256Hex(Buffer.from(payload, 'utf8'));
 
   // 状态推进：idle/新清单 → scanned；同一清单重复扫描幂等（不改已 approve 的字段）。
-  const current = readColdState({ memoryRoot: root });
-  const cold = current.cold;
   if (cold.coldManifestSha === manifestSha256 && cold.phase !== 'idle') {
     // 同一清单重复 scan：幂等返回（不重置已 approve 的字段）。
     return { ok: true, manifest, manifestSha256, fileSha256, manifestPath, state: cold, alreadyScanned: true };
   }
   if (cold.migrated === true && cold.coldManifestSha === manifestSha256) {
     return { ok: true, manifest, manifestSha256, fileSha256, manifestPath, state: cold, alreadyScanned: true };
-  }
-  if (cold.migrated === true && cold.coldManifestSha !== manifestSha256) {
-    throw coldError(COLD_CODES.manifestStale, '已有 migrated 状态但清单 sha 不同：拒绝静默重扫（先重新走 approve）', {
-      stateManifestSha: cold.coldManifestSha,
-      manifestSha256,
-    });
   }
   const next = {
     ...cold,
@@ -301,7 +315,7 @@ export function writeColdState({ memoryRoot, cold = null, statePath = null, now 
     // B5 探针字段：有旧 state 就原样保留；无旧 state 时给最小合法壳（status 枚举不允许 null）。
     status: base?.status ?? 'ok',
     code: base?.code ?? null,
-    archiveRoot: base?.archiveRoot ?? cleanText(mergedCold.coldRoot) ?? null,
+    archiveRoot: base?.archiveRoot ?? cleanText(mergedCold.coldRoot),
     volumeGuid: base?.volumeGuid ?? null,
     at: base?.at ?? iso(now),
     freeBytes: base?.freeBytes ?? null,
@@ -381,6 +395,7 @@ export function copyColdFiles({ memoryRoot, coldRoot, manifest = null, now = new
     planner = read.manifest;
   }
   const layer = cleanText(planner?.layer) ?? 'handoff';
+  const layerDir = coldLayerDir(coldAbs, layer);
   const copied = [];
   const planned = [];
   const mismatches = [];
@@ -396,8 +411,8 @@ export function copyColdFiles({ memoryRoot, coldRoot, manifest = null, now = new
       mismatches.push({ rel, code: COLD_CODES.coldTampered, reason: 'source-sha-changed', expected: entry.sha256, actual });
       continue;
     }
-    const dest = path.join(coldAbs, layer, rel);
-    if (!isInside(path.join(coldAbs, layer), dest)) {
+    const dest = path.join(layerDir, rel);
+    if (!isInside(layerDir, dest)) {
       mismatches.push({ rel, code: COLD_CODES.coldMismatch, reason: 'cold-path-escape' });
       continue;
     }
@@ -601,7 +616,12 @@ export function gateColdDeletion({
   if (cleanText(sha256) !== null && sha256 !== entry.sha256) {
     return deny(COLD_CODES.coldTampered, 'source-sha-changed', { expected: entry.sha256, actual: sha256 });
   }
-  if (cleanText(coldRoot) !== null) {
+  if (cleanText(coldRoot) === null) {
+    // F-W7A-CS1: 不知道冷档根就无法核对冷副本。旧实现直接跳过校验返回 allowed:true，
+    // 等于「没复制过也允许删原文件」；删除门禁必须 fail-closed。
+    return deny(COLD_CODES.coldRootMissing, 'cold-root-unset:cannot-verify-cold-copy');
+  }
+  {
     const dest = path.join(path.resolve(coldRoot), String(disk.manifest.layer ?? 'handoff'), cleanRel);
     if (!fs.existsSync(dest)) return deny(COLD_CODES.coldTampered, 'cold-copy-missing');
     const actual = sha256File(dest);
@@ -715,11 +735,13 @@ export function reconcileColdIntents({ memoryRoot } = {}) {
   try {
     text = fs.readFileSync(file, 'utf8');
   } catch (error) {
-    if (error?.code === 'ENOENT') return { ok: true, pending: [], incomplete: [], completed: [], corrupt: [], path: file };
-    return { ok: false, code: COLD_CODES.stateCorrupt, reason: 'intents-unreadable', pending: [], incomplete: [], completed: [], corrupt: [], path: file };
+    if (error?.code === 'ENOENT') return { ok: true, pending: [], incomplete: [], completed: [], orphaned: [], history: [], corrupt: [], path: file };
+    return { ok: false, code: COLD_CODES.stateCorrupt, reason: 'intents-unreadable', pending: [], incomplete: [], completed: [], orphaned: [], history: [], corrupt: [], path: file };
   }
   const pending = new Map();
   const completed = [];
+  const orphaned = [];
+  const history = [];
   const corrupt = [];
   for (const line of text.split('\n')) {
     if (line.trim() === '') continue;
@@ -732,15 +754,28 @@ export function reconcileColdIntents({ memoryRoot } = {}) {
     }
     const rel = normRel(row?.rel);
     if (rel === '') { corrupt.push(line.slice(0, 200)); continue; }
-    if (row.op === 'intent') pending.set(rel, { rel, sha256: cleanText(row.sha256), at: cleanText(row.at) });
-    else if (row.op === 'done' && pending.has(rel)) { pending.delete(rel); completed.push(rel); }
+    const entry = {
+      op: typeof row.op === 'string' ? row.op : null,
+      rel,
+      sha256: cleanText(row.sha256),
+      at: cleanText(row.at),
+    };
+    // F-W7A-CS4: keep every WAL row (repeated intents included) so a later
+    // audit can reconstruct what was deleted instead of only the last intent.
+    history.push(entry);
+    if (row.op === 'intent') pending.set(rel, { rel, sha256: entry.sha256, at: entry.at });
+    else if (row.op === 'done') {
+      if (pending.has(rel)) { pending.delete(rel); completed.push(rel); }
+      // A done without its intent is an account-loss signal, not a silent no-op.
+      else orphaned.push({ rel, sha256: entry.sha256, at: entry.at, reason: 'done-without-intent' });
+    }
   }
   const incomplete = [];
   for (const [rel, intent] of pending) {
     const abs = path.join(root, rel);
     if (!fs.existsSync(abs)) incomplete.push({ ...intent, reason: 'intent-without-final' });
   }
-  return { ok: true, pending: [...pending.values()].filter((row) => fs.existsSync(path.join(root, row.rel))), incomplete, completed, corrupt, path: file };
+  return { ok: true, pending: [...pending.values()].filter((row) => fs.existsSync(path.join(root, row.rel))), incomplete, completed, orphaned, history, corrupt, path: file };
 }
 
 /** 迁移完成后删原件：先门禁（T4/T5）→ intent → 删 → done；dryRun 只回报不放行删除。 */
@@ -760,7 +795,17 @@ export function deleteOriginalAfterMigrate({
   const abs = path.join(root, cleanRel);
   if (!fs.existsSync(abs)) {
     // 幂等：已经删过（或文件从未存在）→ 不重删、不写 intent、不报成功删除。
-    return { deleted: false, alreadyDeleted: true, dryRun, reason: 'already-deleted', rel: cleanRel, gate: { allowed: true, code: null, reason: 'already-deleted' } };
+    // F-W7A-CS3（P2 wave6）：这条早退没有跑过冷档门禁，旧返回却伪造 gate.allowed:true
+    // （等于把「门禁未评估」写成「已放行」）。改为显式 allowed:null + not-evaluated，
+    // 让调用方能区分「门禁放行」与「没走门禁的幂等早退」。
+    return {
+      deleted: false,
+      alreadyDeleted: true,
+      dryRun,
+      reason: 'already-deleted',
+      rel: cleanRel,
+      gate: { allowed: null, code: null, reason: 'not-evaluated:already-deleted' },
+    };
   }
   const gate = gateColdDeletion({ memoryRoot: root, rel, sha256, statePath, coldRoot, failOpen, online });
   if (!gate.allowed) return { deleted: false, dryRun, gate };

@@ -18,7 +18,7 @@ A DeepSeek Harness plugin that keeps a long session healthy: **inspect it, back 
 $DSH  = '<DSH install>\resources\runtime\cli\bin\dsh.cmd'
 $NODE = '<DSH install>\resources\runtime\primary-runtime\dependencies\node\bin\node.exe'
 & $DSH plugin --profile desktop add "file:<path-to-tgz>"
-# e.g. `dist/jjh32456-longlive-2.3.1.tgz` (built by `npm pack`; version pinned to package.json)
+# e.g. `dist/jjh32456-longlive-2.5.0.tgz` (built by `npm pack`; version pinned to package.json)
 & $DSH plugin --profile desktop list --depth 0
 & $NODE "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\@jjh32456\longlive\scripts\longlive-doctor.mjs" --profile desktop
 ```
@@ -46,3 +46,4 @@ Fully quit and restart the host afterwards. Install from the local tgz with `plu
 - It never rewrites memory prose or deletes sessions/cards. `memory_reinforce` updates frontmatter counters and appends a use note; prose is byte-verified unchanged. `memory_forget` archives by default.
 - Backup, both truncations, and forget default to `dryRun` and need their confirm word; `session_compact` is controlled by `dryRun` only. Auto-truncation defaults to `log`; the router guard defaults to `off`.
 - `request` mode (close/cut/verify/restart) is Windows-only; on Linux/macOS use `log` or `dryrun`.
+- The install example names the 2.5.0 tgz; the 2.4.6 tgz is the previous release and must not be installed as 2.5.0.

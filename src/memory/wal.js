@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { stableStringify } from '../codec.js';
+import { withSyncLease } from './lock.js';
 
 export const WAL_SCHEMA = 'wal/v1';
 export const WAL_MAX_BYTES = 2 * 1024 * 1024;
@@ -30,25 +31,58 @@ function nowMs(now) {
 }
 
 export function createWal(options = {}) {
-  const memoryRoot = path.resolve(String(options.memoryRoot ?? ''));
-  const file = options.walPath ? path.resolve(options.walPath) : walPathOf(memoryRoot);
+  const memoryRootRaw = String(options.memoryRoot ?? '');
+  // F-W7B-120: 旧实现 path.resolve('') === CWD，缺 memoryRoot 时 WAL 会写进进程当前目录。
+  // 现在显式支持 walPath/file/path 三种文件路径；都没有且 memoryRoot 为空 ⇒ fail-closed。
+  const explicitFile = options.walPath ?? options.file ?? options.path ?? null;
+  if (explicitFile === null && memoryRootRaw === '') {
+    throw new Error('E_WAL_ROOT: createWal requires memoryRoot or an explicit walPath/file/path');
+  }
+  const file = explicitFile !== null
+    ? path.resolve(String(explicitFile))
+    : walPathOf(path.resolve(memoryRootRaw));
   const now = options.now;
   fs.mkdirSync(path.dirname(file), { recursive: true });
 
+  function statSig() {
+    try {
+      const stat = fs.statSync(file);
+      return `${stat.size}:${stat.mtimeMs}`;
+    } catch {
+      return 'missing';
+    }
+  }
+
+  // F-W7B-121：compact 覆盖写与 append 追加必须互斥，否则读→rename 之间追加的行整体丢失。
+  const lockFile = `${file}.lock`;
+
   function append(line) {
-    fs.appendFileSync(file, `${JSON.stringify(line)}\n`, 'utf8');
+    withSyncLease(lockFile, {}, () => {
+      fs.appendFileSync(file, `${JSON.stringify(line)}\n`, 'utf8');
+    });
+    // 体积阈值必须接线：原先 WAL_MAX_BYTES 无任何引用，WAL 只增不减。
+    if (size() >= WAL_MAX_BYTES) compact();
     return line;
   }
 
-  /** Record an intent; returns the walId used to mark completion. */
+  function hasStatus(walId, status) {
+    const entry = fold().get(walId);
+    return entry?.status === status;
+  }
+
+  /** Record an intent; returns the walId used to mark completion.
+   *  同一 op+payload 已有 pending 时复用原 walId（derived walId 相同即视为同一意图），
+   *  不重复追加 pending 行。 */
   function begin(op, payload, extra = {}) {
     const entry = { op, payload };
     const walId = options.walId?.(entry) ?? walIdOf(entry);
+    if (hasStatus(walId, 'pending')) return walId;
     append({ schema: WAL_SCHEMA, walId, op, at: nowMs(now), status: 'pending', payload, ...extra });
     return walId;
   }
 
   function markDone(walId, extra = {}) {
+    if (hasStatus(walId, 'done')) return { ok: true, walId, deduped: true };
     append({ schema: WAL_SCHEMA, walId, at: nowMs(now), status: 'done', ...extra });
     return { ok: true, walId };
   }
@@ -116,13 +150,25 @@ export function createWal(options = {}) {
     return results;
   }
 
-  /** Rewrite only pending lines (atomic tmp→rename); completed/failed rows dropped. */
+  /** Rewrite only pending lines (atomic tmp→rename); completed/failed rows dropped.
+   *  compact 与并发 append 的竞态：rename 前复查文件签名（size:mtime），
+   *  期间有任何追加就重算重写，避免把晚到的 pending 行覆盖掉。 */
   function compact() {
-    const keep = pending();
-    const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
-    fs.writeFileSync(tmp, keep.map((entry) => JSON.stringify(entry)).join('\n') + (keep.length > 0 ? '\n' : ''), 'utf8');
-    fs.renameSync(tmp, file);
-    return { ok: true, kept: keep.length };
+    return withSyncLease(lockFile, {}, () => {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const before = statSig();
+        const keep = pending();
+        const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${attempt}`;
+        fs.writeFileSync(tmp, keep.map((entry) => JSON.stringify(entry)).join('\n') + (keep.length > 0 ? '\n' : ''), 'utf8');
+        if (statSig() !== before) {
+          try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+          continue;
+        }
+        fs.renameSync(tmp, file);
+        return { ok: true, kept: keep.length, attempts: attempt + 1 };
+      }
+      return { ok: false, kept: pending().length, retriesExceeded: true };
+    });
   }
 
   function size() {

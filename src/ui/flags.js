@@ -50,7 +50,9 @@ export const FLAGS = Object.freeze([
     key: 'presenceBus.enabled',
     path: Object.freeze(['presenceBus', 'enabled']),
     group: 'memory',
-    label: '共享大脑',
+    label: '在场总线',
+    // 这一项只控 presenceBus 消费端；共享大脑活动流是另一个键
+    // （sharedBrain.activity.enabled），不在此面板暴露，见 FIX.md 边界（W4U-F4）。
     description: '消费其他会话写入总线的消息。',
     fallback: false,
   }),

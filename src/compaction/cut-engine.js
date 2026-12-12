@@ -17,6 +17,15 @@ if (typeof CompactionEngine !== 'function') {
   throw new Error(`hot-truncate: ${compactionId} exports no CompactionEngine`);
 }
 
+// F-w4r-39（P2 wave6）：配对平衡门只在宿主提供接缝时才执行（engine-core.js:1148-1150），
+// 接缝缺失时 before/after 默认 true —— 截断会把工具配对拆开而无人拦截（fail-open）。
+// 生产链必须自带这两道门；缺一个就拒绝装配，不给「静默默认通过」的机会。
+for (const seam of ['toolPairingBalancedBefore', 'toolPairingBalancedAfter']) {
+  if (typeof host[seam] !== 'function') {
+    throw new Error(`hot-truncate: ${compactionId} exports no ${seam}`);
+  }
+}
+
 let createUserMessage = null;
 let contextOverflowCode = null;
 try {

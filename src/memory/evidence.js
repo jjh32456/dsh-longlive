@@ -80,11 +80,18 @@ function cleanAnchorEdge(edge) {
 
 /** 单个 anchor 的白名单清洗（导出给测试/复用；非法字段剥离，不做静默回填）。 */
 export function cleanEvidenceAnchor(anchor = {}) {
+  const excerpt = String(anchor.excerpt ?? '').slice(0, EVIDENCE_ANCHOR_LIMITS.excerpt);
+  // F-W7A-EV2：sha256 只接受 64 位十六进制（大小写归一）；非法值（任意字符串/长度不对）
+  // 必须按「未提供」重算。以前 `anchor.sha256 ?? sha256Hex(...)` 原样透传，伪造的
+  // "ZZZ" 会进入证据包；哈希也按未截断原文算，与包内 excerpt 对不上。
+  const providedSha = typeof anchor.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(anchor.sha256)
+    ? anchor.sha256.toLowerCase()
+    : null;
   const out = {
     anchorId: typeof anchor.anchorId === 'string' && anchor.anchorId !== '' ? anchor.anchorId : `anc_${sha256Hex(String(anchor.id ?? anchor.path ?? JSON.stringify(anchor))).slice(0, 16)}`,
     path: typeof anchor.path === 'string' ? anchor.path.slice(0, EVIDENCE_ANCHOR_LIMITS.path) : null,
-    excerpt: String(anchor.excerpt ?? '').slice(0, EVIDENCE_ANCHOR_LIMITS.excerpt),
-    sha256: anchor.sha256 ?? sha256Hex(String(anchor.excerpt ?? '')),
+    excerpt,
+    sha256: providedSha ?? sha256Hex(excerpt),
     l0Status: anchor.l0Status ?? 'indexed',
     score: Number.isFinite(anchor.score) ? anchor.score : null,
   };
@@ -154,8 +161,13 @@ export function buildEvidencePackage({
  * @throws {EvidenceWriteError} code=E_EVIDENCE_WRITE on any filesystem failure.
  */
 export function writeEvidencePackage({ memoryRoot, pkg, now = () => new Date(), auditKey = null } = {}) {
-  const root = path.resolve(String(memoryRoot ?? ''));
-  if (root === '') throw new EvidenceWriteError('E_EVIDENCE_WRITE', 'evidence 生产者缺 memoryRoot');
+  // W7A-EV1：先判 memoryRoot 再 resolve。以前 path.resolve(String(memoryRoot ?? '')) 对空值
+  // 返回 process.cwd()，后面的 `root === ''` 永远为假（死守卫）——调用方漏传 memoryRoot 时
+  // 证据包会被静默写到当前工作目录的 .longlive/ 下，而不是拒绝写入。
+  if (typeof memoryRoot !== 'string' || memoryRoot.trim() === '') {
+    throw new EvidenceWriteError('E_EVIDENCE_WRITE', 'evidence 生产者缺 memoryRoot');
+  }
+  const root = path.resolve(memoryRoot);
   const dir = path.join(root, '.longlive', EVIDENCE_DIR);
   const file = path.join(dir, EVIDENCE_FILE);
   const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;

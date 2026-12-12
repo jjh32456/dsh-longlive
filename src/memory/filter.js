@@ -508,9 +508,7 @@ function scoreR5(text, raw) {
   if (strong) hits.push(strong);
   const weak = firstHit(text, R5.weak);
   if (weak) hits.push(weak);
-  if (strong && hits.length >= 2) {
-    return dim('R5', 2, '明确决策 + 执行顺序/取代关系', quoteOf(raw, strong));
-  }
+
   if (strong) return dim('R5', 2, '明确决策（谁在什么时候定了什么）', quoteOf(raw, strong));
   if (weak) return dim('R5', 1, '倾向性表态，还不是决策', quoteOf(raw, weak));
   return zeroDim('R5', 'R5 0：没有决策或取代信号');
@@ -933,7 +931,7 @@ export function classifyEntry(entryText, context = {}) {
         needsHuman: false,
         privacy: { verdict: privacy.verdict, reasons: privacy.reasons },
         reasons: [
-          `V1 隐私门：命中 ${privacy.reasons.join('、')} → local_only（excerpt 不回显，不写 journal，不进模型上下文）`,
+          `V1 隐私门：命中 ${privacy.reasons.join('、')} → local_only（excerpt 不回显；原文已落盘 journal，本过滤器不把它送进模型上下文）`,
         ],
         policyVersion: POLICY_VERSION,
         band: 'blocked',
@@ -1000,20 +998,6 @@ export function classifyEntry(entryText, context = {}) {
       }
     }
 
-    if (target === 'local_only') {
-      return {
-        target,
-        score: 0,
-        dims: ordered,
-        needsHuman: false,
-        privacy: { verdict: privacy.verdict, reasons: privacy.reasons },
-        reasons,
-        policyVersion: POLICY_VERSION,
-        band: 'blocked',
-        dedupe: r6.dedupe,
-        excerpt: null,
-      };
-    }
 
     return {
       target,

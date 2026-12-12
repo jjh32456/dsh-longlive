@@ -77,7 +77,13 @@ export function draftIdOf({ sessionId, turn, kind, text }) {
 export function readDrafts(root, { repair = false } = {}) {
   const file = draftsFile(root);
   let raw = '';
-  try { raw = fs.readFileSync(file, 'utf8'); } catch { return { ok: true, entries: [], latest: new Map(), corrupt: false, errors: [] }; }
+  try { raw = fs.readFileSync(file, 'utf8'); } catch (error) {
+    // F-W7A-CD6: only ENOENT means "empty pool"; EACCES/EPERM/EIO must fail
+    // closed instead of being reported as a healthy empty candidate pool.
+    if (error?.code === 'ENOENT') return { ok: true, entries: [], latest: new Map(), corrupt: false, errors: [] };
+    const detail = { code: 'E_DRAFT_READ', message: String(error?.message ?? error).slice(0, 300), errno: error?.code ?? null };
+    return { ok: false, code: 'E_DRAFT_READ', entries: [], latest: new Map(), corrupt: false, errors: [detail], error: detail };
+  }
   const entries = [];
   const errors = [];
   let prevHash = null;
@@ -115,6 +121,11 @@ function appendLineLocked(root, entry, now) {
   const file = draftsFile(root);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const existing = readDrafts(root);
+  if (existing.ok === false && existing.corrupt !== true) {
+    const error = new Error(`候选池不可读，拒绝追加：${existing.code ?? 'E_DRAFT_READ'}`);
+    error.code = 'E_DRAFT_READ';
+    throw error;
+  }
   if (existing.corrupt) {
     const error = new Error(`候选池损坏，拒绝追加：${existing.errors[0]?.code ?? 'E_DRAFT_CORRUPT'}`);
     error.code = 'E_DRAFT_CORRUPT';
@@ -152,7 +163,10 @@ export function appendDraft(root, input = {}, { now = new Date(), holder = `conc
   const kind = input.kind === 'decision' ? 'decision' : 'fact';
   const text = normalizeText(input.text ?? input.excerpt ?? input.title);
   if (text === '') throw Object.assign(new Error('E_DRAFT_TEXT'), { code: 'E_DRAFT_TEXT' });
-  const userText = normalizeText(input.userText ?? input.text ?? input.excerpt ?? input.title);
+  // F-W7A-CD5：userText 是「用户真实说过的话」，userTextHash 是蒸馏侧回溯锚点。
+  // 旧实现缺省回落到 input.text（候选正文本身）→ 哈希校验的是候选自己，
+  // E_DRAFT_ANCHOR_UNVERIFIABLE 永远不可能触发。这里 fail-closed：必须显式给 userText。
+  const userText = normalizeText(input.userText);
   if (userText === '') throw Object.assign(new Error('E_DRAFT_USER_TEXT'), { code: 'E_DRAFT_USER_TEXT' });
   const id = typeof input.id === 'string' && input.id.startsWith('draft:')
     ? input.id
@@ -188,18 +202,22 @@ export function appendDraft(root, input = {}, { now = new Date(), holder = `conc
 export function transitionDraft(root, id, status, { reason = '', now = new Date(), holder = `conclusion-${process.pid}` } = {}) {
   const allowed = DRAFT_STATUSES.includes(status) ? status : null;
   if (allowed === null) throw Object.assign(new Error('E_DRAFT_STATUS'), { code: 'E_DRAFT_STATUS' });
-  const current = readDrafts(root).latest.get(id);
-  if (!current) throw Object.assign(new Error('E_DRAFT_NOT_FOUND'), { code: 'E_DRAFT_NOT_FOUND' });
-  if (current.status === allowed) return { written: false, entry: current };
-  const line = withLease(draftsLockFile(root), { holder, ttlMs: 30_000, now }, () => appendLineLocked(root, {
-    ...current,
-    status: allowed,
-    statusReason: normalizeText(reason, 300),
-    updatedAt: nowDate(now).toISOString(),
-    lineHash: undefined,
-    prevHash: undefined,
-  }, now));
-  return { written: true, entry: line };
+  // F-W6-14: current 必须在锁内重读——锁外读到的 latest 可能已被并发迁移，
+  // 用旧值展开会让状态迁移基于过期快照（例如已 distilled 又被按 pending 处理）。
+  return withLease(draftsLockFile(root), { holder, ttlMs: 30_000, now }, () => {
+    const current = readDrafts(root).latest.get(id);
+    if (!current) throw Object.assign(new Error('E_DRAFT_NOT_FOUND'), { code: 'E_DRAFT_NOT_FOUND' });
+    if (current.status === allowed) return { written: false, entry: current };
+    const line = appendLineLocked(root, {
+      ...current,
+      status: allowed,
+      statusReason: normalizeText(reason, 300),
+      updatedAt: nowDate(now).toISOString(),
+      lineHash: undefined,
+      prevHash: undefined,
+    }, now);
+    return { written: true, entry: line };
+  });
 }
 
 /** Newest entries only, optionally filtered. */

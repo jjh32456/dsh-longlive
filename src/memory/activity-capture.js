@@ -32,8 +32,13 @@ function nowDate(now) {
 }
 
 export function createActivityCapture(options = {}) {
-  const memoryRoot = path.resolve(String(options.memoryRoot ?? ''));
-  if (memoryRoot === '') throw new Error('E_MEMORY_ROOT: activity-capture requires memoryRoot');
+  // W7A-AC1：先判 memoryRoot 再 resolve。path.resolve(String(undefined ?? '')) 返回 cwd，
+  // 旧代码的 `memoryRoot === ''` 永远为假（死守卫）——不传 memoryRoot 时活动流会被静默
+  // 写进当前工作目录的 .longlive/ 之下，而不是直接拒绝。
+  if (typeof options.memoryRoot !== 'string' || options.memoryRoot.trim() === '') {
+    throw new Error('E_MEMORY_ROOT: activity-capture requires memoryRoot');
+  }
+  const memoryRoot = path.resolve(options.memoryRoot);
   const now = typeof options.now === 'function' ? options.now : () => new Date();
 
   function captureBoardRow(row = {}) {
@@ -64,12 +69,16 @@ export function createActivityCapture(options = {}) {
     };
     const indexed = upsertEventRecord({ memoryRoot, now, record });
     let assertion = null;
+    // F-W6-03: records 行与 governance claim 必须是同一条结论 —— id/createdAt/evidence
+    // 只算一次，两处复用；行内 `at` 非法时两处都落到同一个 now。
+    let conclusionIdentity = null;
     if (kind === 'conclusion') {
       const createdAt = new Date(Number.isFinite(at) ? at : nowDate(now).getTime()).toISOString();
       const recordId = makeRecordId({ content: text, createdAt, source: 'activity-conclusion' });
       // EA-02：结论来源由服务端判定（活动流结论 = agent），不接受行内自报。
       const sourceTier = 'agent';
       const evidence = evaluateEvidenceForWrite(Array.isArray(row.anchors) ? row.anchors : [], { verifiedAt: createdAt }).evidence.map((entry) => ({ anchorId: entry.anchorId, sha256: entry.sha256, excerptRef: entry.excerptRef, verifiedAt: entry.verifiedAt, valid: entry.valid }));
+      conclusionIdentity = { createdAt, recordId, sourceTier, evidence };
       assertion = appendRecordLine({
         memoryRoot,
         record: {
@@ -97,9 +106,9 @@ export function createActivityCapture(options = {}) {
         },
       });
     }
-    if (assertion && assertion.written) {
+    if (assertion && assertion.written && conclusionIdentity) {
       try {
-        appendClaimFromRecord({ memoryRoot, record: { id: makeRecordId({ content: text, createdAt: new Date(Number.isFinite(at) ? at : nowDate(now).getTime()).toISOString(), source: 'activity-conclusion' }), kind: 'conclusion', content: text, subject: row.subject ?? null, project, salience: 4, createdAt: new Date(Number.isFinite(at) ? at : nowDate(now).getTime()).toISOString(), evidence: evaluateEvidenceForWrite(Array.isArray(row.anchors) ? row.anchors : []).evidence, sourceTier: 'agent', state: 'active' }, now });
+        appendClaimFromRecord({ memoryRoot, record: { id: conclusionIdentity.recordId, kind: 'conclusion', content: text, subject: row.subject ?? null, project, salience: 4, createdAt: conclusionIdentity.createdAt, evidence: conclusionIdentity.evidence, sourceTier: conclusionIdentity.sourceTier, state: 'active' }, now });
       } catch {
         /* claim bridge best effort; records write already succeeded */
       }
@@ -154,7 +163,17 @@ export function createActivityCapture(options = {}) {
       out.files += 1;
       const sessionId = typeof row.sessionId === 'string' ? row.sessionId : entry.name.replace(/\.json$/, '');
       const updatedAt = Number(row.updatedAt ?? row.at ?? 0);
-      const at = Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : fs.statSync(file).mtimeMs;
+      let at = updatedAt;
+      if (!Number.isFinite(updatedAt) || updatedAt <= 0) {
+        // F-W6-02: readdir→stat 之间 live 行可能被并发删除（会话退出）。单行竞态只记
+        // E_LIVE_STAT 并跳过该行，不许让整轮 capture 抛错。
+        try {
+          at = fs.statSync(file).mtimeMs;
+        } catch {
+          out.errors.push({ file: entry.name, code: 'E_LIVE_STAT' });
+          continue;
+        }
+      }
       const state = String(row.state ?? 'unknown');
       const goal = String(row.goal ?? '');
       const lastAction = row.lastAction ?? null;

@@ -70,7 +70,9 @@ export function evidenceGate({ hits = [], question = '' } = {}) {
     return { pass: false, confidence: 'none', fastEligible: false, code: 'E_NO_EVIDENCE', fallback: 'model', reason: 'no-hit' };
   }
   if (list.some((hit) => hit?.conflict === true) || list.some((hit) => hit?.anchor?.status === 'conflict')) {
-    return { pass: true, confidence: 'low', fastEligible: false, code: 'E_EVIDENCE_CONFLICT', fallback: 'model', reason: 'conflict' };
+    // W7B-069：冲突是「证据门没过」，pass 必须为 false；原实现 pass:true 同时带
+    // E_EVIDENCE_CONFLICT，会让调用方按 pass 判成通过、只把 code 当提示。
+    return { pass: false, confidence: 'low', fastEligible: false, code: 'E_EVIDENCE_CONFLICT', fallback: 'model', reason: 'conflict' };
   }
   const questionType = questionValueType(question);
   const withValue = list.filter((hit) => excerptValueMatches(questionType, hit?.quote ?? hit?.excerpt ?? ''));
@@ -99,6 +101,10 @@ export function buildFastAnswer({ question = '', hit = null, gate = null } = {})
   if (!hit || (gate && gate.fastEligible !== true)) return null;
   const quote = String(hit.quote ?? hit.excerpt ?? '').replace(/\s+/gu, ' ').trim();
   if (quote === '') return null;
+  // F-W7B-067：问到某个具体值（版本/路径/时间/数字）时，引文里必须真有那个值；
+  // 否则快答会拿一张「只讲流程/负责人」的卡冒充答案，还标 confidence:'high'。
+  const askedType = questionValueType(question);
+  if (askedType !== null && !excerptValueMatches(askedType, quote)) return null;
   const anchor = hit.anchor ?? {};
   const coordinateParts = [];
   if (typeof hit.card === 'string') coordinateParts.push(hit.card);
@@ -168,13 +174,27 @@ export function recallV2(args = {}, config = {}) {
         .map((item) => String(item.title ?? '')).filter((title) => title !== '').slice(0, 5);
     } catch { /* 委托失败不改写召回结论 */ }
   }
-  const gate = evidenceGate({ hits, question: query });
+  // F-W6-32：原实现在裁剪前多算一次 evidenceGate 但从未使用（唯一的门是下方 finalGate），
+  // 白跑一遍扫描/过滤；删掉死代码，保留真正生效的 finalGate。
   // 1.8.2 D2: no auto-card read; hits are curated cards only.
   // 2.2.0 lane-B：hits 截断 2→3，避免 procedure 命中被 topics 挤掉。
   const curatedHits = hits.slice(0, Math.min(3, topK));
   hits = [...curatedHits].slice(0, topK);
   const finalGate = evidenceGate({ hits, question: query });
-  const fastAnswer = finalGate.fastEligible ? buildFastAnswer({ question: query, hit: hits[0], gate: finalGate }) : null;
+  // F-W7B-067：gate 判的是「这批命中有唯一一条带值」，快答必须引那一条，
+  // 不能盲取 hits[0]（否则引文与问题值类型不符，答非所问）。
+  const askedType = questionValueType(query);
+  const answerHit = finalGate.fastEligible
+    ? (askedType === null
+      ? hits[0]
+      : hits.find((hit) => excerptValueMatches(askedType, hit?.quote ?? hit?.excerpt ?? '')) ?? null)
+    : null;
+  let fastAnswer = answerHit ? buildFastAnswer({ question: query, hit: answerHit, gate: finalGate }) : null;
+  let answerGate = finalGate;
+  if (fastAnswer === null && finalGate.fastEligible) {
+    // Fail-safe: no usable quote means model path, not a high-confidence guess.
+    answerGate = { ...finalGate, fastEligible: false, confidence: finalGate.confidence === 'high' ? 'medium' : finalGate.confidence, fallback: 'model', reason: 'fast-answer-unavailable' };
+  }
   // §16.8-D: every recall entry writes one unified read-audit row (行数=调用数).
   try {
     appendAuditRecord({
@@ -185,7 +205,7 @@ export function recallV2(args = {}, config = {}) {
       questionId: 'unknown',
       expectedTurns: null,
       answerText: null,
-      extra: { entry: 'memory_recall_v2', count: hits.length, confidence: finalGate.confidence, fastAnswer: fastAnswer !== null },
+      extra: { entry: 'memory_recall_v2', count: hits.length, confidence: answerGate.confidence, fastAnswer: fastAnswer !== null },
     });
   } catch { /* read audit must never break recall */ }
   return {
@@ -194,15 +214,15 @@ export function recallV2(args = {}, config = {}) {
     query,
     topK,
     includeForgotten,
-    confidence: finalGate.confidence,
+    confidence: answerGate.confidence,
     hits,
     didYouMean,
     slowPath: fastAnswer === null,
     fastAnswer,
-    evidenceGate: finalGate,
-    fallback: finalGate.fallback,
+    evidenceGate: answerGate,
+    fallback: answerGate.fallback,
     ...(hits.length === 0 ? { status: 'empty', code: 'E_NO_EVIDENCE', hint: '没有可引用证据：请直说未找到，不要猜。' } : { status: 'ok' }),
-    ...(finalGate.code ? { code: finalGate.code } : {}),
+    ...(answerGate.code ? { code: answerGate.code } : {}),
   };
 }
 

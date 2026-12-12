@@ -1607,7 +1607,7 @@ function readPrior(file, sessionId) {
 // 2.3.1 C4（红队 R3-F18）：同一个 memoryRoot 可能被多个实例同时使用（两个 DSH
 // 会话 / 宿主进程，或被手工脚本打开）。此时 `.longlive/live` 活体表里会出现
 // 多条 running/idle/waiting/blocked 行——说明"我不是唯一写者"。这种状态下
-// round-first（首轮预算/首轮门）继续 enforce 会按错误前提压第一轮的工作帧，
+// round-first（首轮预算/首轮门）继续 enforce 会按错误前提压第一轮的首轮预算，
 // 因此启动检测建议降为 shadow 并把发现披露出来（调用方决定是否采纳；本模块
 // 只做只读检测，不写 live 表、不注册任何钩子）。
 //

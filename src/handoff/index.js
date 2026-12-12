@@ -266,9 +266,32 @@ export function writeHandoffSummary(input = {}) {
   const summary = summarizeHandoffCard(input.card);
   if (!summary.ok) return { ok: false, code: 'E_HANDOFF_SUMMARY_EMPTY', file: null, text: '', lines: [] };
   const dir = path.join(root, 'handover');
-  const file = path.join(dir, summaryFileName(nowMs));
+  const fileName = summaryFileName(nowMs);
+  const file = path.join(dir, fileName);
   try {
     fs.mkdirSync(dir, { recursive: true });
+    // 同日人工交接卡优先：两次刷新同一节，机械摘要文件 mtime 更新会顶掉
+    // 已写好的 `YYYY-MM-DD-主题.md`（F-w5r-04）。人工卡在场时跳过写机械摘要，
+    // 让开机卡「▍交接卡」继续显示人工卡。
+    const day = fileName.slice(0, 10);
+    const humanCard = fs.readdirSync(dir, { withFileTypes: true }).find((entry) =>
+      entry.isFile()
+      && !entry.name.startsWith('.')
+      && /\.md$/iu.test(entry.name)
+      && entry.name !== fileName
+      && entry.name.startsWith(`${day}-`));
+    if (humanCard) {
+      return {
+        ok: true,
+        skipped: true,
+        code: 'HANDOFF_SUMMARY_SKIPPED_HUMAN_CARD',
+        file: null,
+        humanCard: humanCard.name,
+        text: '',
+        lines: [],
+        chars: 0,
+      };
+    }
     const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
     fs.writeFileSync(tmp, `${summary.text}\n`, 'utf8');
     fs.renameSync(tmp, file);

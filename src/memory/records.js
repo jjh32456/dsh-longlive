@@ -36,12 +36,23 @@ export class RecordsError extends Error {
   }
 }
 
+// path.resolve('') is process.cwd(), so the old blank-root check `root === ''`
+// was unreachable and a missing memoryRoot silently read/wrote CWD/.longlive.
+// Reject the blank root before resolving; never fall back to the working dir.
+function resolveMemoryRoot(memoryRoot) {
+  const raw = String(memoryRoot ?? '').trim();
+  if (raw === '') {
+    throw new RecordsError('E_MEMORY_ROOT', 'records 需要显式 memoryRoot（空值不再回退到 process.cwd()）');
+  }
+  return path.resolve(raw);
+}
+
 export function recordsPathOf(memoryRoot) {
-  return path.join(path.resolve(String(memoryRoot ?? '')), '.longlive', 'records.jsonl');
+  return path.join(resolveMemoryRoot(memoryRoot), '.longlive', 'records.jsonl');
 }
 
 export function recallLogPathOf(memoryRoot) {
-  return path.join(path.resolve(String(memoryRoot ?? '')), '.longlive', 'recall', 'log.jsonl');
+  return path.join(resolveMemoryRoot(memoryRoot), '.longlive', 'recall', 'log.jsonl');
 }
 
 function sha256Hex(text) {
@@ -291,7 +302,7 @@ export function listRecords({ memoryRoot, limit = 200 } = {}) {
   };
 }
 
-/** Append one audit line (one per recall/evidence call). Never throws. */
+/** Append one audit line (one per recall/evidence call). Throws E_MEMORY_ROOT on a blank root. */
 export function appendRecallAudit({ memoryRoot, now = () => new Date(), query = '', recordId = null, recordIds = [], hit = false, conflicts = [], timings = null, source = 'records-query', extra = {} } = {}) {
   const value = typeof now === 'function' ? now() : new Date();
   const at = (value instanceof Date ? value : new Date(value)).toISOString();
@@ -314,7 +325,7 @@ export function appendRecallAudit({ memoryRoot, now = () => new Date(), query = 
     label: 'recall-log',
     healthRoot: memoryRoot,
     now: typeof now === 'function' ? now : undefined,
-    quarantineDir: path.join(path.resolve(String(memoryRoot ?? '')), '.longlive', 'quarantine'),
+    quarantineDir: path.join(resolveMemoryRoot(memoryRoot), '.longlive', 'quarantine'),
   });
   return { ok: written.ok, line, file, bytes: written.bytes, code: written.code, error: written.error };
 }

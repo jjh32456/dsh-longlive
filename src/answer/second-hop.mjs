@@ -26,9 +26,11 @@ export function evidenceFieldCoverage(items, { requiredFields = DEFAULT_REQUIRED
     what: text.trim() !== '',
     who: /[\u3400-\u9fffA-Za-z]{2,}/u.test(text),
   };
-  const missingFields = (Array.isArray(requiredFields) ? requiredFields : DEFAULT_REQUIRED_FIELDS)
-    .filter((field) => present[field] !== true);
-  return { requiredFields: [...requiredFields], present, missingFields, covered: missingFields.length === 0 };
+  // F-W7A-SH1: 计算用归一化数组，返回值也必须用同一数组；直接展开原始入参会把
+  // 字符串 'when' 展开成 ['w','h','e','n']，与 missingFields 的口径不一致。
+  const fields = Array.isArray(requiredFields) ? requiredFields : DEFAULT_REQUIRED_FIELDS;
+  const missingFields = fields.filter((field) => present[field] !== true);
+  return { requiredFields: [...fields], present, missingFields, covered: missingFields.length === 0 };
 }
 
 function turnNumbers(items) {
@@ -53,6 +55,13 @@ export function retrieveEvidenceWithSecondHop({
 } = {}) {
   if (typeof retrieve !== 'function') throw new Error('E_SECOND_HOP_RETRIEVE: retrieve function required');
   const first = retrieve({ turns, question, currentTurn, maxItems, minScore });
+  // F-W7A-SH2: 检索失败（null/非对象）不是「字段未覆盖」，继续第二跳会把失败当证据缺口。
+  // 模块口径是「不猜内容」，这里 fail-closed 抛码，不产出看起来正常的空证据包。
+  if (!first || typeof first !== 'object' || Array.isArray(first)) {
+    const error = new Error('E_SECOND_HOP_RESULT: retrieve 必须返回对象');
+    error.code = 'E_SECOND_HOP_RESULT';
+    throw error;
+  }
   const coverageFirst = evidenceFieldCoverage(first?.items, { requiredFields });
   if (coverageFirst.covered || maxHop < 1) {
     return {
@@ -78,8 +87,15 @@ export function retrieveEvidenceWithSecondHop({
     minScore: relaxedMinScore,
   });
   const firstTurns = new Set(turnNumbers(first?.items));
-  const added = (Array.isArray(second?.items) ? second.items : []).filter((item) => !firstTurns.has(Number(item?.turn)));
+  const added = (Array.isArray(second?.items) ? second.items : []).filter((item) => {
+    const turn = Number(item?.turn);
+    // 缺 turn 的条目无法用轮号判重；NaN 不入集合，保持原样加入（不做无依据的去重）。
+    return !(Number.isFinite(turn) && firstTurns.has(turn));
+  });
   const combined = [...(Array.isArray(first?.items) ? first.items : []), ...added].slice(0, Math.max(1, Number(maxItems) + 2));
+  // F-W7A-SH3: addedTurns 必须从截断后的 combined 反推，否则回执会声称补入已被 slice 丢弃的轮。
+  const combinedTurns = new Set(turnNumbers(combined));
+  const addedTurns = [...combinedTurns].filter((turn) => !firstTurns.has(turn));
   const coverageAfter = evidenceFieldCoverage(combined, { requiredFields });
   return {
     ...first,
@@ -90,7 +106,7 @@ export function retrieveEvidenceWithSecondHop({
       triggered: true,
       reason: 'field-coverage',
       missingFieldsFirst: coverageFirst.missingFields,
-      addedTurns: added.map((item) => Number(item.turn)).filter(Number.isFinite),
+      addedTurns,
       missingFieldsAfter: coverageAfter.missingFields,
       filled: coverageAfter.covered,
       hop: 2,

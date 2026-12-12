@@ -45,6 +45,10 @@ export class TickLock {
     this.now = typeof now === 'function' ? now : () => new Date();
     this.audit = audit;
     this.logger = logger;
+    // F-router-18: remember exactly which payload this instance wrote, so release()
+    // and the takeover CAS can tell "my lock" from "another instance with the same pid".
+    this.ownNonce = null;
+    this.ownStartedAt = null;
   }
 
   #auditSafe(kind, data) {
@@ -61,7 +65,7 @@ export class TickLock {
   }
 
   #writeOwn() {
-    const payload = { v: 1, pid: process.pid, host: 'local', startedAt: nowIso() };
+    const payload = { v: 1, pid: process.pid, host: 'local', startedAt: nowIso(), nonce: nonce() };
     const fd = fs.openSync(this.file, 'wx', 0o600);
     try {
       fs.writeFileSync(fd, `${JSON.stringify(payload)}\n`, 'utf8');
@@ -70,10 +74,12 @@ export class TickLock {
       fs.closeSync(fd);
     }
     const back = this.read();
-    if (!back || back.pid !== process.pid || back.startedAt !== payload.startedAt) {
+    if (!back || back.pid !== process.pid || back.startedAt !== payload.startedAt || back.nonce !== payload.nonce) {
       try { fs.unlinkSync(this.file); } catch { /* ignore */ }
       return null;
     }
+    this.ownNonce = payload.nonce;
+    this.ownStartedAt = payload.startedAt;
     return back;
   }
 
@@ -107,8 +113,14 @@ export class TickLock {
     const startedAt = Date.parse(current.startedAt ?? '');
     const stale = Number.isFinite(startedAt) && (this.now().getTime() - startedAt) > 2 * this.maxHoldMs;
     const dead = current.host === 'local' && !pidAlive(current.pid);
-    if (current.host === 'local' && !dead && !stale && pidAlive(current.pid)) return { ok: false, reason: 'busy' };
-    if (current.host !== 'local' && !stale) return { ok: false, reason: 'busy' };
+    // F-router-18: a live local holder is never taken over, not even once the lock is
+    // older than 2x maxHoldMs — a slow tick must not become a double run. Staleness only
+    // decides for foreign holders whose pid this host cannot probe.
+    if (current.host === 'local') {
+      if (!dead) return { ok: false, reason: 'busy' };
+      return this.#takeOver(current);
+    }
+    if (!stale) return { ok: false, reason: 'busy' };
     return this.#takeOver(current);
   }
 
@@ -190,6 +202,11 @@ export class TickLock {
         if (!current || current.pid !== observed.pid || current.startedAt !== observed.startedAt) {
           return { ok: false, reason: 'busy' };
         }
+        // F-router-18: pid + startedAt can repeat across a reused pid or a second
+        // instance in this process; the nonce proves it is still the same holder.
+        if (observed.nonce !== undefined && current.nonce !== observed.nonce) {
+          return { ok: false, reason: 'busy' };
+        }
       } else if (current && this.#mtimeAgeMs() < this.maxHoldMs) {
         return { ok: false, reason: 'busy' };
       }
@@ -222,8 +239,16 @@ export class TickLock {
   release() {
     const current = this.read();
     if (!current) return { ok: true, released: false };
-    if (current.pid !== process.pid) return { ok: false, code: 'E_LOCK_NOT_OWNER' };
+    if (current.host !== 'local' || current.pid !== process.pid) return { ok: false, code: 'E_LOCK_NOT_OWNER' };
+    // F-router-18: same pid is not ownership — a reused pid or a second instance in
+    // this process must not unlink a lock it did not write. Legacy locks without a
+    // nonce keep the old pid-only behaviour.
+    if (typeof current.nonce === 'string' && current.nonce !== '' && this.ownNonce !== current.nonce) {
+      return { ok: false, code: 'E_LOCK_NOT_OWNER' };
+    }
     try { fs.unlinkSync(this.file); } catch { /* already gone */ }
+    this.ownNonce = null;
+    this.ownStartedAt = null;
     return { ok: true, released: true };
   }
 

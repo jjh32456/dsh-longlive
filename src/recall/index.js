@@ -30,8 +30,26 @@ import { resolveAnaphora, expandQueryWithAnaphora } from './anaphora.mjs';
 import { appendAuditRecord } from '../memory/audit-records.js';
 import { buildEvidencePackage, writeEvidencePackage } from '../memory/evidence.js';
 import { fastAnswerFromRecallItems } from '../memory/recall-v2.js';
-import { buildQueryText, chooseRecall, decideTrigger, emptyRecallResult, estimateTokens, renderInjection } from './recall-core.mjs';
+import { buildQueryText, chooseRecall, decideTrigger, emptyRecallResult, estimateTokens, INJECT_EXCERPT_CHARS, renderInjection, sanitizeDataText } from './recall-core.mjs';
 import { buildRecallLogRecord } from './explain.mjs';
+// 2.3.2：段键（路径#正文 sha1）与召回流水账（fail-open；判决账仍是 gate-log.jsonl）。
+import { segmentKeyOf } from './segment-key.mjs';
+// memory-first v11（PLAN-MEMORY-FIRST §1/§3）：潜意识召回谓词。纯函数、内部 fail-closed 成 skip。
+import { appendTurnLedger } from './turn-ledger.mjs';
+// 2.3.2 接线：每轮召回凭证 + 可选强制守卫 + 账本/健康维护（见 force-guard.mjs 顶部约束）。
+// 2.3.4 v2：回执权威改进程内（issueRecallReceipt），pre-step 用 beginRecallTurn 记当前 turn，
+// brain 早退的 handled 轮签发 exempt 凭据（issueExemptLicense）——不再静默 fail-open。
+import {
+  beginRecallTurn,
+  bumpUseCounts,
+  clearRecallSession,
+  issueExemptLicense,
+  issueRecallReceipt,
+  registerRecallForceGuard,
+  runRecallMaintenance,
+} from './force-guard.mjs';
+// 2.3.2：话题判定的纯字面判据（userSentenceOf 本轮只「算出并保存」，不参与判定）。
+import { userSentenceOf, topicRelation } from './topic-judge.mjs';
 // B3 C6：召回车道字符账（990 = 头 60 + 卡区 750 + 程序卡 120 + 当前线 60）。
 import {
   applyRecallLaneBudget,
@@ -50,10 +68,11 @@ import {
   getTurnBudgetCap,
 } from '../memory/turn-budget.mjs';
 import { finishPendingInjection, recordPendingFailure, recordPendingResult, renderPendingBlock, runHardGate, selectProcedures } from './brain.mjs';
+import { applyBrainFit, CORRECTION_HINT_RE, extractCorrectionValue, startupEcho } from './brain-fit.mjs';
 import { createEmbeddingRuntime } from './embedding.mjs';
 import { privacyScan } from './privacy.mjs';
 // 1.8.8 M2：强制触发 / 链路直连 / 在线学习 / 归档兜底。
-import { classifyLinkFeedback, isPureAcknowledgement } from './force-policy.mjs';
+import { classifyLinkFeedback } from './force-policy.mjs';
 import {
   LINKS_DEFAULTS,
   applyFeedback,
@@ -91,13 +110,11 @@ import { DEFAULT_MEMORY_DIRNAME } from '../memory/paths.js';
 import { lifecycleRank, readCardLifecycle } from '../memory/lifecycle.js';
 import { startPrestepPhase, notePrestepDegrade, setPrestepMeta } from '../metrics/prestep-latency.mjs';
 import { sampleContentHash } from '../memory/auto-cards.js';
-// 2.1.0（集成 lane）：volatile 连续性快照（lane-core 模块）/ 链路直连 / MemoryReader 索引读取。
+// 2.1.0（集成 lane）：链路直连 / MemoryReader 索引读取。
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { MemoryReader } from '../memory/memory-reader.mjs';
 import { LinkFastPath, readHits } from './link-fastpath.mjs';
-import { createContinuityVolatile, probeVolatileHost, sessionIdOf } from './continuity-volatile.mjs';
-import { continuityEvidence, writeTurnRow } from './continuity-log.mjs';
 
 export const name = 'dsh-auto-recall';
 export const inject = [];
@@ -121,6 +138,41 @@ export function resetLaneCounters() {
 /** Env names shared with src/memory/paths.js (single naming scheme). */
 const MEMORY_ROOT_ENV = 'DSH_LONGLIVE_MEMORY_ROOT';
 const LEGACY_MEMORY_ROOT_ENV = 'DSH_MEM';
+
+/**
+ * 2.3.2：decideTrigger 给出的「可以省掉这一次召回」的判决。
+ * 只有这几种在硬门与升格两道闸上都算数。
+ *
+ * 2.3.2 红队收口（同名两义拆分说明）：
+ *  - 这里的 'mid-turn' 是**硬门判决**的名字：decideTrigger 在 step !== 1 时返回它，
+ *    表示「这一轮（turn）已经召回过，后续 model step 不再重复」——turn 级闸。
+ *  - `recall-core.mjs` 的 `decideTrigger` 里 `if (step !== 1) return {recall:false,
+ *    why:'mid-turn'}` 是同一条规则的两处入口（index 与 core 各一份），**语义相同**；
+ *    真正的第二义在 `recall-core.mjs` 的 chooseRecall 内部（`eligible` 的 step 过滤），
+ *    那一条是条目级、不叫 hardgate skip。两处都**不许删**：删 index 这处会让 skip
+ *    名单失效，删 core 那处会让多步轮次每步都召回（turn 级变 step 级）。
+ */
+// memory-first v11（PLAN-MEMORY-FIRST §3#2）：'memory-first' 是**可跳过的谓词判决**，不是
+// 「重复」语义的一种——它由 §1 的 11 条规则直接给出 skip，必须能真正跳过本轮召回。
+
+// L1 B1 纠错取值匹配：值与卡字段两侧同时归一（去 `-` `/` 空白 零宽 + 小写），
+// 这样「`2026-12-07` 对 `2026/12/07`」「值里夹零宽」「值只在 path」都能按同一条口径命中。
+const CORRECTION_STRIP_RE = /[-/\s\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/gu;
+function correctionNormalize(text) {
+  return String(text ?? '').replace(CORRECTION_STRIP_RE, '').toLowerCase();
+}
+function correctionNeedle(value) {
+  return correctionNormalize(value);
+}
+function correctionHaystack(item) {
+  return [item?.title, item?.path, item?.excerpt]
+    .filter((value) => typeof value === 'string')
+    .map((value) => correctionNormalize(value));
+}
+function cardScore(item) {
+  const score = Number(item?.score);
+  return Number.isFinite(score) ? score : 0;
+}
 
 /**
  * Portable default for the recall store.
@@ -150,12 +202,8 @@ const DEFAULTS = Object.freeze({
   log: false,
   embedding: { enabled: true },
   evidencePackage: true,
-  // 1.8.8 M2：真人任务消息在第 1 步强制召回一次（默认开；false = 完全回落 1.8.7 触发规则）。
-  forceOnUserMessage: true,
   // 1.8.8 M2：链路直连 + 在线学习（默认开；关闭后不读、不写、不学 links.jsonl）。
   links: { ...LINKS_DEFAULTS },
-  // 2.1.0：连续性 volatile 快照（'auto' = 有宿主哨兵才启用；false = 全关）。
-  continuity: { enabled: 'auto', fallbackToPersistent: false, maxCards: 3, maxCardChars: 600 },
   // 2.1.0：MemoryReader 索引读取（默认关：索引模式补读正文，先显式开关；旧 loadCards 作回落）。
   readGate: { index: false },
 });
@@ -172,8 +220,6 @@ function normalize(config = {}) {
   cfg.everyNTurns = Math.max(1, Number(cfg.everyNTurns) || DEFAULTS.everyNTurns);
   cfg.dirs = Array.isArray(cfg.dirs) && cfg.dirs.length > 0 ? cfg.dirs : DEFAULTS.dirs.slice();
   cfg.privacyPolicy = cfg.privacyPolicy === 'title' ? 'title' : 'drop';
-  // 1.8.8 M2：只有显式 false 才关闭强制召回（与其它布尔开关口径一致）。
-  cfg.forceOnUserMessage = cfg.forceOnUserMessage !== false;
   cfg.links = normalizeLinksConfig(config.links);
   // 测试/嵌入时可注入消息工厂，避免依赖 @deepseek-ai/dsh-llm 的解析环境。
   cfg.createUserMessage = typeof config.createUserMessage === 'function' ? config.createUserMessage : null;
@@ -181,17 +227,6 @@ function normalize(config = {}) {
   // （readHits 正文 → 跳过 getCards/embedding/chooseRecall），0 命中才回落原链路；
   // 显式 true = opt-in 保留 2.0.0「链路命中 + 文本召回合并」补漏模式。
   cfg.links.linkSupplement = Boolean(config.links && typeof config.links === 'object' && config.links.linkSupplement === true);
-  // 连续性 volatile 快照：'auto'（默认）= 有宿主哨兵才注入；true = 强制（无哨兵走 v0.2 持久块回落）；
-  // false = 全关。默认 auto 保证未装宿主补丁时 2.0.0 行为不变。
-  const rawContinuity = config.continuity && typeof config.continuity === 'object' ? config.continuity : {};
-  cfg.continuity = {
-    enabled: rawContinuity.enabled === false ? false : rawContinuity.enabled === true ? true : 'auto',
-    fallbackToPersistent: rawContinuity.fallbackToPersistent === true,
-    maxCards: Math.max(1, Math.min(10, Number(rawContinuity.maxCards) || 3)),
-    maxCardChars: Math.max(120, Math.min(4000, Number(rawContinuity.maxCardChars) || 600)),
-    personaHeader: typeof rawContinuity.personaHeader === 'string' ? rawContinuity.personaHeader : '',
-    subagentIdentity: typeof rawContinuity.subagentIdentity === 'string' ? rawContinuity.subagentIdentity : '子代理',
-  };
   // MemoryReader 索引读取：默认关；readGate.index:true 时 getCards 走索引，旧路径作回落。
   const rawReadGate = config.readGate && typeof config.readGate === 'object' ? config.readGate : {};
   cfg.readGate = {
@@ -211,11 +246,22 @@ function sessionKey(agent) {
   return String(agent?.session?.id ?? agent?.id ?? 'unknown');
 }
 
+/**
+ * A-4：子代理判据补齐三种形状——`header.origin/agent.origin/payload.origin`（旧有）
+ * 之外再加 `agent.isSubagent===true`、`depth===1`、有 `parentSessionId`。
+ * depth 用 `Number(...)` 比较：宿主可能传数字 1，也可能传字符串 '1'。
+ */
 function isSubagent(payload) {
   const agent = payload?.agent;
-  return agent?.session?.header?.origin === 'subagent'
+  if (agent?.session?.header?.origin === 'subagent'
     || agent?.origin === 'subagent'
-    || payload?.origin === 'subagent';
+    || payload?.origin === 'subagent') return true;
+  if (agent?.isSubagent === true || agent?.session?.isSubagent === true) return true;
+  if (Number(agent?.depth) === 1 || Number(agent?.session?.depth) === 1) return true;
+  if (typeof agent?.parentSessionId === 'string'
+    || typeof agent?.session?.parentSessionId === 'string'
+    || typeof payload?.parentSessionId === 'string') return true;
+  return false;
 }
 
 function userTexts(messages) {
@@ -295,6 +341,14 @@ export function apply(ctx, config = {}) {
     if (cfg.log && ctx?.logger?.warn) ctx.logger.warn('[auto-recall]', ...a);
   };
 
+  // BRAIN-FIT L0 启动回显（设计 §1.1）：一行，只到 stderr；不改 gate/回执。
+  // 未声明 brainFit 时不回显，避免既有安装的启动输出变化。
+  if (cfg.brainFit && typeof cfg.brainFit === 'object') {
+    try {
+      process.stderr.write(`${startupEcho({ enabled: cfg.brainFit.enabled === true, memoryRoot: cfg.memoryRoot })}\n`);
+    } catch { /* 回显失败不影响插件 */ }
+  }
+
   // A3：懒加载的本地 embedding；enabled=false 时 create 只做归一化，不碰磁盘/模型。
   const embedding = createEmbeddingRuntime(cfg.embedding, { memoryRoot: cfg.memoryRoot, warn });
   let embeddingWarned = false;
@@ -361,8 +415,18 @@ export function apply(ctx, config = {}) {
     if (!st) {
       st = {
         turn: 0,
+        // 2.3.2 窗口判据：st.seen 存**段键**（segmentKeyOf：路径#正文 sha1 前 10 位），
+        // 不再存卡路径——一张卡可以有多段，各自独立判断还在不在窗口里。
         seen: new Set(),
+        // 段键 → { path, excerpt }。excerpt 是**实际注入进消息的那段文本**
+        // （excerpt 经 sanitizeDataText 折行/截断之后），不是 frontmatter 原文。
+        // st.seen 只说明「给过」，不能说明「还在窗口里」；这张表让判据可以回查
+        // 「当时给出去的是哪一段」，从而判断它是否仍留在本轮 messages 里。
+        injectedByPath: new Map(),
         lastQuery: '',
+        // 2.3.2：buildQueryText 拼出来的整段查询串不能代表用户原句；这里存
+        // userSentenceOf() 取回的**用户原话**（默认关：在接线消费前不参与任何判定）。
+        lastUserSentence: '',
         compacted: false,
         warned: false,
         firstUserText: '',
@@ -572,10 +636,81 @@ export function apply(ctx, config = {}) {
     if (!decision || decision.kind === 'reject') return decision;
     if (Number(payload?.step) !== 1) return decision;
 
-    const key = sessionKey(payload?.agent);
+    // A-3：取 session key 也可能抛（payload.agent 是 getter / 第三方会话对象）。
+    // 抛错时退回 '' —— 与本轮之前「拿不到 key 就空串」的行为一致，绝不让它挡注入。
+    let key;
+    try {
+      key = sessionKey(payload?.agent);
+    } catch (error) {
+      warn('RECALL_SESSION_KEY_FAILED', error?.code ?? error?.message ?? error);
+      key = '';
+    }
     const st = stateFor(key);
     const messages = Array.isArray(decision.messages) ? decision.messages : [];
     const turn = Number.isFinite(Number(payload?.turn)) ? Number(payload.turn) : st.turn + 1;
+    // 2.3.4 v2：turn 新鲜度的唯一来源就是这里（宿主没有 turn/start 钩子）。
+    // 三个候选键与 guard 侧 sessionKeysOf 同序，保证工具执行时能查到「本轮 turn」。
+    const receiptTurn = Number.isFinite(turn) ? Math.max(0, Math.trunc(turn)) : 0;
+    // A-3：候选键同样可能在取值时抛（payload.agent 是 getter 时两次读都可能炸），
+    // 逐键 try，拿不到的键直接跳过——turn 新鲜度丢了不要紧，注入不能丢。
+    for (const readCandidate of [
+      () => payload?.agent?.session?.id,
+      () => payload?.agent?.id,
+      () => key,
+    ]) {
+      try {
+        const candidate = readCandidate();
+        if (typeof candidate === 'string' && candidate !== '') beginRecallTurn(candidate, receiptTurn);
+      } catch (error) {
+        warn('RECALL_TURN_MARK_FAILED', error?.code ?? error?.message ?? error);
+      }
+    }
+    // BRAIN-FIT L0（2.4.0）：每 turn 一次、仅 step1、子代理跳过；只落状态。
+    // 位置按设计 §1.1：beginRecallTurn 之后、runHardGate 之前；不改回执、不写 gate-log。
+    // 失败 fail-open（applyBrainFit 内部兜底，返回 status=error 的默认结果）；
+    // 未启用（enabled!==true）或 kill 文件存在时 brainFit=null，后续行为与本轮之前一致。
+    let brainFit = null;
+    if (cfg.brainFit && cfg.brainFit.enabled === true) {
+      // A-3（发布门 P0）：前门整段独立 try/catch。isSubagent / 取消息 / firstTextOf 过去在
+      // applyBrainFit 的 try 之外，抛错会穿出 pre-step 挡掉本轮注入——违反「异常不挡注入」。
+      // 现在无论哪里抛错，都只 warn，brainFit 保持 null，后面的硬门/召回照常。
+      try {
+        if (!isSubagent(payload)) {
+          const bfMessage = [...messages].reverse().find((m) => isRealUserMessage(m)) ?? null;
+          const bfText = bfMessage ? (firstTextOf(bfMessage) ?? '') : '';
+          // A-1：ringMaxBytes / stateMaxBytes 从配置读入并传入（不再写死 65536/131072）。
+          brainFit = applyBrainFit({
+            memoryRoot: cfg.memoryRoot,
+            sessionId: key,
+            turn: receiptTurn,
+            userText: bfText,
+            warn,
+            stateMaxBytes: cfg.brainFit.stateMaxBytes,
+            ringMaxBytes: cfg.brainFit.ringMaxBytes,
+          });
+        }
+      } catch (error) {
+        warn('BRAIN_FIT_PRE_STEP_FAILED', error?.code ?? error?.message ?? error);
+        brainFit = null;
+      }
+    }
+    // 2.3.2/2.3.4：每轮一张回执（内存权威 + 磁盘审计）。必须在 hardgate 之前定义：
+    // handled 早退轮也要有本轮回执，否则强制守卫会把「unknown」当成失败（红队 P1）。
+    const writeReceipt = (status, why, hits = []) => {
+      try {
+        issueRecallReceipt(cfg.memoryRoot, {
+          sessionId: key,
+          turn: receiptTurn,
+          at: new Date().toISOString(),
+          status,
+          why: typeof why === 'string' && why !== '' ? why : 'unknown',
+          hits,
+          kind: 'pre-step',
+        }, { warn });
+      } catch (error) {
+        warn('RECALL_RECEIPT_FAILED', error?.code ?? error?.message ?? error);
+      }
+    };
     // 2.0.0 硬门（M01/M04）：step1 一律先过度单一入口（brain），四类 skip 与
     // 命中/零命中/killswitch 都由它写 gate-log。新路径未绿之前旧链保留在下面
     // （双路由）：只有 brain 明确不接管（handled=false）才继续走旧逻辑。
@@ -583,8 +718,34 @@ export function apply(ctx, config = {}) {
     // capBlock）也压到同一车道，避免旧 token 口径与字符口径混用。
     const recallLaneChars = Math.max(200, Math.min(recallLaneCapChars(), Number(cfg.budget) || recallLaneCapChars()));
     const hardgateCfg = { ...cfg, budget: recallLaneChars };
+    // L0 结果随 cfg 下传（设计 §1.1 接线：runHardGate cfg 增 brainFit；selectCards/render 读）。
+    // 只传判断结果，不传 assess 明细（明细只进状态/ring，不进 prompt）。
+    if (brainFit) {
+      hardgateCfg.brainFit = { ...(cfg.brainFit ?? {}), mode: brainFit.mode, threat: brainFit.threat, modulators: brainFit.modulators };
+    }
     const hardgate = await runHardGate({ payload, cfg: hardgateCfg, decision, getCreateUserMessage, warn, startedAt: started });
-    if (hardgate?.handled) return hardgate.decision;
+    if (hardgate?.handled) {
+      // 2.3.4 v2（红队 rt-guard-bypass P1）：handled 早退轮显式签发 exempt 凭据，
+      // 不再让上一轮的 hit 继续当本轮的免死金牌。kind 区分三类原因，gate-log 记 kind。
+      const handledReason = typeof hardgate.row?.reason === 'string' ? hardgate.row.reason : '';
+      const kind = handledReason === 'W_HG_SUBAGENT'
+        ? 'subagent-exempt'
+        : handledReason === 'killswitch'
+          ? 'killswitch-exempt'
+          : 'handled-exempt';
+      try {
+        issueExemptLicense(cfg.memoryRoot, {
+          sessionId: key,
+          turn: receiptTurn,
+          kind,
+          reason: handledReason || 'handled',
+          warn,
+        });
+      } catch (error) {
+        warn('RECALL_RECEIPT_FAILED', error?.code ?? error?.message ?? error);
+      }
+      return hardgate.decision;
+    }
     // 2.0.0 D22 防编（W4）：扫上一轮 assistant 文本（decision.messages 里最后一条
     // assistant），命中 requires-source 时生成 ≤50 字提醒块并写 hg.d22.fail；异常一律
     // 吞掉（warn），绝不阻断本轮召回；硬门 handled 早返回路径不重复扫（R6 GAP）。
@@ -593,11 +754,22 @@ export function apply(ctx, config = {}) {
       const prevAssistant = [...messages].reverse().find((m) => (m?.kind === 'assistant' || m?.role === 'assistant') && !isRealUserMessage(m));
       const prevText = prevAssistant ? (firstTextOf(prevAssistant) ?? '') : '';
       if (prevText !== '') {
+        // F-role-answer-03: 只传 text 会让 claim-guard 的三类硬码恒不触发——
+        // question 缺省会回退 assistant 文本自身、contextText 为空、cardExists 缺省恒真。
+        // 这里补上：question=最后一条真实用户文本；contextText=用户侧证据上下文
+        //（不含 assistant 自己的断言，避免「自己说的数自己证明」）。
+        const userTextList = messages
+          .filter((m) => isRealUserMessage(m))
+          .map((m) => firstTextOf(m) ?? '')
+          .filter((text) => text !== '');
+        const question = userTextList.length > 0 ? userTextList[userTextList.length - 1] : '';
         claimGuard = await applyClaimGuard({
           memoryRoot: cfg.memoryRoot,
           sessionId: payload?.agent?.session?.id ?? key,
           turn: Math.max(0, turn - 1),
           text: prevText,
+          question,
+          contextText: userTextList.join('\n'),
           warn,
         });
       }
@@ -631,8 +803,36 @@ export function apply(ctx, config = {}) {
     // 首轮末尾可能是【开机卡】而不是用户的话；isRealUserMessage 已排除注入形态。
     const lastUserMessage = [...messages].reverse().find((m) => isRealUserMessage(m)) ?? null;
     const lastUserText = lastUserMessage ? (firstTextOf(lastUserMessage) ?? '') : '';
-    // 1.8.8 M2：链路表（mtime 缓存）+ 会话内一次衰减维护 + 上一轮链路反馈。
-    // 所有异常都吞掉：链路层坏了最多不直连，不许挡这一轮召回。
+    // 2.3.2 两本账：gate-log.jsonl 仍是召回**判决**账（写入口不动），这里只补**流水**账——
+    // 每轮结束记一行「用户说了什么 / 注入了哪些段键 / 结论 / token」。
+    // 硬要求 fail-open：写失败只 warn，绝不改变本轮注入结果。
+    const ledgerTurn = (injectedKeys, why, tokens) => {
+      try {
+        appendTurnLedger({
+          memoryRoot: cfg.memoryRoot,
+          sessionId: key,
+          turn,
+          userText: lastUserText,
+          injectedKeys,
+          why,
+          tokens,
+          warn,
+        });
+      } catch (error) {
+        warn('TURN_LEDGER_FAILED', error?.code ?? error?.message ?? error);
+      }
+    };
+    // 2.3.2 接线：召回凭证（每轮一行，hit/empty/skipped/unknown）。旁证账，写失败只 warn。
+    // 2.3.4 v2：writeReceipt 已在上方（hardgate 之前）定义——handled 早退轮必须也能签发本轮回执。
+    // 维护节流在 runRecallMaintenance 内部（6h），失败 fail-open。
+    try {
+      if (typeof cfg.memoryRoot === 'string' && cfg.memoryRoot !== '') {
+        runRecallMaintenance(cfg.memoryRoot, { warn });
+      }
+    } catch (error) {
+      warn('RECALL_MAINTENANCE_FAILED', error?.code ?? error?.message ?? error);
+    }
+    // 1.8.8 M2：链路表（mtime 缓存）+ 会话内一次衰减维护 + 上一轮链路反馈。    // 所有异常都吞掉：链路层坏了最多不直连，不许挡这一轮召回。
     let linksStore = null;
     if (cfg.links.enabled) {
       try {
@@ -657,27 +857,37 @@ export function apply(ctx, config = {}) {
       try {
         const feedback = classifyLinkFeedback(lastUserText);
         if (feedback !== null && linksStore && Array.isArray(linksStore.edges)) {
-          const learned = applyFeedback({
-            edges: linksStore.edges,
-            pending: st.pendingLink,
-            feedback,
-            now: Date.now(),
-            config: cfg.links,
-            sessionId: payload?.agent?.session?.id ?? key,
-          });
-          const written = writeLinksStore({
-            memoryRoot: cfg.memoryRoot,
-            edges: learned.edges,
-            now: Date.now(),
-            auditRows: [{
-              action: 'feedback',
+          const buildWrite = (sourceStore) => {
+            const learned = applyFeedback({
+              edges: sourceStore.edges,
+              pending: st.pendingLink,
               feedback,
-              turn: st.pendingLink.turn,
-              terms: Array.isArray(st.pendingLink.terms) ? st.pendingLink.terms : [],
-              changes: Array.isArray(learned.changes) ? learned.changes : [],
-            }],
-            backup: true,
-          });
+              now: Date.now(),
+              config: cfg.links,
+              sessionId: payload?.agent?.session?.id ?? key,
+            });
+            const written = writeLinksStore({
+              memoryRoot: cfg.memoryRoot,
+              edges: learned.edges,
+              now: Date.now(),
+              baseSha256: sourceStore.sha256 ?? null,
+              auditRows: [{
+                action: 'feedback',
+                feedback,
+                turn: st.pendingLink.turn,
+                terms: Array.isArray(st.pendingLink.terms) ? st.pendingLink.terms : [],
+                changes: Array.isArray(learned.changes) ? learned.changes : [],
+              }],
+              backup: true,
+            });
+            return written;
+          };
+          let written = buildWrite(linksStore);
+          if (written?.code === 'E_LINKS_STALE') {
+            // F-W6R-02：读与写之间别人写过 → 重读表、把反馈重放到新表上，再写一次。
+            const fresh = getLinksStore();
+            if (fresh && Array.isArray(fresh.edges) && !fresh.error) written = buildWrite(fresh);
+          }
           if (written?.ok === true) linksStore = getLinksStore();
           else warn('LINKS_WRITE_FAILED', written?.error ?? 'unknown');
         }
@@ -702,7 +912,14 @@ export function apply(ctx, config = {}) {
           if (matched.loaded === true && matched.unavailable !== true
             && Array.isArray(matched.items) && matched.items.length > 0) {
             const rows = readHits(matched.items, { reader: getReader() });
-            const seenFast = new Set(st.seen);
+            // st.seen 自 2.3.2 起存段键；直连快路径的去重口径是「这张卡给过没有」，
+            // 所以从 injectedByPath 的段记录里还原卡路径集合（保持旧行为：给过即不重给）。
+            const seenFast = new Set();
+            for (const record of st.injectedByPath.values()) {
+              if (record && typeof record === 'object' && typeof record.path === 'string' && record.path !== '') {
+                seenFast.add(record.path);
+              }
+            }
             const items = [];
             const cardsOut = [];
             for (let index = 0; index < matched.items.length; index += 1) {
@@ -783,6 +1000,14 @@ export function apply(ctx, config = {}) {
         recentTexts,
         cwd: process.cwd(),
       });
+      // 2.3.2：从拼好的查询串里剥回**用户原句**（只认【首条消息】/【最近第 N 条】/
+      // 【工作目录】三个可验证包装段；剥不出返回 ''，绝不拿整串冒充原句）。
+      // 本轮只「算出并保存」到 st.lastUserSentence，不参与任何判定（默认关）。
+      const userSentence = userSentenceOf(queryText);
+    // 2.3.2 红队收口：话题基线只存**用户原句**，不存 buildQueryText 的拼接串。
+    // 拼接串每轮都带【工作目录】等固定段，bigram 包含度会被人为抬高，新问题被判成
+    // quiet（同一话题）→ 整轮召回被挡。用户原句才是「上一轮到底问了什么」。
+    const topicText = String(lastUserText ?? '').trim() !== '' ? lastUserText : userSentence;
       // B2: entity aliases + anaphora expansion run before retrieval (read-only channels).
       const aliases = getEntityAliases();
       const aliasResolution = aliases.present ? resolveEntityAliases(queryText, aliases.aliases) : { terms: [], matches: [] };
@@ -797,59 +1022,100 @@ export function apply(ctx, config = {}) {
         : (Number.isFinite(Number(rawEventNow)) ? Number(rawEventNow) : (Date.parse(String(rawEventNow)) || null));
       const queryTimeRefs = eventNow === null ? [] : extractTimeRefs(queryText, { now: eventNow });
 
-      // 1.8.8 M2：强制触发。真人任务消息不再看 everyNTurns、不被 quiet 挡：
-      // 问一句就当场召回一次（同一轮最多一次）。纯应答（好/嗯/ok/继续/谢谢/收到…）
-      // 不触发，避免刷屏；forceOnUserMessage:false 则完全回落 1.8.7 的 decideTrigger。
-      const forceCandidate = cfg.forceOnUserMessage
-        && lastUserText !== ''
-        && !isPureAcknowledgement(lastUserText)
-        && st.forcedTurn !== turn;
+      // 2.4.1 唯一召回判决入口：旧触发与 memory-first 谓词已在 decideTrigger 内合并。
+      // 不再有 forceCandidate / hardGateTrigger / memoryFirst 三层二次覆盖。
+      const gate = decideTrigger({
+        step: Number(payload?.step),
+        turn,
+        queryText: topicText,
+        text: lastUserText,
+        state: { lastQueryText: st.lastQuery, lastUserSentence: st.lastUserSentence, compactedSinceLast: st.compacted },
+        options: { everyNTurns: cfg.everyNTurns },
+      });
       let forced = false;
-      let gate;
-      if (forceCandidate) {
+      if (gate.recall && Number(payload?.step) === 1) {
         forced = true;
         st.forcedTurn = turn;
-        gate = { recall: true, why: 'forced', everyNTurns: cfg.everyNTurns };
-      } else {
-        gate = decideTrigger({
-          step: Number(payload?.step),
-          turn,
-          queryText,
-          state: { lastQueryText: st.lastQuery, compactedSinceLast: st.compacted },
-          options: { everyNTurns: cfg.everyNTurns },
-        });
-      }
-      // 2.0.0 硬门（M01）：step1 的真实用户轮一律硬召回——不看 quiet/everyNTurns，
-      // 也不因纯应答退让；gate-log 的判定行由尾端 brain 补写（每轮恰好一行）。
-      if (hardgatePending) {
-        forced = true;
-        st.forcedTurn = turn;
-        gate = { recall: true, why: 'hard', everyNTurns: cfg.everyNTurns };
       }
       gateInfo = gate;
-      // B3 C3：每个真实用户轮都必须注入。触发判据只决定「为什么召回」，不再允许
-      // gate.recall=false 写 gate-skip 后早返回——这里把任何非召回判决升为召回
-      // （why 保留原触发原因，面板仍能区分 quiet / every-n-turns / same-as-last）。
+      // 2.4.1：判决为 skip 就 skip，不再有「未知原因升格为召回」的第二层。
+      // 跳过轮维护话题基线；纯应答 ack 不改变话题，mid-turn/empty 也不改。
       if (!gate.recall) {
-        notePrestepDegrade(key, turn, { kind: 'gate-forced', phase: 'recall', detail: gate.why });
-        forced = true;
-        gate = {
-          ...gate,
-          recall: true,
-          why: typeof gate.why === 'string' && gate.why !== '' ? gate.why : 'forced',
-          everyNTurns: cfg.everyNTurns,
-        };
+        if (gate.why !== 'ack' && gate.why !== 'mid-turn' && gate.why !== 'empty-query') {
+          st.lastQuery = topicText;
+          st.lastUserSentence = userSentence;
+          st.compacted = false;
+        }
+        notePrestepDegrade(key, turn, { kind: 'gate-skip-honored', phase: 'recall', detail: gate.why });
         gateInfo = gate;
+        observe({ key, turn, why: gate.why, tokens: 0, forced: false });
+        ledgerTurn([], gate.why, 0);
+        writeReceipt('skipped', gate.why, []);
+        try { appendGateLog(cfg.memoryRoot, { sessionId: key, turn, gate: 'recall', decision: 'skip', reason: String(gate.why || 'skip'), evidence: ['trigger=memory-first'] }); } catch { /* fail-open */ }
+        return decision;
       }
 
       // 2.1.0：直连模式命中时不再整树扫卡（loaded=[]）；0 命中/补漏模式照旧 getCards。
       const loaded = directMode ? [] : getCards();
       // 1.8.2 D2: auto-cards are no longer read as recall candidates.
       const loadedForRecall = loaded;
+      // 2.3.2 窗口判据（取代「给过就永久屏蔽」）：
+      // st.seen 只说明「这条路曾经给过」，不说明「那一段还在窗口里」。
+      // 只有当时给出的那段文字**仍留在本轮 messages 里**，才算「还在窗口」，才挡召回；
+      // 被压缩 / 被截断 / 被挤掉的，当作从没给过，重新给。
+      // 判的是「还在不在」，不是「像不像」——后者属于蒸馏层（consolidate 精确去重）。
+      //
+      // 2.3.2 红队修缺陷（两条一起解决）：
+      //  A) 记录进 injectedByPath 的必须是**实际注入进消息的那段文本**（excerpt 经
+      //     sanitizeDataText 折行、去控制符、截 120；生产硬门 brain.mjs:412 的
+      //     renderHardgateInjection 截得比 legacy 的 400 更短，按 120 记才是真正注入的那段），
+      //     不是 frontmatter 原文；否则
+      //     多行/缩进卡拿原文去 messages 里找永远找不到 → 每轮重复注入。
+      //  B) 比对必须**全文归一化包含**，不再只比前 80 字；只比前缀时，两张前 80 字
+      //     相同的卡会互相冒充「还在窗口」，后一张被永久排除、该给的卡永不再给。
+      //
+      // 归一化只在判定用（折叠空白），不许改注入内容本身；单行短 excerpt 上
+      // 归一化是恒等变换，所以默认行为与旧逻辑一致。
+      const normWin = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
+      const liveInjected = collectInjectedTexts(messages);
+      // 每个 pre-step 只归一化一次（别对每张卡重复做 String 拼接）。
+      let normalizedLive = null;
+      const messagesTextNormalized = () => {
+        if (normalizedLive === null) normalizedLive = normWin(liveInjected.join('\n'));
+        return normalizedLive;
+      };
+      const segmentStillInWindow = (key) => {
+        const record = st.injectedByPath.get(key);
+        const recorded = typeof record === 'string' ? record : record?.excerpt;
+        if (typeof recorded !== 'string' || recorded.trim() === '') return false;
+        const hit = messagesTextNormalized().includes(normWin(recorded));
+        return hit;
+      };
+      // 段键 → 卡路径汇总。**已知接口限制**：chooseRecall 只接受按卡路径排除的
+      // `seenPaths`（recall-core.mjs 里按 pathKey 建 Set），不支持按段排除。
+      // 因此这里落地为「该卡**所有**已给段都还在窗口里，才整卡排除」：
+      // 一张卡的 A 段还在窗口、B 段已被挤掉时，本函数不挡这张卡（B 段因此可以重给），
+      // 但 chooseRecall 重新挑到它时给的仍是同一段 excerpt，可能把 A 段再给一遍。
+      // 将来按段放开的改法：给 chooseRecall 增加 `seenSegments`（段键集合），在
+      // 取 excerpt 后按段键判定，或让 renderInjection 按段过滤——届时这里可删掉路径汇总。
+      const segmentsOfPath = new Map(); // path → { total, live }
+      for (const segKey of st.seen) {
+        const record = st.injectedByPath.get(segKey);
+        const cardPath = typeof record === 'object' && record !== null ? record.path : '';
+        if (typeof cardPath !== 'string' || cardPath === '') continue;
+        const agg = segmentsOfPath.get(cardPath) ?? { total: 0, live: 0 };
+        agg.total += 1;
+        if (segmentStillInWindow(segKey)) agg.live += 1;
+        segmentsOfPath.set(cardPath, agg);
+      }
+      const stillInWindowPaths = [];
+      for (const [cardPath, agg] of segmentsOfPath) {
+        if (agg.total > 0 && agg.live === agg.total) stillInWindowPaths.push(cardPath);
+      }
       // 路径级排除：identity-router 本轮已经注入过的卡，不再注入第二遍。
       // 不再无条件排除首轮 handover/：没装 identity-router 时那张卡就是唯一开机卡。
       const seen = [...new Set([
-        ...st.seen,
+        ...stillInWindowPaths,
         ...identityInjectedPaths(messages, { cards: loaded }),
       ])];
 
@@ -1066,6 +1332,44 @@ export function apply(ctx, config = {}) {
         notePrestepDegrade(key, turn, { kind: 'edge-expand', phase: 'recall', detail: String(error?.code ?? error?.message ?? error) });
         warn('EDGES_EXPAND_FAILED', error?.code ?? error?.message ?? error);
       }
+      // ── L1 B1：纠正值接线（设计 §3）────────────────────────────────────────
+      // 只在「真的取到值」时动作（值取不到 → 不改任何东西）。
+      // 扫描面 = **全量已载入卡** `loaded`（不是 visible）：纠错要救的往往正是被分数门槛
+      // 挡在外面的那张卡。匹配口径 = 归一化后的大小写不敏感子串：值本身与卡的
+      // title/path/excerpt 都先去掉 `-` `/` 空白与零宽，再判包含 —— 一条口径同时覆盖
+      // 「值只在 path」「值只在 title」「`-` 对 `/`」「零宽」「分隔符」五类。
+      // 动作 = 取分数最高（卡自带 score，非 link 归一量纲）且尚未入队的一张插到首位；
+      // 不改其它卡的分数。位置在 items 最终合并/截断之后、证据包之前：证据包/审计看到的
+      // 就是实际会注入的那一队，tokens 随之重算。
+      // 位置在零命中与冷档判定**之前**：纠正句本身字面很弱（「不对，是「kanban-卡」」
+      // 只命中一张卡的名字），零命中早退会把这张卡连同零命中占位块一起漏掉。
+      let correctionApplied = null;
+      try {
+        const looksCorrection = (Number(brainFit?.threat) || 0) >= 0.5 || CORRECTION_HINT_RE.test(lastUserText);
+        const correctionValue = looksCorrection ? extractCorrectionValue(lastUserText) : null;
+        if (correctionValue !== null) {
+          const needle = correctionNeedle(correctionValue);
+          const inMerged = new Set(merged.map((item) => String(item?.path ?? '')));
+          const pool = (Array.isArray(loaded) ? loaded : [])
+            .filter((item) => item && typeof item.path === 'string' && item.path !== '')
+            .filter((item) => item.lifecycle !== 'historical' || historyQuery)
+            .filter((item) => !inMerged.has(String(item.path)));
+          const ranked = [...pool].sort((a, b) => cardScore(b) - cardScore(a)
+            || String(a.path).localeCompare(String(b.path)));
+          const matched = ranked.find((item) => correctionHaystack(item).some((text) => text.includes(needle)));
+          if (matched) {
+            const maxMerged = Math.min(5, forced ? 5 : Math.max(1, cfg.maxItems));
+            merged = [{ ...matched }, ...merged].slice(0, maxMerged);
+            correctionApplied = {
+              value: correctionValue,
+              path: String(matched.path ?? ''),
+              position: 0,
+            };
+          }
+        }
+      } catch (error) {
+        warn('RECALL_CORRECTION_FAILED', error?.code ?? error?.message ?? error);
+      }
       result = {
         ...result,
         items: merged,
@@ -1250,7 +1554,8 @@ export function apply(ctx, config = {}) {
       const archiveItems = archiveBlock && archiveBlock.items.length > 0 ? archiveBlock.items : [];
       if (result.items.length === 0 && archiveItems.length === 0) {
         notePrestepDegrade(key, turn, { kind: 'zero-hit', phase: 'recall', detail: `eligible=${result.hits.eligible}` });
-        st.lastQuery = queryText;
+        st.lastQuery = topicText;
+        st.lastUserSentence = userSentence;
         st.compacted = false;
         // 2.0.0 硬门零命中：先渲染零命中兜底块（recallId 头 + 记忆里没有命中卡 +
         // scanned/dropped_by/zero-hit=1）。B3 C6 让它也走 990 字车道，度量同时进
@@ -1313,6 +1618,7 @@ export function apply(ctx, config = {}) {
           key, turn, why: gate.why, queryChars: queryText.length,
           eligible: result.hits.eligible, injected: [], tokens: zeroMetrics === null ? 0 : zeroMetrics.injectedTokens, ms: Date.now() - started,
           forced,
+          lastUserSentence: userSentence,
           link: { matchedTerms: linkStat.matchedTerms.length, injected: 0, tokens: 0 },
           archive: { unavailable: archiveUnavailable, injected: 0, code: archiveCode },
           dropped: {
@@ -1323,6 +1629,9 @@ export function apply(ctx, config = {}) {
             privacy: result.hits.droppedByPrivacy,
           },
         });
+        // 2.3.2 流水账：零命中轮也记一行（injectedKeys 为空），结论用 gate.why。
+        ledgerTurn([], gate.why, zeroMetrics === null ? 0 : zeroMetrics.injectedTokens);
+        writeReceipt('empty', gate.why, []);
         if (hardgatePending && zeroRendered !== null && zeroLane !== null) {
           const zeroFactory = await getCreateUserMessage();
           const finished = finishPendingInjection({
@@ -1343,6 +1652,7 @@ export function apply(ctx, config = {}) {
           });
           return attachClaimGuard(finished.decision, { composed: zeroBudget !== null && zeroBudget.claimGuardFolded });
         }
+        try { appendGateLog(cfg.memoryRoot, { sessionId: key, turn, gate: 'recall', decision: 'skip', reason: 'zero-hit-no-inject', evidence: [`scan=${result.hits.eligible}`] }); } catch { /* fail-open */ }
         return attachClaimGuard(attachShared(decision)); // 无命中：旧链什么都不注入（共享可见块仍可注入）
       }
 
@@ -1418,6 +1728,9 @@ export function apply(ctx, config = {}) {
             warn,
           });
         }
+        // 2.3.4 v2：无工厂 = 本轮没注入通道（不是 unknown）。必须写 skipped 回执，
+        // 否则强制守卫会把这张合法早退当「无本轮回执」拦掉只读动作。
+        writeReceipt('skipped', 'factory-unavailable', []);
         return decision;
       }
 
@@ -1447,8 +1760,32 @@ export function apply(ctx, config = {}) {
         }
       }
 
-      for (const item of result.items) st.seen.add(item.path);
-      st.lastQuery = queryText;
+      // 2.3.2 段键记账：st.seen 存段键（一张卡可有多段），injectedByPath 记
+      // 「这段**实际注入的文本** → 卡路径」。实测生产链：autoRecall 硬门块经
+      // renderHardgateInjection 把正文 sanitizeDataText 截断，长度由
+      // recall-core.mjs 导出的 INJECT_EXCERPT_CHARS 唯一定义（brain.mjs:412 →
+      // recall-core.mjs:806），legacy 块当前仍是 400；这里 import 同一个常量存，
+      // 保证记录的就是实际出现在消息里的那段（短前缀必被 400 版包含，对两条渲染器都成立）。
+      // **不要在这里写字面量长度**：两处必须同一常量，否则将来改了渲染长度而记账没跟上，
+      // 长正文卡会拿一段不在消息里的文本比对 → 每轮误判「不在窗口」重复注入（缺陷 A）。
+      // 后续判定见上方 normWin / segmentStillInWindow 的全文归一化包含。
+      const injectedKeys = [];
+      const receiptHits = [];
+      for (const item of logItems) {
+        const injectedBody = sanitizeDataText(item?.excerpt ?? '', INJECT_EXCERPT_CHARS);
+        const segKey = segmentKeyOf(item?.path, injectedBody);
+        if (segKey === '') continue;
+        st.seen.add(segKey);
+        st.injectedByPath.set(segKey, { path: item.path, excerpt: injectedBody });
+        injectedKeys.push(segKey);
+        receiptHits.push({
+          path: String(item?.path ?? ''),
+          segmentKey: segKey,
+          tokens: Math.max(0, Math.round(estimateTokens(injectedBody))),
+        });
+      }
+      st.lastQuery = topicText;
+      st.lastUserSentence = userSentence;
       st.compacted = false;
       injectPhase.end();
 
@@ -1469,6 +1806,7 @@ export function apply(ctx, config = {}) {
         key, turn, why: gate.why, queryChars: queryText.length, eligible: result.hits.eligible,
         injected: logItems.map((i) => i.path), tokens: logResult.tokens, budget: cfg.budget,
         ms: Date.now() - started, forced,
+        lastUserSentence: userSentence,
         link: { matchedTerms: linkStat.matchedTerms.length, injected: linkItems.length, tokens: linkTokens },
         archive: { unavailable: archiveUnavailable, injected: archiveItems.length, code: archiveCode },
         dropped: {
@@ -1479,6 +1817,15 @@ export function apply(ctx, config = {}) {
           privacy: result.hits.droppedByPrivacy,
         },
       });
+      // 2.3.2 流水账：本轮实际注入的段键 + 用户原话 + 结论 + token（写失败 fail-open）。
+      ledgerTurn(injectedKeys, gate.why, logResult.tokens);
+      // 2.3.2：模板命中回写 use_count / last_used_turn（「越用越省」的数据源，fail-open）。
+      try {
+        bumpUseCounts(cfg.memoryRoot, { paths: logItems.map((item) => String(item?.path ?? '')), turn, warn });
+      } catch (error) {
+        warn('USE_COUNT_BUMP_FAILED', error?.code ?? error?.message ?? error);
+      }
+      writeReceipt('hit', gate.why, receiptHits);
 
       if (hardgatePending) {
         recordPendingResult({
@@ -1504,6 +1851,7 @@ export function apply(ctx, config = {}) {
         warn('RECALL_FAILED', error?.code ?? error?.message ?? error);
       }
       notePrestepDegrade(key, turn, { kind: 'error', phase: 'recall', detail: String(error?.code ?? error?.message ?? error) });
+      writeReceipt('unknown', 'error', []);
       observe({ key, turn, why: 'error', error: String(error?.code ?? error?.message ?? error), tokens: 0, forced: gateInfo?.why === 'forced' });
       logRecall(key, turn, null, {
         gate: gateInfo,
@@ -1531,115 +1879,6 @@ export function apply(ctx, config = {}) {
     }
   }, { prepend: false });
 
-  // 2.1.0（集成 lane）volatile 连续性：外层包装监听器（prepend:true，在 identity-router 之外）。
-  // - 有宿主哨兵：每步在 next() 后的 decision 上挂 volatileMessages（不写 session、不改 kind），
-  //   step1 ≤990 / step>1 ≤400 / 子代理 ≤250（lane-core 模块经字符硬断言保证）。
-  // - 无哨兵：enabled:'auto' 不注入（2.0.0 行为）；显式 true 或 fallbackToPersistent:true 才回落 v0.2 持久块。
-  // - 审计：每轮聚合一行 continuity.jsonl + 一行 gate:'continuity' gate-log（evidence 带 cont 片段）。
-  const continuityRows = new Map(); // `${sessionId}\u0000${turn}` → record[]
-  const flushContinuity = (mapKey) => {
-    const records = continuityRows.get(mapKey);
-    if (!records || records.length === 0) return null;
-    continuityRows.delete(mapKey);
-    const sep = mapKey.lastIndexOf('\u0000');
-    const sessionId = sep >= 0 ? mapKey.slice(0, sep) : 'unknown';
-    const turn = sep >= 0 ? Number(mapKey.slice(sep + 1)) : 0;
-    if (typeof cfg.memoryRoot !== 'string' || cfg.memoryRoot === '') return null;
-    let row = null;
-    try {
-      row = writeTurnRow(cfg.memoryRoot, records, { turn })?.row ?? null;
-    } catch (error) {
-      warn('CONTINUITY_LOG_FAILED', error?.code ?? error?.message ?? error);
-      return null;
-    }
-    if (row) {
-      try {
-        appendGateLog(cfg.memoryRoot, {
-          sessionId,
-          turn: Number.isFinite(turn) ? turn : 0,
-          gate: 'continuity',
-          decision: row.mode === 'volatile' ? 'ok' : row.mode === 'fail' ? 'fail' : 'warn',
-          reason: String(row.mode ?? 'off'),
-          evidence: [continuityEvidence(row)],
-        });
-      } catch (error) {
-        warn('CONTINUITY_GATE_LOG_FAILED', error?.code ?? error?.message ?? error);
-      }
-    }
-    return row;
-  };
-  let continuity = null;
-  const getContinuity = async () => {
-    if (continuity) return continuity;
-    const factory = await getCreateUserMessage();
-    const readCards = async ({ maxCards, maxCardChars } = {}) => {
-      const limit = Number.isFinite(Number(maxCards)) ? Math.max(1, Number(maxCards)) : cfg.continuity.maxCards;
-      const cap = Number.isFinite(Number(maxCardChars)) ? Math.max(120, Number(maxCardChars)) : cfg.continuity.maxCardChars;
-      const list = getCards();
-      const picked = [];
-      let dropped = 0;
-      for (const card of list) {
-        if (picked.length >= limit) break;
-        if (!card || card.localOnly === true || typeof card.body !== 'string' || card.body.trim() === '') { dropped += 1; continue; }
-        let privacy = null;
-        try { privacy = privacyScan(`${card.title ?? ''}\n${card.body}`); } catch { privacy = null; }
-        if (privacy?.verdict === 'local_only') { dropped += 1; continue; }
-        picked.push({
-          title: card.title,
-          text: card.body.length <= cap ? card.body : `${card.body.slice(0, Math.max(1, cap - 1))}…`,
-          maxChars: cap,
-        });
-      }
-      return { cards: picked, dropped, source: 'memory-reader' };
-    };
-    continuity = createContinuityVolatile({
-      enabled: cfg.continuity.enabled !== false,
-      memoryRoot: cfg.memoryRoot,
-      createUserMessage: factory,
-      readCards,
-      personaHeader: cfg.continuity.personaHeader,
-      subagentIdentity: cfg.continuity.subagentIdentity,
-      maxCards: cfg.continuity.maxCards,
-      maxCardChars: cfg.continuity.maxCardChars,
-    });
-    return continuity;
-  };
-  // 2.1.0 裁定：无哨兵 + enabled:'auto' 时不注册包装监听器 → 2.0.0 的钩子数量保持不变
-  // （rc.4/rc.5 的「only the always-on hardgate handler」计数回归依赖这一点）。
-  const continuityActive = cfg.continuity.enabled === true
-    || (cfg.continuity.enabled !== false
-      && (probeVolatileHost() === true || cfg.continuity.fallbackToPersistent === true));
-  const registerContinuityWrapper = () => ctx.on('agent/pre-step', async (payload, next) => {
-    const decision = await next();
-    try {
-      if (!decision || decision.kind === 'reject') return decision;
-      const mode = cfg.continuity.enabled;
-      if (mode === false) return decision;
-      const hostVolatile = probeVolatileHost() === true;
-      if (!hostVolatile && mode !== true && cfg.continuity.fallbackToPersistent !== true) return decision;
-      const sessionId = sessionIdOf(payload);
-      const turn = Number.isFinite(Number(payload?.turn)) ? Math.max(0, Number(payload.turn)) : 0;
-      // turn 切换时先把上一轮聚合行落盘（turn/end 事件顺序由宿主决定，双保险）。
-      for (const mapKey of [...continuityRows.keys()]) {
-        const sep = mapKey.lastIndexOf('\u0000');
-        const otherTurn = sep >= 0 ? Number(mapKey.slice(sep + 1)) : NaN;
-        if (!Number.isFinite(otherTurn) || otherTurn !== turn) flushContinuity(mapKey);
-      }
-      const cont = await getContinuity();
-      const out = await cont.inject(payload, decision);
-      if (out?.continuity) {
-        const mapKey = `${sessionId}\u0000${turn}`;
-        const list = continuityRows.get(mapKey) ?? [];
-        list.push(out.continuity);
-        continuityRows.set(mapKey, list);
-      }
-      return out ?? decision;
-    } catch (error) {
-      warn('CONTINUITY_INJECT_FAILED', error?.code ?? error?.message ?? error);
-      return decision;
-    }
-  }, { prepend: true });
-  if (continuityActive) registerContinuityWrapper();
 
   // 首条用户消息 + 轮数 + 压缩标记
   ctx.on('session/event', (session, event) => {
@@ -1658,13 +1897,6 @@ export function apply(ctx, config = {}) {
       if (event?.type === 'turn/end') {
         const t = Number(event?.data?.turn);
         st.turn = Number.isFinite(t) ? Math.max(st.turn, t) : st.turn + 1;
-        // 2.1.0：一轮结束落盘 continuity 审计行（每轮一行，聚合全部 step 记录）。
-        // 按 turn 匹配而非 sessionId：payload 里未必带 session，记录里的 sessionId 可能是 unknown。
-        for (const mapKey of [...continuityRows.keys()]) {
-          const sep = mapKey.lastIndexOf('\u0000');
-          const rowTurn = sep >= 0 ? Number(mapKey.slice(sep + 1)) : NaN;
-          if (Number.isFinite(t) ? rowTurn === t : rowTurn === st.turn) flushContinuity(mapKey);
-        }
       }
       if (/compaction/i.test(String(event?.type ?? ''))) st.compacted = true; // 上线前先核事件名（WIRING §8）
     } catch (error) {
@@ -1673,6 +1905,9 @@ export function apply(ctx, config = {}) {
   });
 
   ctx.on('session/disposed', (session) => {
-    states.delete(session?.id ?? 'unknown');
+    const id = session?.id ?? 'unknown';
+    states.delete(id);
+    // 2.3.4 v2：进程内 turn/回执表随会话销毁一起清，避免 Map 长期驻留。
+    clearRecallSession(id);
   });
 }

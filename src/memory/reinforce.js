@@ -140,8 +140,11 @@ export function memoryReinforce(args = {}, config = {}) {
   const parsed = parseFrontmatter(original);
   const emphasis = detectEmphasis(parsed.body);
   const salienceBefore = parsed.fields.salience;
-  // 只升不降：命中关键词 salience +1 且 cap 5；未命中/否定命中一列不动。
-  const salienceAfter = emphasis.emphasis ? Math.min(SALIENCE_MAX, salienceBefore + 1) : salienceBefore;
+  // 只升不降：命中关键词且当前低于 cap 5 才 +1；已高于 cap（6..9）保持原值，
+  // 绝不把既有权重压回 5（F-W6-33）。未命中/否定命中一列不动。
+  const salienceAfter = emphasis.emphasis && salienceBefore < SALIENCE_MAX
+    ? Math.min(SALIENCE_MAX, salienceBefore + 1)
+    : salienceBefore;
   const before = {
     strength: parsed.fields.strength,
     last_used: parsed.fields.last_used,

@@ -705,11 +705,15 @@ export function registerAnswerGuard(ctx, config = {}, options = {}) {
     if (!memoryRoot) return true;
     try {
       const root = path.resolve(memoryRoot);
-      const resolved = path.resolve(root, ref);
-      if (!resolved.startsWith(root + path.sep) && resolved !== root) return true; // 越界不判断
+      const resolved = path.resolve(root, String(ref ?? ''));
+      // F-W7A-AN2：越界引用不可能是 memoryRoot 下的真实卡（`../`、`[card:../../x]`、
+      // 绝对路径），旧代码在这里 return true 等于 fail-open，FAKE_CARD_REF 永不触发。
+      // 现在一律判「不存在」，交给 guard 记 FAKE_CARD_REF。
+      if (!resolved.startsWith(root + path.sep) && resolved !== root) return false;
       return fs.existsSync(resolved);
     } catch {
-      return true;
+      // 无法判定存在性 ≠ 已确认存在：同样 fail-closed，宁可记假引用也不放行。
+      return false;
     }
   };
 
@@ -792,6 +796,10 @@ export function registerAnswerGuard(ctx, config = {}, options = {}) {
         truncated: contextTruncated,
       },
     });
+    // F-W7A-AN1：secondHop 回执必须在 buildAuditRow 之后、两次落盘之前写入——
+    // 此前它被赋值在 appendAuditRow / appendAuditRecord 之后（旧 :852），
+    // 导致 answer-audit 行与 .longlive/audit 镜像的 secondHop 恒缺。
+    row.secondHop = st.secondHop ?? null;
     // FIX-05 C3/C2 投递判定（确定性、无模型调用）：B 题 0 证据或 hard 来源 flag →
     // 弃答文案（不含解释性正文）；元数据缺失 → 'not-applicable'（不改变投递、不猜）。
     // 宿主没有 message transform（见 HOST_CAPABILITY），最终用户可见文本由渲染/投递端消费
@@ -803,6 +811,9 @@ export function registerAnswerGuard(ctx, config = {}, options = {}) {
       evidenceTurns: st.evidenceTurns,
       evidenceText: st.evidenceText,
       flags: audit?.flags ?? [],
+      // 2026-12-12（B-P2-34 / F-role-answer-05）：把信心闸判定接进投递层——
+      // gate 说弃答时 row.delivery 同步强制弃答，不再只留审计字段。
+      gate: audit?.checks?.gate ?? audit?.gate ?? null,
     });
     // FIX-05 契约层：本轮 pre-step 是否注入了隐藏强制弃答指令（不保证模型服从）。
     row.forcedAbstainInjection = st.forcedAbstainInjection === true;
@@ -846,7 +857,6 @@ export function registerAnswerGuard(ctx, config = {}, options = {}) {
         });
       } catch { /* answer auditing must never break the guard */ }
     }
-    row.secondHop = st.secondHop ?? null;
     st.lastAudit = row;
     return row;
   };

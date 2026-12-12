@@ -79,6 +79,30 @@ export function sortQueueEntries(entries) {
   });
 }
 
+/**
+ * C-01: the queue hash must identify the *derived state*, not the instant the
+ * file was rendered. `waitMs` (and `rev`/`generatedAt`) change on every tick,
+ * so hashing the rendered body made `rebuild()` believe the queue changed on
+ * every tick and rewrite queue.json forever. Hash only the stable projection.
+ */
+function semanticQueueEntries(entries) {
+  return (Array.isArray(entries) ? entries : []).map((entry) => {
+    const { waitMs, ...stable } = entry ?? {};
+    return stable;
+  });
+}
+
+export function queueContentHash(queue) {
+  const body = {
+    v: Number.isInteger(queue?.v) ? queue.v : 1,
+    seqCounter: Number.isInteger(queue?.seqCounter) ? queue.seqCounter : 1,
+    writer: queue?.writer ?? null,
+    entries: semanticQueueEntries(queue?.entries),
+    blocked: Array.isArray(queue?.blocked) ? queue.blocked : [],
+  };
+  return `sha256:${sha256Hex(JSON.stringify(body))}`;
+}
+
 export class QueueManager {
   constructor({ paths, config = {}, wal = null, audit = null, now = () => new Date(), logger = null } = {}) {
     this.paths = paths;
@@ -165,7 +189,7 @@ export class QueueManager {
       entries: sorted.map((entry, index) => ({ ...entry, position: index + 1 })),
       blocked,
     };
-    body.hash = `sha256:${sha256Hex(JSON.stringify(body))}`;
+    body.hash = queueContentHash(body);
     return body;
   }
 
@@ -307,11 +331,9 @@ export class QueueManager {
     const queue = this.buildQueue(proposals, seqCounter, (Number.isInteger(oldQueue?.rev) ? oldQueue.rev : 0) + 1);
     const changed = !oldQueue
       || oldQueue.seqCounter !== queue.seqCounter
-      || oldQueue.hash !== queue.hash
+      || queueContentHash(oldQueue) !== queue.hash
       || summary.recovered.length > 0
-      || summary.orphans.length > 0
-      || JSON.stringify(oldQueue.entries ?? []) !== JSON.stringify(queue.entries)
-      || JSON.stringify(oldQueue.blocked ?? []) !== JSON.stringify(queue.blocked);
+      || summary.orphans.length > 0;
     if (changed) {
       this.#writeQueue(queue);
       summary.written = true;

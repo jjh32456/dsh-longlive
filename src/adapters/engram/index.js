@@ -107,7 +107,9 @@ export function loadData(kind) {
       }
     }
   }
-  dataCache.set(kind, result)
+  // 只缓存成功结果：坏 JSON / ENOENT 是可修复的外部状态，缓存失败会让
+  // 进程在文件修好之后仍永久不可用（F-w4r-07），直到 test-only 的 reset。
+  if (result.ok) dataCache.set(kind, result)
   return result
 }
 
@@ -125,7 +127,9 @@ export function isEngramToolName(name) {
 export function isEngramActionName(name) {
   if (typeof name !== 'string') return false
   const trimmed = name.trim()
-  return trimmed.startsWith(ACTION_PREFIX) || trimmed.startsWith(TOOL_PREFIX)
+  // 动作名只认 ACTION_PREFIX（engram.xxx）；工具名 engram_xxx 是调用面，不是动作面，
+  // 混用会让 plan() 把工具名当动作并返回降级计划而不是 E_ADAPTER_ACTION（F-w4r-08）。
+  return trimmed.startsWith(ACTION_PREFIX)
 }
 
 function normalizeMode(value) {
@@ -137,7 +141,8 @@ function normalizeEmbeddingStatus(value) {
     try { return normalizeEmbeddingStatus(value()); } catch { return normalizeEmbeddingStatus(null); }
   }
   if (!value || typeof value !== 'object') {
-    return { available: true, vectors: 'unknown', warnings: [], optional: true };
+    // 宿主没有上报 embedding 状态 = 没有证据，不能说成 available:true（F-w4r-09）。
+    return { available: false, vectors: 'unknown', warnings: [], optional: true, basis: 'unreported' };
   }
   const warnings = Array.isArray(value.warnings) ? value.warnings.map(String) : [];
   const vectors = typeof value.vectors === 'string' ? value.vectors : (value.available === false ? 'missing' : 'unknown');
@@ -146,6 +151,7 @@ function normalizeEmbeddingStatus(value) {
     vectors,
     warnings,
     optional: true,
+    basis: typeof value.basis === 'string' && value.basis ? value.basis : 'reported',
   };
 }
 

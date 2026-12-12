@@ -24,7 +24,7 @@ import path from 'node:path';
 import { memoryError, relativePath, resolveInside } from './paths.js';
 import { parseFrontmatter } from './frontmatter.js';
 import {
-  LONGLIVE_DIR, listMarkdownFiles, readJsonFile, sha256File, sha256Text, writeFileAtomic,
+  LONGLIVE_DIR, listMarkdownFiles, readJsonFile, sha256File, writeFileAtomic,
 } from './state.js';
 import { readProvenance } from './provenance.js';
 
@@ -60,6 +60,8 @@ function fileIso(abs) {
  */
 export function manifestEntry(root, abs, { now = new Date() } = {}) {
   const rel = relativePath(root, abs);
+  // F-W7B-039: hash the raw bytes (sha256File) exactly like verifyManifest;
+  // decoding to UTF-8 and re-encoding turns invalid sequences into U+FFFD.
   const text = fs.readFileSync(abs, 'utf8');
   let extras = {};
   try {
@@ -75,7 +77,7 @@ export function manifestEntry(root, abs, { now = new Date() } = {}) {
   const writtenAt = provenance.written_at ?? fileIso(abs) ?? now.toISOString();
   return {
     path: rel,
-    sha256: sha256Text(text),
+    sha256: sha256File(abs),
     written_at: writtenAt,
     source,
   };

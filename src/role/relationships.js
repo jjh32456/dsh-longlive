@@ -256,13 +256,28 @@ export function applyRelationshipWeights(items, options = {}) {
 /** Monotonic audit seq (append-only role audit log). */
 function nextAuditSeq(paths, options = {}) {
   const read = readJsonlSafe(paths.audit, { limit: 10_000, memoryRoot: options.memoryRoot, auditKey: options.auditKey ?? null });
-  const rows = read.rows ?? [];
-  let max = 0;
-  for (let index = rows.length - 1; index >= 0; index -= 1) {
-    const seq = rows[index]?.seq;
-    if (Number.isInteger(seq) && seq > max) max = seq;
+  // F-role-answer-15: 篡改行（HMAC/链校验失败）不许被 nextAuditSeq 洗白。旧实现只取最大 seq
+  // 再 +1，等于在坏文件上继续盖章，删行/改行后审计看起来仍连续。
+  if (read.tampered === true) {
+    throw relationshipError(
+      'E_INTEGRITY_TAMPER',
+      `role audit.jsonl 完整性校验失败（${read.code ?? ROLE_CODES.TAMPER}），拒绝续写以免重新盖章。`,
+      { file: paths.audit },
+    );
   }
-  return max + 1;
+  const rows = read.rows ?? [];
+  if (rows.length > 0 && rows.length <= 10_000) {
+    for (let index = 0; index < rows.length; index += 1) {
+      if (rows[index]?.seq !== index + 1) {
+        throw relationshipError(
+          'E_INTEGRITY_TAMPER',
+          `role audit.jsonl seq 不连续：第 ${index + 1} 行 seq=${String(rows[index]?.seq)}（期望 ${index + 1}）`,
+          { file: paths.audit },
+        );
+      }
+    }
+  }
+  return rows.length + 1;
 }
 
 function appendRoleAudit(paths, entry, options = {}) {

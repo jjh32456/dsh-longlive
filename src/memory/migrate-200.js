@@ -97,6 +97,7 @@ export const CODE = Object.freeze({
   applySourceMismatch: 'E_HG_MIGRATE_SOURCE_MISMATCH',
   verifyFail: 'E_HG_MIGRATE_VERIFY_FAIL',
   conflict: 'E_HG_MIGRATE_CONFLICT',
+  pathOutside: 'E_HG_MIGRATE_PATH_OUTSIDE',
   probeFailed: 'E_HG_MIGRATE_PROBE_FAILED',
 });
 
@@ -141,8 +142,24 @@ export function toRel(...parts) {
   return parts.filter((x) => x !== undefined && x !== null && x !== '').join('/').split(path.sep).join('/').replace(/\/+/g, '/');
 }
 
+/**
+ * F-W5-13：迁移里的 rel 一律必须是「根内相对路径」。旧实现直接 path.join(root, ...)，
+ * 于是 `../x`、绝对路径或 Windows 盘符相对路径都能把读写点带出 memoryRoot。
+ * 越界按 usage 错拒（fail-closed），不做任何「自动纠正」。
+ */
 export function fromRel(root, rel) {
-  return path.join(root, ...String(rel).split('/'));
+  const text = String(rel).split(path.sep).join('/');
+  const rootAbs = path.resolve(root);
+  if (text === '') return rootAbs;
+  const segments = text.split('/');
+  if (path.isAbsolute(text) || /^[A-Za-z]:/.test(text) || segments.includes('..')) {
+    fail(CODE.pathOutside, `迁移路径必须落在 memoryRoot 内（相对路径，不含 ..）: ${rel}`, EXIT.usage);
+  }
+  const abs = path.resolve(rootAbs, ...segments);
+  if (abs !== rootAbs && !abs.startsWith(rootAbs + path.sep)) {
+    fail(CODE.pathOutside, `迁移路径越出 memoryRoot: ${rel}`, EXIT.usage);
+  }
+  return abs;
 }
 
 function jsonBytes(obj) {
@@ -200,10 +217,14 @@ function walkFiles(root, relDir) {
       const childAbs = path.join(abs, name);
       let stat = null;
       try {
-        stat = fs.statSync(childAbs);
+        // F-W5-20: lstat, not stat — stat() follows symlinks, so a link inside
+        // the memory root could drag files from outside it into the plan/backup
+        // (and a directory symlink loop could spin forever). Links are skipped.
+        stat = fs.lstatSync(childAbs);
       } catch {
         continue;
       }
+      if (stat.isSymbolicLink()) continue;
       const childRel = sub === '' ? name : path.join(sub, name);
       if (stat.isDirectory()) stack.push(childRel);
       else if (stat.isFile()) out.push(toRel(relDir, childRel.split(path.sep).join('/')));
@@ -661,7 +682,30 @@ export function approveStage({ memoryRoot, stage, confirm, by, now = new Date(),
     }
     if (existing) {
       if (existing.planFingerprint === currentPlan.plan.fingerprint && existing.planSha256 === currentPlan.sha256) {
-        return { ok: true, status: 'ok', stage, alreadyApproved: true, ledger: ledger, ledgerSha256: ledgerWrap.sha256 };
+        // F-W5-14: a crash between the ledger write and the state write used to
+        // leave state.approvals permanently missing, because this early return
+        // never repaired it. The ledger is authoritative; reconcile state here.
+        const wanted = Object.fromEntries(ledger.approvals.map((item) => [item.stage, { at: item.at, by: item.by, confirm: item.confirm }]));
+        let stateRepaired = false;
+        if (JSON.stringify(state.approvals ?? null) !== JSON.stringify(wanted)) {
+          state.approvals = wanted;
+          pushHistory(state, now, 'approve:plan:reconcile', { planFingerprint: currentPlan.plan.fingerprint, source: 'ledger' });
+          try {
+            writeState(root, state, now);
+            stateRepaired = true;
+          } catch {
+            /* repair is best-effort: the ledger already proves the approval */
+          }
+        }
+        return {
+          ok: true,
+          status: 'ok',
+          stage,
+          alreadyApproved: true,
+          stateRepaired,
+          ledger: ledger,
+          ledgerSha256: ledgerWrap.sha256,
+        };
       }
       fail(CODE.approveOrder, '已存在不同版本的 plan approve，拒绝覆盖（先 --mode plan --write --force 重来）', EXIT.conflict);
     }
@@ -681,8 +725,13 @@ export function approveStage({ memoryRoot, stage, confirm, by, now = new Date(),
     );
     state.approvals = Object.fromEntries(ledger.approvals.map((item) => [item.stage, { at: item.at, by: item.by, confirm: item.confirm }]));
     pushHistory(state, now, 'approve:plan', { planFingerprint: currentPlan.plan.fingerprint, by: ledger.approvals.at(-1).by });
-    const written = writeLedger(root, ledger, now);
+    // F-W5-14: state first, ledger second. The ledger row is what `apply`
+    // trusts, so a crash after the ledger write used to leave an approval that
+    // state never recorded (and a re-run short-circuited without repairing it).
+    // Writing state first means a crash can only lose the ledger row, which
+    // apply refuses — the safe direction — and re-approve repairs both.
     writeState(root, state, now);
+    const written = writeLedger(root, ledger, now);
     return {
       ok: true,
       status: 'ok',
@@ -944,37 +993,68 @@ function applyChanges(root, plan, now) {
   const items = [];
   let moved = 0;
   let recovered = 0;
-  for (const change of plan.changes || []) {
-    const sourceAbs = fromRel(root, change.source);
-    if (!existsFile(sourceAbs)) {
-      fail(CODE.applySourceMismatch, `迁移源文件不存在：${change.source}`, EXIT.conflict, { source: change.source });
-    }
-    const sourceSha256 = sha256FileSync(sourceAbs);
-    if (sourceSha256 !== change.sourceSha256) {
-      fail(
-        CODE.applySourceMismatch,
-        `迁移源文件在 plan 之后发生变化（sha 不符）：${change.source}`,
-        EXIT.stale,
-        { source: change.source, expectedSha256: change.sourceSha256, actualSha256: sourceSha256 },
-      );
-    }
-    const destAbs = fromRel(root, change.dest);
-    if (change.action === 'skip-same') {
-      if (!existsFile(destAbs) || sha256FileSync(destAbs) !== change.sourceSha256) {
-        fail(CODE.applySourceMismatch, `skip-same 目标状态异常：${change.dest}`, EXIT.conflict, { dest: change.dest });
+  const movedBack = [];
+  try {
+    for (const change of plan.changes || []) {
+      const sourceAbs = fromRel(root, change.source);
+      if (!existsFile(sourceAbs)) {
+        fail(CODE.applySourceMismatch, `迁移源文件不存在：${change.source}`, EXIT.conflict, { source: change.source });
       }
-      recovered += 1;
-      items.push({ ...change, action: 'skip-same', movedAt: nowIso(now) });
-      continue;
+      const sourceSha256 = sha256FileSync(sourceAbs);
+      if (sourceSha256 !== change.sourceSha256) {
+        fail(
+          CODE.applySourceMismatch,
+          `迁移源文件在 plan 之后发生变化（sha 不符）：${change.source}`,
+          EXIT.stale,
+          { source: change.source, expectedSha256: change.sourceSha256, actualSha256: sourceSha256 },
+        );
+      }
+      const destAbs = fromRel(root, change.dest);
+      if (change.action === 'skip-same') {
+        if (!existsFile(destAbs) || sha256FileSync(destAbs) !== change.sourceSha256) {
+          fail(CODE.applySourceMismatch, `skip-same 目标状态异常：${change.dest}`, EXIT.conflict, { dest: change.dest });
+        }
+        recovered += 1;
+        items.push({ ...change, action: 'skip-same', movedAt: nowIso(now) });
+        continue;
+      }
+      const destExistedBefore = existsFile(destAbs);
+      fs.mkdirSync(path.dirname(destAbs), { recursive: true });
+      fs.renameSync(sourceAbs, destAbs);
+      movedBack.push({ sourceAbs, destAbs, destExistedBefore });
+      const destSha256 = sha256FileSync(destAbs);
+      if (destSha256 !== change.sourceSha256) {
+        fail(CODE.applySourceMismatch, `移动后目标 sha 不符：${change.dest}`, EXIT.conflict, { dest: change.dest });
+      }
+      moved += 1;
+      items.push({ ...change, action: 'move', destSha256, movedAt: nowIso(now) });
     }
-    fs.mkdirSync(path.dirname(destAbs), { recursive: true });
-    fs.renameSync(sourceAbs, destAbs);
-    const destSha256 = sha256FileSync(destAbs);
-    if (destSha256 !== change.sourceSha256) {
-      fail(CODE.applySourceMismatch, `移动后目标 sha 不符：${change.dest}`, EXIT.conflict, { dest: change.dest });
+  } catch (error) {
+    // 中途失败补偿：把本次已 rename 的文件逆序搬回 source，避免半迁移
+    // （原实现只抛错，state 仍停在 backup-ready，而 rollback 又只认 applied）。
+    const undoFailures = [];
+    for (const item of movedBack.reverse()) {
+      try {
+        if (item.destExistedBefore) {
+          undoFailures.push({ source: item.sourceAbs, reason: 'dest-existed-before' });
+          continue;
+        }
+        if (existsFile(item.destAbs) && !existsFile(item.sourceAbs)) {
+          fs.mkdirSync(path.dirname(item.sourceAbs), { recursive: true });
+          fs.renameSync(item.destAbs, item.sourceAbs);
+        }
+      } catch (undoError) {
+        undoFailures.push({ source: item.sourceAbs, reason: undoError?.message ?? String(undoError) });
+      }
     }
-    moved += 1;
-    items.push({ ...change, action: 'move', destSha256, movedAt: nowIso(now) });
+    if (undoFailures.length > 0) {
+      const wrapped = new Error(`${error?.message ?? error}（补偿失败 ${undoFailures.length} 项）`);
+      wrapped.code = error?.code;
+      wrapped.exitCode = error?.exitCode;
+      wrapped.undoFailures = undoFailures;
+      throw wrapped;
+    }
+    throw error;
   }
   // 只清理变空的旧目录（卡本身已移动，不删内容）。
   for (const relDir of ['topics/auto']) {
@@ -1084,6 +1164,7 @@ export function applyMigration({ memoryRoot, now = new Date() } = {}) {
   if (planEntry.planFingerprint !== fresh.plan.fingerprint || applyEntry.planFingerprint !== fresh.plan.fingerprint) {
     fail(CODE.planStale, 'approve 绑定的 plan 与当前 memoryRoot 不一致', EXIT.stale);
   }
+
   if (applyEntry.backupSha256 !== backup.sha256) {
     fail(CODE.backupMismatch, '第二次 approve 绑定的备份与当前 backup.json 不一致（备份被重新生成过，需重新 approve）', EXIT.backupMismatch);
   }
@@ -1206,6 +1287,31 @@ export function verifyManifest({ memoryRoot, manifestPath = null } = {}) {
     }
     verified += 1;
   }
+  // manifest 自身旁证：.sha256 必须存在且与当前字节一致。否则手删/手改 files[]
+  // 仍能逐条自洽（缺一条就少验一条），保护名单可被静默缩小（F-W5-11）。
+  // 只对**规范位置**的 manifest 生效（显式 `--manifest alt.json` 是调用方提供的
+  // 替代口径，没有同名 sidecar）；结构错误已由上面的 SHAPE/PATH_ESCAPE 覆盖，
+  // 不再叠加旁证错误，保留既有错误的可读顺序。
+  const structuralBad = bad.some((item) => /MANIFEST_(SHAPE|PATH_ESCAPE)$/.test(String(item.reason)));
+  const canonicalManifestAbs = path.resolve(fromRel(root, toRel(OUTPUT_DIR_REL, REL.manifest)));
+  if (!structuralBad && path.resolve(manifestAbs) === canonicalManifestAbs) {
+    const sidecarAbs = `${manifestAbs}.sha256`;
+    if (!existsFile(sidecarAbs)) {
+      bad.push({ rel: REL.manifestHash, reason: 'E_MIGRATE200_MANIFEST_SIDECAR_MISSING' });
+    } else {
+      // sidecar 正本是 JSON（{schema,rel,sha256,bytes,writtenAt}）；兼容裸 `<sha>  <file>` 两列格式。
+      const sidecarText = fs.readFileSync(sidecarAbs, 'utf8').trim();
+      let recorded = '';
+      try {
+        recorded = String(JSON.parse(sidecarText)?.sha256 ?? '').toLowerCase();
+      } catch {
+        recorded = sidecarText.split(/\s+/)[0]?.toLowerCase() ?? '';
+      }
+      if (recorded !== sha256Hex(bytes)) {
+        bad.push({ rel: REL.manifestHash, reason: 'E_MIGRATE200_MANIFEST_SIDECAR' });
+      }
+    }
+  }
   const ok = bad.length === 0 && verified === files.length;
   return {
     ok,
@@ -1268,12 +1374,34 @@ export function rollbackMigration({ memoryRoot, now = new Date() } = {}) {
 
   const backupByRel = new Map((backup.obj.files || []).map((entry) => [entry.rel, entry]));
   const actions = [];
+  // F-W5-12(c)：半回滚也要留下可核对的现场。每完成一条逆操作立即重写进度文件；
+  // 中断后 status 停在 in-progress，配合 actions 可看清「已回滚哪几条、卡在第几条」，
+  // 不再出现「前 2 条已回滚、manifest 未更新、无 partial 记录」。
+  const progressRel = toRel(OUTPUT_DIR_REL, `rollback-progress-${stampOf(now)}.json`);
+  const progressAbs = fromRel(root, progressRel);
+  const progress = {
+    schema: 'migrate-200-rollback-progress/v1',
+    startedAt: nowIso(now),
+    status: 'in-progress',
+    appliedManifestSha256: manifestWrap.sha256,
+    actions: [],
+    counts: { total: 0 },
+  };
+  const writeProgress = () => writeAtomic(progressAbs, jsonBytes(progress));
+  const recordAction = (action) => {
+    actions.push(action);
+    progress.actions.push(action);
+    progress.counts.total = progress.actions.length;
+    writeProgress();
+    return action;
+  };
+  writeProgress();
   // 1) 撤销数据移动：dest 回到 source；仅当 dest 内容仍是本次迁移写入的 sha。
   for (const change of manifest.changes || []) {
     const destAbs = fromRel(root, change.dest);
     const sourceAbs = fromRel(root, change.source);
     if (change.action === 'skip-same') {
-      actions.push({ rel: change.source, action: 'skip-same' });
+      recordAction({ rel: change.source, action: 'skip-same' });
       continue;
     }
     if (existsFile(destAbs)) {
@@ -1286,13 +1414,13 @@ export function rollbackMigration({ memoryRoot, now = new Date() } = {}) {
       }
       fs.mkdirSync(path.dirname(sourceAbs), { recursive: true });
       fs.renameSync(destAbs, sourceAbs);
-      actions.push({ rel: change.source, action: 'moved-back' });
+      recordAction({ rel: change.source, action: 'moved-back' });
     } else if (existsFile(sourceAbs)) {
-      actions.push({ rel: change.source, action: 'already-back' });
+      recordAction({ rel: change.source, action: 'already-back' });
     } else {
       const backupEntry = backupByRel.get(change.source);
       if (!backupEntry) fail(CODE.backupMissing, `回滚缺少源备份：${change.source}`, EXIT.backupMismatch);
-      actions.push({ rel: change.source, ...restoreBackupFile(root, backupEntry) });
+      recordAction({ rel: change.source, ...restoreBackupFile(root, backupEntry) });
     }
   }
   // 2) 撤销本次迁移写出的 receipt/marker 及其旁证：
@@ -1301,31 +1429,49 @@ export function rollbackMigration({ memoryRoot, now = new Date() } = {}) {
     const targetAbs = fromRel(root, rel);
     const backupEntry = backupByRel.get(rel);
     if (backupEntry) {
+      // F-W5-12(b)：备份条目缺 sha 时没有可比对的真值，fail-closed，绝不按「是 ours」处理。
+      if (typeof backupEntry.sha256 !== 'string' || backupEntry.sha256 === '') {
+        fail(CODE.backupMismatch, `回滚备份条目缺 sha：${rel}`, EXIT.backupMismatch, { rel });
+      }
       if (!existsFile(targetAbs)) {
-        actions.push({ rel, ...restoreBackupFile(root, backupEntry) });
+        recordAction({ rel, ...restoreBackupFile(root, backupEntry) });
         return;
       }
       const currentSha = sha256FileSync(targetAbs);
       if (currentSha === backupEntry.sha256) {
-        actions.push({ rel, action: 'already-restored' });
+        recordAction({ rel, action: 'already-restored' });
         return;
       }
-      const markerObj = rel.endsWith('.sha256') ? null : readJson(targetAbs);
-      const ours = rel.endsWith('.sha256') || (markerObj && String(markerObj.receiptPath || '').includes('migrate-200'));
+      // F-W5-12(b)：所有权判定从「字符串里出现 migrate-200」收紧为结构判定——
+      // marker 必须是 a1-legacy-marker/v1 且 receiptPath 指向本次 receipt；
+      // receipt 必须是 a1-legacy-migration/v1 且文件名是本工具的产物；
+      // sidecar 必须自带 rel 且与自身文件名严格对应。判不出来一律 conflict。
+      let ours = false;
+      if (rel.endsWith('.sha256')) {
+        const sidecarObj = readJson(targetAbs);
+        const pairedRel = rel.slice(0, -'.sha256'.length);
+        ours = Boolean(sidecarObj && typeof sidecarObj.rel === 'string' && sidecarObj.rel === pairedRel);
+      } else {
+        const markerObj = readJson(targetAbs);
+        const schema = String(markerObj?.schema ?? '');
+        const receiptPath = String(markerObj?.receiptPath ?? '');
+        ours = (schema === 'a1-legacy-marker/v1' && /a1-legacy-migrate-200-[^/\\]+\.json$/u.test(receiptPath))
+          || (schema === 'a1-legacy-migration/v1' && /(^|\/)a1-legacy-migrate-200-[^/\\]+\.json$/u.test(rel));
+      }
       if (!ours) fail(CODE.conflict, `回滚拒绝覆盖：${rel}（不是本次 migrate-200 写入）`, EXIT.conflict, { rel });
       fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
       fs.copyFileSync(fromRel(root, backupEntry.backupRel), targetAbs);
       if (sha256FileSync(targetAbs) !== backupEntry.sha256) {
         fail(CODE.backupMismatch, `回滚恢复失败：${rel}`, EXIT.backupMismatch, { rel });
       }
-      actions.push({ rel, action: 'restored' });
+      recordAction({ rel, action: 'restored' });
       return;
     }
     if (!existsFile(targetAbs)) return;
     const manifestEntry = (manifest.files || []).find((item) => item.rel === rel);
     if (manifestEntry && manifestEntry.sha256 === sha256FileSync(targetAbs)) {
       fs.unlinkSync(targetAbs);
-      actions.push({ rel, action: 'removed' });
+      recordAction({ rel, action: 'removed' });
     }
   };
   for (const receipt of manifest.receipts || []) {
@@ -1335,11 +1481,21 @@ export function rollbackMigration({ memoryRoot, now = new Date() } = {}) {
   }
   // 3) 归档 applied manifest（rollback 后 manifest.json 不应继续存在，避免 L4 复算已回滚的产物）。
   const archivedRel = toRel(OUTPUT_DIR_REL, `manifest.applied-${stampOf(now)}.json`);
-  fs.renameSync(fromRel(root, toRel(OUTPUT_DIR_REL, REL.manifest)), fromRel(root, archivedRel));
-  for (const suffix of ['', '.sha256']) {
-    const sidecarAbs = fromRel(root, toRel(OUTPUT_DIR_REL, REL.manifest) + suffix);
-    if (successiveExists(sidecarAbs)) fs.renameSync(sidecarAbs, fromRel(root, archivedRel + suffix));
-  }
+  const archivedAbs = fromRel(root, archivedRel);
+  fs.renameSync(fromRel(root, toRel(OUTPUT_DIR_REL, REL.manifest)), archivedAbs);
+  // F-W5-12(a)：旁证必须与被归档的文件同源。旧 sidecar 的 rel 仍写着 manifest.json，
+  // 直接改名会让 L4 复算拿着「另一个文件的名字」去验归档件，所以删掉旧旁证，
+  // 按归档件现算一份新的 {schema, rel: archivedRel, sha256, bytes, writtenAt}。
+  const staleSidecarAbs = fromRel(root, toRel(OUTPUT_DIR_REL, REL.manifest) + '.sha256');
+  if (successiveExists(staleSidecarAbs)) fs.unlinkSync(staleSidecarAbs);
+  const archivedStat = fs.statSync(archivedAbs);
+  writeAtomic(fromRel(root, `${archivedRel}.sha256`), jsonBytes({
+    schema: SCHEMA.hash,
+    rel: archivedRel,
+    sha256: sha256FileSync(archivedAbs),
+    bytes: archivedStat.size,
+    writtenAt: nowIso(now),
+  }));
   // 4) 撤销 apply 阶段 approve（保留 plan approve；回滚后备份 sha 会变，必须重新二次 approve）。
   const ledgerWrap = readApproveLedger(root);
   const ledger = ledgerWrap?.obj ?? null;
@@ -1355,6 +1511,7 @@ export function rollbackMigration({ memoryRoot, now = new Date() } = {}) {
     planFingerprint: manifest.planFingerprint,
     appliedManifestSha256: manifestWrap.sha256,
     archivedManifest: archivedRel,
+    progressRel,
     actions,
     counts: { movedBack: actions.filter((item) => item.action === 'moved-back' || item.action === 'restored').length, total: actions.length },
   };
@@ -1364,6 +1521,10 @@ export function rollbackMigration({ memoryRoot, now = new Date() } = {}) {
   state.counts = null;
   pushHistory(state, now, 'rollback', { archivedManifest: archivedRel, counts: rollback.counts });
   writeState(root, state, now);
+  progress.status = 'completed';
+  progress.finishedAt = nowIso(now);
+  progress.rollbackSha256 = written.sha256;
+  writeProgress();
   return {
     ok: true,
     status: 'ok',
@@ -1381,8 +1542,12 @@ function successiveExists(file) {
 }
 
 // ---------------------------------------------------------------- probe（维护槽只读探测；不迁移）
+//
+// Default is a dry run: a probe must not mutate the memory root just because a
+// maintenance slot called it. Callers that want pending.json persisted pass
+// `write: true` explicitly (the CLI plan --write path does).
 
-export function probePending({ memoryRoot, now = new Date(), write = true } = {}) {
+export function probePending({ memoryRoot, now = new Date(), write = false } = {}) {
   const root = path.resolve(String(memoryRoot ?? ''));
   if (!isDir(root)) return { ok: false, code: CODE.rootMissing, message: `memoryRoot 不存在：${root}` };
   let plan = null;
@@ -1553,7 +1718,19 @@ export async function main(argv = process.argv.slice(2), { env = process.env, st
       // --mode plan --write
       const p = pathsOf(root);
       const stateWrap = readState(root);
-      if (stateWrap?.obj && (stateWrap.obj.status === 'backup-ready' || stateWrap.obj.status === 'applied')) {
+      // F-W5-18: an applied migration is history, not a draft. --force may
+      // overwrite a backup-ready plan (that stage is still pre-cut), but an
+      // applied plan must go through --mode rollback/verify instead of being
+      // silently replaced by a fresh planned state.
+      if (stateWrap?.obj?.status === 'applied') {
+        fail(
+          CODE.conflict,
+          '当前 state.status=applied：迁移已执行，禁止重写 plan（--force 也不行）；请用 --mode rollback 或 --mode verify',
+          EXIT.conflict,
+          { status: stateWrap.obj.status },
+        );
+      }
+      if (stateWrap?.obj && stateWrap.obj.status === 'backup-ready') {
         if (!cli.force) {
           fail(
             CODE.conflict,

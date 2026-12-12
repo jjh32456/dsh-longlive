@@ -78,18 +78,9 @@ if (containment(query, last) < 0.25) return { recall: true, why: 'topic-switch' 
 return { recall: false, why: 'quiet' };
 ```
 
-1.8.8 在它**之前**插了一段强制触发（`src/recall/index.js` 的 pre-step，`autoRecall.forceOnUserMessage`，
-默认 `true`）：
-
-```js
-const forceCandidate = cfg.forceOnUserMessage
-  && lastUserText !== ''                        // 本轮最后一条真实 user 消息（isRealUserMessage）
-  && !isPureAcknowledgement(lastUserText)       // 纯应答（≤6 字符且无任务动词）不强制
-  && st.forcedTurn !== turn;                    // 同一轮最多一次
-const gate = forceCandidate
-  ? { recall: true, why: 'forced', everyNTurns: cfg.everyNTurns }
-  : decideTrigger({ ... });
-```
+2.4.1 起没有独立的强制触发段：`decideTrigger` 内部先判 step / turn1 / compaction /
+everyNTurns / same-as-last，再调 `shouldRecall(text)`；`forceOnUserMessage` 废弃并忽略。
+上面那段 `forceCandidate` 是 1.8.8–2.4.0 的历史形状，不再是当前代码。
 
 强制路径的召回顺序（只加不改，chooseRecall / renderInjection 对外契约不变）：
 

@@ -219,7 +219,8 @@ function readText(file) {
 /**
  * Write `.md` + `.meta.json` with tmp→rename→read-back verification.
  * Returns `{ok:true, slug, mdRel, metaRel, mdSha256, metaSha256}` or a coded
- * failure. Never deletes anything; a failed write leaves no final files.
+ * failure. Any failure after the final names exist removes the files this call
+ * created, so a failed write leaves no final files.
  */
 export function writeCandidate({ memoryRoot, candidate, sidecar, now = new Date() }) {
   const paths = autoProcedurePaths(memoryRoot);
@@ -242,24 +243,55 @@ export function writeCandidate({ memoryRoot, candidate, sidecar, now = new Date(
     sections: candidate.sections,
   });
   const metaText = `${JSON.stringify(sidecar, null, 2)}\n`;
+  // Once either final rename has happened, a later failure must remove the
+  // final names too: the tmp files are gone and nothing else would ever clean
+  // them, leaving a half-published candidate in staging.
+  let published = false;
+  let mdTmp = null;
+  let metaTmp = null;
+  const discardPublished = () => {
+    if (!published) return;
+    for (const file of [mdFile, metaFile]) {
+      try { fs.unlinkSync(file); } catch { /* already absent */ }
+    }
+    published = false;
+  };
+  const discardTmp = () => {
+    for (const tmp of [mdTmp, metaTmp]) {
+      if (tmp === null) continue;
+      try { fs.unlinkSync(tmp); } catch { /* renamed or absent */ }
+    }
+  };
   try {
     fs.mkdirSync(paths.staging, { recursive: true });
-    const mdTmp = writeTmp(mdFile, mdText);
-    const metaTmp = writeTmp(metaFile, metaText);
+    mdTmp = writeTmp(mdFile, mdText);
+    metaTmp = writeTmp(metaFile, metaText);
     // Prove the tmp files before either final name exists.
-    if (readText(mdTmp) !== mdText) return { ok: false, code: 'E_AP_WRITE_VERIFY', detail: 'md tmp read-back mismatch' };
-    if (readText(metaTmp) !== metaText) return { ok: false, code: 'E_AP_WRITE_VERIFY', detail: 'meta tmp read-back mismatch' };
+    if (readText(mdTmp) !== mdText) {
+      discardTmp();
+      return { ok: false, code: 'E_AP_WRITE_VERIFY', detail: 'md tmp read-back mismatch' };
+    }
+    if (readText(metaTmp) !== metaText) {
+      discardTmp();
+      return { ok: false, code: 'E_AP_WRITE_VERIFY', detail: 'meta tmp read-back mismatch' };
+    }
     fs.renameSync(metaTmp, metaFile);
+    published = true;
     fs.renameSync(mdTmp, mdFile);
     // Final read-back: candidate + sidecar must parse and agree.
     const readBack = readText(mdFile);
     const metaBack = readText(metaFile);
-    if (readBack !== mdText || metaBack !== metaText) return { ok: false, code: 'E_AP_WRITE_VERIFY', detail: 'final read-back mismatch' };
+    if (readBack !== mdText || metaBack !== metaText) {
+      discardPublished();
+      return { ok: false, code: 'E_AP_WRITE_VERIFY', detail: 'final read-back mismatch' };
+    }
     const parsed = JSON.parse(metaBack);
     if (parsed?.schema !== CANDIDATE_SCHEMA || parsed?.slug !== slug || !Array.isArray(parsed?.evidence)) {
+      discardPublished();
       return { ok: false, code: 'E_AP_WRITE_VERIFY', detail: 'sidecar schema mismatch' };
     }
     if (!readBack.includes(`## ${CANDIDATE_SECTIONS.when}`) || !readBack.includes(`## ${CANDIDATE_SECTIONS.steps}`)) {
+      discardPublished();
       return { ok: false, code: 'E_AP_WRITE_VERIFY', detail: 'candidate body format mismatch' };
     }
     return {
@@ -273,6 +305,8 @@ export function writeCandidate({ memoryRoot, candidate, sidecar, now = new Date(
       metaSha256: sha256Hex(metaText),
     };
   } catch (error) {
+    discardTmp();
+    discardPublished();
     return { ok: false, code: 'E_AP_WRITE_IO', detail: String(error?.message ?? error) };
   }
 }

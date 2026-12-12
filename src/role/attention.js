@@ -238,6 +238,15 @@ export function createAttentionQueue({ memoryRoot, now = () => new Date(), confi
     if (!Number.isFinite(atMs)) throw new RoleError(ROLE_CODES.PARAMS, 'attention.at 不是可解析的时间');
     ensureRoleDir(root);
     const existing = readRows();
+    // 2026-12-12（B-P1-09 / F-role-answer-01）：写入前必须先做完整性校验。
+    // appendJsonl 会在追加后对整文件重算 HMAC（重新盖章），若在已篡改的文件上继续写，
+    // 篡改行就会被「洗白」。这里 fail-closed：tampered 时拒写、不重盖，由调用方处理。
+    if (existing.tampered === true) {
+      throw new RoleError(
+        existing.code ?? ROLE_CODES.TAMPER,
+        'attention 队列完整性校验失败（E_INTEGRITY_TAMPER），拒绝在篡改文件上写入以免重新盖章',
+      );
+    }
     const row = {
       id: newAttentionId(atMs),
       priority: resolvedPriority,

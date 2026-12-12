@@ -52,6 +52,11 @@ export const FASTPATH_REASONS = Object.freeze({
 
 const HARD_CAP_PER_TERM = 5;
 const HARD_CAP_PER_TURN = 5;
+// W4G-P2-9：单字高频虚词（「的」「了」「是」）一旦进 links 表，一次匹配就能占满
+// maxCardsPerTurn 的注入位，且 fastpath 直连绕过 chooseRecall 的长度门槛。读侧按
+// 码点长度设下限：至少 2 个码点才建桶、才参与匹配（1 码点的 CJK / 单字母一律不要）。
+// 依据：FINDINGS-v2 W4G-P2-9 建议「term 至少 1 个 CJK 字且长度 ≥2」；长度 ≥2 已含该约束。
+export const MIN_TERM_CHARS = 2;
 // CJK（含假名/谚文/扩展 A/兼容区）→ 子串；其余 → 词边界。
 const CJK_RE = /[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/u;
 
@@ -157,7 +162,12 @@ export function buildTermTable(edges, options = {}) {
     const term = typeof edge?.term === 'string' ? edge.term.trim() : '';
     const cardPath = typeof edge?.cardPath === 'string' ? edge.cardPath.trim() : '';
     const weight = Number(edge?.weight);
-    if (term === '' || cardPath === '' || !Number.isFinite(weight) || weight < minWeight) {
+    // W4G-P2-9：短 term（单字虚词 / 单字母）不建桶，污染表直接挡在读侧。
+    if (term === '' || codePointLength(term) < MIN_TERM_CHARS) {
+      skipped += 1;
+      continue;
+    }
+    if (cardPath === '' || !Number.isFinite(weight) || weight < minWeight) {
       skipped += 1;
       continue;
     }
@@ -205,6 +215,7 @@ export function buildTermTable(edges, options = {}) {
     edgeCount,
     skipped,
     minWeight,
+    minTermChars: MIN_TERM_CHARS,
   };
 }
 
@@ -265,6 +276,8 @@ export function matchText(text, table, options = {}) {
   const lower = source.toLowerCase();
   const matched = [];
   for (const bucket of table.terms) {
+    // 防御：外部手工拼的 table 也可能带短 term，匹配侧同口径再挡一次（W4G-P2-9）。
+    if (codePointLength(bucket?.term) < MIN_TERM_CHARS) continue;
     let hit = false;
     if (bucket.kind === 'cjk') hit = lower.includes(bucket.needleLower);
     else hit = bucket.regex.test(source);

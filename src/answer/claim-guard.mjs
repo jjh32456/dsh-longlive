@@ -19,6 +19,8 @@ import {
   isAbstention,
 } from './guard.js';
 import { appendGateLog } from '../recall/gate-log.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
 
 export const BATCH = 'D';
 export const SKELETON = Object.freeze({ version: '2.0.0', failClosed: true, implemented: true });
@@ -48,6 +50,28 @@ function clip(text, max) {
 function isHardFlag(flag) {
   if (!flag || typeof flag.code !== 'string') return false;
   return flag.severity === 'fabrication' || SOURCE_GATE_HARD_CODES.includes(flag.code);
+}
+
+/**
+ * F-role-answer-03: cardExists 的默认实现必须是「真的去查卡」。
+ * 旧默认 () => true 让 FAKE_CARD_REF 永不触发；这里按 memoryRoot 做路径包含 + 存在检查，
+ * 没有 memoryRoot 时才退化为「无法验证」（保持旧语义，调用方应显式传检查函数）。
+ */
+function defaultCardExists(memoryRoot) {
+  if (typeof memoryRoot !== 'string' || memoryRoot.trim() === '') return null;
+  const root = path.resolve(memoryRoot);
+  const prefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+  return (ref) => {
+    const rel = String(ref ?? '').trim();
+    if (rel === '') return false;
+    const abs = path.resolve(root, rel);
+    if (abs !== root && !abs.startsWith(prefix)) return false;
+    try {
+      return fs.statSync(abs).isFile();
+    } catch {
+      return false;
+    }
+  };
 }
 
 function buildInjectText(flags) {
@@ -80,11 +104,18 @@ export function scanClaimGuard(input = {}) {
     };
   }
   let audit;
+  // F-role-answer-03: question / cardExists 缺省值不许让判定变成恒真。
+  //   - question 缺省 ''：旧实现回退 text，数字语料 = assistant 文本自身，UNGROUNDED_NUMBER 永不触发；
+  //   - cardExists 缺省：有 memoryRoot 就按卡文件查，没有才退化为「无法验证」。
+  const fallbackCardExists = defaultCardExists(input.memoryRoot);
+  const cardExists = typeof input.cardExists === 'function'
+    ? input.cardExists
+    : (fallbackCardExists ?? (() => true));
   try {
     audit = auditTurn({
       text,
       turn: Number.isInteger(Number(input.turn)) ? Number(input.turn) : 0,
-      question: String(input.question ?? text),
+      question: String(input.question ?? ''),
       historyQuestion: input.historyQuestion === true || HISTORY_CLAIM_RE.test(text),
       zeroHit: input.zeroHit === true,
       evidenceTurns: Array.isArray(input.evidenceTurns) ? input.evidenceTurns : [],
@@ -93,7 +124,7 @@ export function scanClaimGuard(input = {}) {
       sessionToolNames: Array.isArray(input.sessionToolNames) ? input.sessionToolNames : [],
       sessionTurns: Array.isArray(input.sessionTurns) ? input.sessionTurns : [],
       knownTools: Array.isArray(input.knownTools) ? input.knownTools : [],
-      cardExists: typeof input.cardExists === 'function' ? input.cardExists : () => true,
+      cardExists,
       contextText: String(input.contextText ?? ''),
       contextTruncated: input.contextTruncated === true,
       canAbstain: input.canAbstain === true,
@@ -117,7 +148,10 @@ export function scanClaimGuard(input = {}) {
   const flags = Array.isArray(audit.flags) ? audit.flags : [];
   const hardCodes = [...new Set(flags.filter(isHardFlag).map((flag) => flag.code))];
   const requiresSource = hardCodes.length > 0;
-  const zeroHit = audit.zeroHit === true;
+  // F-role-answer-04：auditTurn 只返回 {verdict, flags, checks}；historyQuestion /
+  // zeroHit / answerMode 都在 audit.checks 下，读顶层恒 undefined（静默恒 false/null）。
+  const checks = audit.checks ?? {};
+  const zeroHit = (checks.zeroHit ?? audit.zeroHit) === true;
   return {
     ok: true,
     requiresSource,
@@ -126,12 +160,12 @@ export function scanClaimGuard(input = {}) {
     injectText: requiresSource ? buildInjectText(flags) : '',
     verdict: typeof audit.verdict === 'string' ? audit.verdict : null,
     evidence: {
-      mode: audit.answerMode ?? null,
+      mode: checks.answerMode ?? audit.answerMode ?? null,
       zeroHit,
       abstained: isAbstention(text),
-      historyQuestion: audit.historyQuestion === true,
-      turnRefs: audit.checks?.turnRefs ?? [],
-      cardRefs: audit.checks?.cardRefs ?? [],
+      historyQuestion: (checks.historyQuestion ?? audit.historyQuestion) === true,
+      turnRefs: checks.turnRefs ?? [],
+      cardRefs: checks.cardRefs ?? [],
     },
   };
 }
@@ -182,6 +216,7 @@ export function applyClaimGuard(context = {}) {
   }
   try {
     const scan = scanClaimGuard({
+      memoryRoot,
       text,
       turn: context.turn,
       question: context.question,

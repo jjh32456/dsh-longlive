@@ -9,7 +9,7 @@
 // Layout (DESIGN.md §4.2):
 //   .longlive/filter/decisions-YYYY-MM-DD.jsonl  one panel-ready row per unit
 //   .longlive/filter/queue/YYYY-MM-DD.json       units that need a human
-//   .longlive/filter/runs/YYYY-MM-DDTHHMM.json   full run result (maf-1)
+//   .longlive/filter/runs/YYYY-MM-DDTHHMMSS.json  full run result (maf-1；秒级防同分钟覆盖)
 //   .longlive/filter/state.json                  unitId -> decision + policy
 //
 // The panel reads decisions-*.jsonl; the other three are the audit trail.
@@ -58,7 +58,7 @@ export function localDate(date = new Date()) {
 }
 
 function localClock(date = new Date()) {
-  return `${pad2(date.getHours())}${pad2(date.getMinutes())}`;
+  return `${pad2(date.getHours())}${pad2(date.getMinutes())}${pad2(date.getSeconds())}`;
 }
 
 function sha256(text) {
@@ -116,11 +116,22 @@ function cardSummary(text) {
  * The card catalog R6 compares against: topics/ and procedures/ in stable
  * path order. Ordering is part of the determinism contract (P6).
  */
-export function buildExistingCards(memoryRoot) {
+export function buildExistingCards(memoryRoot, failed = null) {
   const cards = [];
   for (const room of ['topics', 'procedures']) {
     for (const file of listMarkdown(join(memoryRoot, room))) {
-      const summary = cardSummary(readFileSync(file, 'utf8'));
+      // F-MEM-10：单张卡读失败（EBUSY/EPERM/EACCES）只记 failed，不许让整轮
+      // filter 冒泡失败——否则一个被占用的卡文件会永久停掉记忆整理。
+      let text;
+      try {
+        text = readFileSync(file, 'utf8');
+      } catch (error) {
+        if (Array.isArray(failed)) {
+          failed.push({ cardId: toPosix(relative(memoryRoot, file)), code: error?.code ?? 'E_CARD_READ', message: String(error?.message ?? error).slice(0, 200) });
+        }
+        continue;
+      }
+      const summary = cardSummary(text);
       if (!summary) continue;
       cards.push({ cardId: toPosix(relative(memoryRoot, file)), summary });
     }
@@ -291,7 +302,7 @@ function dedupOf(result) {
   const nearest = result?.dedupe && typeof result.dedupe.nearestCardId === 'string'
     ? result.dedupe.nearestCardId
     : null;
-  return { nearestUnitId: nearest, delta };
+  return { nearestCardId: nearest, delta };
 }
 
 function panelDecision(unit, result, generatedAt, human) {
@@ -414,7 +425,8 @@ export function runFilter(options = {}) {
     mkdirSync(join(filterDir, 'runs'), { recursive: true });
 
     const units = collectUnits(memoryRoot);
-    const existingCards = buildExistingCards(memoryRoot);
+    const failedCards = [];
+    const existingCards = buildExistingCards(memoryRoot, failedCards);
     const state = readJson(out.state, {}) || {};
     const stateUnits = state && typeof state.units === 'object' && state.units ? state.units : {};
     const already = options.force ? new Set() : decisionIdsIn(out.decisions);
@@ -470,7 +482,7 @@ export function runFilter(options = {}) {
           .filter((dim) => dim.score !== 0)
           .map((dim) => ({ ruleId: dim.id, polarity: dim.score > 0 ? '+' : '-', weight: dim.score, quote: dim.why })),
         dedupe: {
-          nearest: row.dedup.nearestUnitId,
+          nearest: row.dedup.nearestCardId,
           similarity: result?.dedupe?.similarity ?? null,
           verdict: result?.dedupe?.verdict ?? 'skipped',
           newInfo: result?.dedupe?.newInfo ?? [],
@@ -528,6 +540,7 @@ export function runFilter(options = {}) {
       counts,
       dir: filterDir,
       files: out,
+      failedCards,
       latencyMs: Date.now() - startedAt,
     };
   } catch (error) {

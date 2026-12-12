@@ -145,6 +145,12 @@ export function parseCard(raw, relPath) {
     ...(typeof data.trustScore === 'number' ? { trustScore: data.trustScore } : {}),
     ...(typeof data.verify_count === 'number' ? { verifyCount: data.verify_count } : {}),
     ...(typeof data.last_used === 'string' ? { lastUsed: data.last_used } : {}),
+    // 2.3.2「越用越快」：卡的累计命中次数。命中越多，权重越大、回忆越快。
+    // 缺失或非法一律按 0，绝不让坏字段把打分打崩。
+    ...(Number.isFinite(Number(data.use_count)) && Number(data.use_count) >= 0
+      ? { useCount: Math.floor(Number(data.use_count)) } : {}),
+    ...(Number.isFinite(Number(data.useCount)) && Number(data.useCount) >= 0
+      ? { useCount: Math.floor(Number(data.useCount)) } : {}),
     localOnly,
     hasFrontmatter,
     warnings,

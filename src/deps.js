@@ -140,7 +140,10 @@ export function formatMissingDepsWarning(missing) {
  *   3. if longlive is enabled nowhere, every profile, accepting the peer if any
  *      profile has it.
  *
- * @returns {{ok: boolean, profile: string|null, missing: string[], present: string[]}}
+ * @returns {{ok: boolean, profile: string|null, missing: string[], present: string[],
+ *   degraded?: boolean, unreadable?: {name: string, code: string}[]}}
+ *   `degraded`/`unreadable` 只在「有 profile 目录」时出现：true 表示 manifest 全部读不出，
+ *   依赖可用性实际未被检查（F-w4r-18）。无 profile 目录时保持原四键形状。
  */
 export function checkOptionalDeps(options = {}) {
   const env = options.env ?? process.env;
@@ -153,8 +156,23 @@ export function checkOptionalDeps(options = {}) {
   const readable = rows.filter((row) => row.manifest && !row.error);
 
   // No profile directory at all: nothing to check, and startup must stay quiet.
-  if (readable.length === 0) {
+  // F-w4r-18：但「有 profile 却全都读不出来」不是「没有 profile」——以前两者都走
+  // 这条 return，manifest 全坏时会静默报 ok:true，依赖可用性完全没被检查。
+  if (rows.length === 0) {
+    // 形状保持 2.4.6 原样：无 profile 目录既不是降级也不需要新增键（deps.test.mjs DEP1 钉了这个形状）。
     return { ok: true, profile: null, missing: [], present: [] };
+  }
+  if (readable.length === 0) {
+    const unreadable = rows.map((row) => ({ name: row.name, code: row.error?.code ?? 'E_MANIFEST_UNREADABLE' }));
+    return {
+      ok: true,
+      profile: null,
+      missing: [],
+      present: [],
+      degraded: true,
+      unreadable,
+      reason: 'no-readable-profile-manifest',
+    };
   }
 
   const requested = options.profile ?? env?.DSH_PROFILE;
@@ -177,6 +195,34 @@ export function checkOptionalDeps(options = {}) {
     profile = scoped.length === 1 ? scoped[0].name : scoped.map((row) => row.name).join(',');
   }
 
+  // F-w4r-17: a scope that matched no readable profile means the availability
+  // was never checked. Reporting every peer as `missing` invents a fact (and
+  // makes `--profile typo` look like "the optional plugin is not installed").
+  // Fail closed with an empty result and an explicit reason instead.
+  if (scoped.length === 0 && requireAll) {
+    const known = rows.find((row) => row.name === profile);
+    if (!known) {
+      return {
+        ok: false,
+        profile,
+        missing: [],
+        present: [],
+        degraded: true,
+        unreadable: [],
+        reason: 'profile-not-found',
+      };
+    }
+    return {
+      ok: true,
+      profile,
+      missing: [],
+      present: [],
+      degraded: true,
+      unreadable: [{ name: profile, code: known.error?.code ?? 'E_MANIFEST_UNREADABLE' }],
+      reason: 'profile-manifest-unreadable',
+    };
+  }
+
   const present = [];
   const missing = [];
   for (const dependency of dependencies) {
@@ -185,5 +231,5 @@ export function checkOptionalDeps(options = {}) {
     (ok ? present : missing).push(dependency);
   }
 
-  return { ok: missing.length === 0, profile: profile || null, missing, present };
+  return { ok: missing.length === 0, profile: profile || null, missing, present, degraded: false, unreadable: [] };
 }

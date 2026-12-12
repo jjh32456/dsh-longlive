@@ -250,7 +250,13 @@ function judgeInnerExpr(inner) {
   for (const name of methods) {
     if (!SCRIPTBLOCK_SAFE_METHODS.has(name)) return nonRead('method-call:' + name);
   }
+  // 2.4.7 B1（F-W7A-CL5）：成员名存变量（$_.$m() / $obj.($name)）没有字面成员名可查白名单，
+  // 无法证明只读 → 保守判非读（fail-closed），不再把动态成员调用当 read。
+  if (/(?:\.|::)\s*[$({]/.test(String(inner))) return nonRead('dynamic-member-call');
   if (DANGER_IN_EXPR.test(inner)) return nonRead('inner-write-cmd');
+  // 2.4.7 B1（W4G-P1-2）：脚本块里的点源（. $_ / . $env:TEMP\x.ps1）会对变量指向的脚本
+  // 求值执行；管道写法 `gci *.ps1 | % { . $_ }` 曾被当成只读放行。
+  if (/(?:^|[\s;|(){}])\.\s*\$/.test(inner)) return nonRead('dot-source-in-scriptblock');
   // 裸 & 是 PowerShell 调用运算符（如 `& $env:ComSpec /c copy a b`），scriptblock 内一律判写
   if (/(^|[^&])&([^&]|$)/.test(inner)) return nonRead('call-operator-in-scriptblock');
   return read();
@@ -272,6 +278,70 @@ function judgeRg(tokens) {
     if (RG_BANNED.has(v) || v.startsWith('--pre')) return nonRead('rg-exec-flag:' + v);
   }
   return read();
+}
+
+// 2.4.7 B2（W4G-P2-2）：SH_READ 里的命令有部分参数会落盘/执行外部程序/改系统状态，
+// 只按命令名判只读会 fail-open。按命令做参数级判定，只覆盖已证实的写形态。
+const UNIQ_VALUE_OPTS = new Set(['-f', '--skip-fields', '-s', '--skip-chars', '-w', '--check-chars']);
+
+function judgeReadArgWrites(base, cmdTokens) {
+  const args = cmdTokens.slice(1);
+  if (base === 'sort') {
+    // GNU sort 的 --compress-program 会执行指定的外部压缩程序
+    for (const t of args) {
+      if (/^--compress-program(?:=|$)/i.test(t.text)) return nonRead('sort-compress-program');
+    }
+    return null;
+  }
+  if (base === 'uniq') {
+    // uniq [OPTION]... [INPUT [OUTPUT]]：第二个位置参数是输出文件（会写盘）
+    let positionals = 0;
+    for (let i = 0; i < args.length; i++) {
+      const v = args[i].text;
+      if (v === '--') { positionals += args.length - i - 1; break; }
+      if (v.startsWith('-') && v !== '-') {
+        if (UNIQ_VALUE_OPTS.has(v)) i++;
+        continue;
+      }
+      positionals++;
+    }
+    if (positionals >= 2) return nonRead('uniq-output-file');
+    return null;
+  }
+  if (base === 'ipconfig') {
+    // /release 释放网卡地址、改网络状态；/all、/displaydns 等查询仍只读
+    for (const t of args) {
+      if (/^\/release$/i.test(t.text)) return nonRead('ipconfig-release');
+    }
+    return null;
+  }
+  if (base === 'date') {
+    // -s / --set 设置系统时间（改系统状态）
+    for (const t of args) {
+      if (t.text === '-s' || /^--set(?:=|$)/i.test(t.text)) return nonRead('date-set');
+    }
+    return null;
+  }
+  return null;
+}
+
+// W4G-P2-3（P2 wave6）：`gh` 只在「参数形状确实是 Get-History」时按只读别名处理。
+// 本机 pwsh 实测是 Windows PowerShell 5.1.22000.65 且没有 gh 别名（Get-Alias gh 无输出），
+// 此时 `gh release create …` 会真的调用 GitHub CLI 发版；旧实现只看 shell 名就判 read，
+// 发布动作被当只读放行（fail-open）。Get-History 的合法参数只有数字 Id 与 -Id/-Count/-Newest。
+function looksLikeGetHistoryArgs(tokens) {
+  for (let i = 1; i < tokens.length; i++) {
+    const v = tokens[i].text;
+    if (v.toLowerCase() === '-newest') continue;
+    if (v.toLowerCase() === '-count' || v.toLowerCase() === '-id') {
+      if (tokens[i + 1] === undefined) return false;
+      i += 1;
+      continue;
+    }
+    if (/^\d+$/.test(v)) continue;
+    return false;
+  }
+  return true;
 }
 
 function judgeSegment(seg, shell = 'unknown') {
@@ -311,20 +381,40 @@ function judgeSegment(seg, shell = 'unknown') {
   const { tokens, unbalanced } = tokenize(text);
   if (unbalanced) return nonRead('unbalanced-token');
   if (tokens.length === 0) return read();
-  const first = tokens[0].text.toLowerCase();
+  // 2.4.7 B1（W4G-P1-1）：bash 的 command / builtin / exec / env 只是「执行后面的命令」的前缀
+  // （`command rm -rf …` 实测被判 read）。剥掉前缀后按真实命令判定；env 允许 KEY=VALUE 赋值；
+  // command -v/-V 是查询（只读），不剥。
+  let head = 0;
+  if (shell === 'bash') {
+    while (head < tokens.length) {
+      const word = tokens[head].text.toLowerCase();
+      if (word !== 'command' && word !== 'builtin' && word !== 'exec' && word !== 'env') break;
+      if (word === 'command' && /^-[vV]$/.test(tokens[head + 1] ? tokens[head + 1].text : '')) return read();
+      head += 1;
+      while (head < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[head].text)) head += 1;
+    }
+  }
+  const cmdTokens = head > 0 ? tokens.slice(head) : tokens;
+  if (cmdTokens.length === 0) return read();
+  const first = cmdTokens[0].text.toLowerCase();
   if (first === '&' || first === '.') return nonRead('call-operator');
   if (INTERPRETERS.has(first)) return nonRead('interpreter:' + first);
-  if (tokens.some((t) => /^-(command|encodedcommand)$/i.test(t.text))) return nonRead('interpreter-flag');
+  if (cmdTokens.some((t) => /^-(command|encodedcommand)$/i.test(t.text))) return nonRead('interpreter-flag');
   if (/[/\\]/.test(first) && /\.(ps1|bat|cmd|exe|com|vbs|js|mjs|py|sh)$/i.test(first)) return nonRead('script-path');
-  // gh：PowerShell 里是 Get-History 只读别名；无参裸 gh 也无副作用（Get-History / gh 帮助）。
-  // bash/未知 shell 的「gh + 子命令」是 GitHub CLI（可发布）→ 未知命令，fail-closed。
+  // gh：PowerShell 里是 Get-History 只读别名，但只有参数形状符合 Get-History 时才算
+  // （W4G-P2-3：本机 pwsh 5.1 无 gh 别名，`gh release create` 会执行 GitHub CLI）。
+  // 无参裸 gh 也无副作用（Get-History / gh 帮助）。bash/未知 shell 的「gh + 子命令」是
+  // GitHub CLI（可发布）→ 未知命令，fail-closed。
   const base = first === 'gh'
-    ? (shell === 'powershell' || tokens.length === 1 ? 'get-history' : 'gh')
+    ? ((shell === 'powershell' || cmdTokens.length === 1) && looksLikeGetHistoryArgs(cmdTokens) ? 'get-history' : 'gh')
     : (ALIASES.get(first) || first);
   if (base === 'git') return nonRead('git');
-  if (base === 'certutil') return tokens.length === 4 && (tokens[1].text === '-hashfile' || tokens[1].text === '/hashfile') ? read() : nonRead('certutil');
-  if (base === 'find') return judgeFind(tokens.slice(1));
-  if (base === 'rg') return judgeRg(tokens);
+  if (base === 'certutil') return cmdTokens.length === 4 && (cmdTokens[1].text === '-hashfile' || cmdTokens[1].text === '/hashfile') ? read() : nonRead('certutil');
+  if (base === 'find') return judgeFind(cmdTokens.slice(1));
+  if (base === 'rg') return judgeRg(cmdTokens);
+  // 2.4.7 B2（W4G-P2-2）：只读命令的写参数（sort/uniq/ipconfig/date）先于通用只读判定拦截
+  const argWrite = judgeReadArgWrites(base, cmdTokens);
+  if (argWrite) return argWrite;
   if (!(PS_READ.has(base) || SH_READ.has(base))) return nonRead('unknown-command:' + base);
   const expr = scanExprs(seg);
   if (expr.problems.length) return nonRead(expr.problems);
@@ -345,16 +435,23 @@ function judgeSegment(seg, shell = 'unknown') {
     }
   }
   // 2.3.1 R4：ForEach-Object -MemberName Delete / Select-Object -MemberName Copy 等成员调用判写
-  for (let i = 1; i < tokens.length; i++) {
-    if (/^-(membername|member)$/i.test(tokens[i].text)) {
-      const name = (tokens[i + 1] ? tokens[i + 1].text : '').toLowerCase();
-      if (!SCRIPTBLOCK_SAFE_METHODS.has(name)) return nonRead('membername-write:' + name);
-    }
+  // 2.4.7 B1（F-W7A-CL4）：PowerShell 合法的冒号连值 `-MemberName:Delete` 被 tokenize 成
+  // `-membername:delete`，旧实现只匹配「严格等于 -membername/-member」→ 漏判。
+  for (let i = 1; i < cmdTokens.length; i++) {
+    const match = /^-(?:membername|member)(?::(.*))?$/i.exec(cmdTokens[i].text);
+    if (!match) continue;
+    const inline = typeof match[1] === 'string' && match[1] !== '' ? match[1] : null;
+    if (inline === null && cmdTokens[i + 1] === undefined) continue;
+    const rawName = inline !== null ? inline : cmdTokens[i + 1].text;
+    // 成员名是变量（-MemberName $m）时无法静态判定 → 保守判非读。
+    if (/^\$/.test(rawName)) return nonRead('membername-dynamic');
+    const name = rawName.toLowerCase();
+    if (!SCRIPTBLOCK_SAFE_METHODS.has(name)) return nonRead('membername-write:' + name);
   }
-  for (let i = 1; i < tokens.length; i++) {
-    const v = tokens[i].text;
+  for (let i = 1; i < cmdTokens.length; i++) {
+    const v = cmdTokens[i].text;
     if (v.startsWith('-filter') || v.startsWith('-include') || v.startsWith('-exclude')) {
-      const val = tokens[i + 1] ? tokens[i + 1].text : '';
+      const val = cmdTokens[i + 1] ? cmdTokens[i + 1].text : '';
       if (/[;{}]|\$\(/.test(val)) return nonRead('wildcard-injection:' + v);
     }
   }
@@ -371,9 +468,11 @@ export function classifyShell(text, options = {}) {
   if (/\$'/.test(s)) return nonRead('bash-ansi-c');
   if (/[<>]\(/.test(s)) return nonRead('process-substitution');
   if (/@["']/.test(s)) return nonRead('here-string');
-  if (/\b2>\s*\$null\b/.test(s)) return nonRead('2-redirect-null');
   const shell = normalizeShell(options && typeof options === 'object' ? options.shell : options);
-  const { segments, problems, redirectWrite } = splitSegments(s);
+  // F-W7A-CL1: in PowerShell `2>$null` discards stderr; it is not a file write.
+  // bash would create a file literally named `$null`, so strip only for PowerShell.
+  const normalized = shell === 'powershell' ? s.replace(/\b2>\s*\$null\b/gi, ' ') : s;
+  const { segments, problems, redirectWrite } = splitSegments(normalized);
   if (problems.length) return nonRead(problems);
   if (redirectWrite) return nonRead('redirect-to-file');
   const reasons = [];

@@ -11,6 +11,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const DEFAULT_LOCK_TTL_MS = 10 * 60 * 1000;
+// 空/坏锁文件的宽限期：O_EXCL 创建与写入内容之间的窗口不能被当成 stale 抢锁。
+export const LOCK_CORRUPT_GRACE_MS = 2000;
 
 export class LockError extends Error {
   constructor(code, message, detail = undefined) {
@@ -61,6 +63,14 @@ export function sleepSync(ms) {
  */
 export const DEFAULT_LOCK_RETRY_MS = 25;
 export const DEFAULT_LOCK_WAIT_TIMEOUT_MS = 0;
+/** 同步临界区默认值：短租约 30s + 最多等 10s（append 只做读-判-写，不应长时间持锁）。 */
+export const DEFAULT_SYNC_LOCK_TTL_MS = 30 * 1000;
+export const DEFAULT_SYNC_LOCK_WAIT_TIMEOUT_MS = 10 * 1000;
+let LOCK_NONCE = 0;
+// 进程内已持有的同步租约（key = path.resolve(lockFile) → {holder, depth}）。
+// 同进程嵌套进入同一 lockFile 时不再 acquire（否则新 holder 会被当成外部竞争者、
+// 等满 waitTimeoutMs 后抛 E_LOCK_TIMEOUT，见 F-W7B-121 续修 / w17-wal-lock §4.1）。
+const SYNC_HELD = new Map();
 
 export function acquireLease(lockFile, options = {}) {
   const file = path.resolve(String(lockFile));
@@ -94,10 +104,50 @@ export function acquireLease(lockFile, options = {}) {
       if (error?.code !== 'EEXIST') throw new LockError('E_LOCK_IO', `无法创建锁文件：${error?.message ?? error}`);
       const current = readLease(file);
       const currentAt = Number(current?.expiresAt ?? 0);
-      if (current && current.holder === holder) {
-        return { ok: true, holder, acquiredAt: Number(current.acquiredAt) || acquiredAt, expiresAt: currentAt, lockFile: file, alreadyHeld: true, attempts };
+      const stillValid = Number.isFinite(currentAt) && currentAt >= nowMs(now);
+      if (current && current.holder === holder && stillValid) {
+        // 同 holder 重入：未过期时续租（推到 now+ttl），而不是沿用旧过期时间。
+        const renewedAt = nowMs(now);
+        const renewed = {
+          holder,
+          pid: process.pid,
+          acquiredAt: Number(current.acquiredAt) || acquiredAt,
+          expiresAt: renewedAt + ttlMs,
+        };
+        try {
+          fs.writeFileSync(file, `${JSON.stringify(renewed)}\n`, 'utf8');
+        } catch (error) {
+          if (error?.code !== 'ENOENT') throw new LockError('E_LOCK_IO', `锁续租失败：${error?.message ?? error}`);
+          continue;
+        }
+        return {
+          ok: true,
+          holder,
+          acquiredAt: renewed.acquiredAt,
+          expiresAt: renewed.expiresAt,
+          lockFile: file,
+          alreadyHeld: true,
+          renewed: true,
+          attempts,
+        };
       }
-      if (!current || !Number.isFinite(currentAt) || currentAt < nowMs(now)) {
+      const malformed = !current || !Number.isFinite(currentAt);
+      if (malformed) {
+        // 锁文件是先 open('wx') 再写内容的：另一个写者可能刚好读到「已创建但还没写内容」
+        // 的空文件。空/坏租约在宽限期内视为「持有者正在写」，等待而不是直接删锁接管，
+        // 否则两个写者会同时进入临界区（F-W5-30 竞态复现）。
+        let recent = false;
+        try {
+          recent = Date.now() - fs.statSync(file).mtimeMs < LOCK_CORRUPT_GRACE_MS;
+        } catch {
+          recent = false;
+        }
+        if (recent && Date.now() < deadline) {
+          sleepSync(retryMs);
+          continue;
+        }
+      }
+      if (malformed || currentAt < nowMs(now)) {
         // stale / corrupt lease: take it over, but never loop forever on a
         // lease that keeps being re-created by a racing contender.
         if (staleTakeovers >= 3) {
@@ -158,5 +208,43 @@ export function withLease(lockFile, options, fn) {
     return fn(awaited);
   } finally {
     if (!awaited.alreadyHeld) releaseLease(lockFile, awaited.holder);
+  }
+}
+
+/**
+ * 同步临界区的统一入口（2.3.1）：短租约 + 有界等待，锁内执行 `fn`。
+ * 与 `withLease` 同义，但把「写锁等待」默认值固定下来，避免各 append 函数各写一套。
+ */
+export function withSyncLease(lockFile, options, fn) {
+  const file = path.resolve(String(lockFile));
+  const held = SYNC_HELD.get(file);
+  if (held) {
+    // 同进程重入：沿用外层 holder，直接执行；只有外层 depth 归零才释放租约。
+    held.depth += 1;
+    try {
+      return fn({ ok: true, holder: held.holder, lockFile: file, alreadyHeld: true, reentrant: true });
+    } finally {
+      held.depth -= 1;
+    }
+  }
+  const holder = typeof options?.holder === 'string' && options.holder !== '' ? options.holder : `pid-${process.pid}:${LOCK_NONCE++}`;
+  const entry = { holder, depth: 1 };
+  SYNC_HELD.set(file, entry);
+  try {
+    return withLease(
+      file,
+      {
+        ...options,
+        holder,
+        ttlMs: Number.isInteger(options?.ttlMs) && options.ttlMs > 0 ? options.ttlMs : DEFAULT_SYNC_LOCK_TTL_MS,
+        waitTimeoutMs: Number.isFinite(options?.waitTimeoutMs) && options.waitTimeoutMs >= 0
+          ? Number(options.waitTimeoutMs)
+          : DEFAULT_SYNC_LOCK_WAIT_TIMEOUT_MS,
+      },
+      fn,
+    );
+  } finally {
+    entry.depth -= 1;
+    if (entry.depth <= 0) SYNC_HELD.delete(file);
   }
 }

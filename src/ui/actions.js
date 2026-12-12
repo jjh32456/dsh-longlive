@@ -13,6 +13,19 @@
 //     `panel:`，随 8 个签名字段一起 HMAC）；面板是 HTTP 面、没有 session/turn，所以
 //     这些行不进入 round-first 回执判定（详见 docs/PANEL-INTEGRATION.md §9）；
 //   - 面板未装/无有效令牌 → 动作队列 `paused`，禁止自动 apply（R12）。
+//   - 影子动作面（W4U-F1 修复）：promote/merge/distill/archive/restore/apply/
+//     distill.rollback 过去只写 `.longlive/actions/state.json` 的影子
+//     records/distills/archives，与真实记忆卡库（topics/、cards.writeCard）
+//     零连接，却对调用方自报 applied。在接线真实写路径之前，这些动作显式
+//     只读并 fail-closed：preview/apply/undo 一律 409 `E_SHADOW_READ_ONLY`
+//     并审计 `action.shadow-rejected`；只读面（GET actions/audit）与 dry-run
+//     计划不受影响。approve/reject/return/review.reopen 走真实
+//     `review/queue.jsonl`（governance.enqueueReview 生产），protection.* 走
+//     真实 `.longlive/protected.json`（forget/retention 消费），conflict.arbitrate
+//     与 relationship.update 也写真实状态，均不在此列。
+//   - 幂等账本（W4U-F2 修复）：`.longlive/actions/idempotency.jsonl` 的写格式
+//     与 `readJsonl` 读格式统一为「一行一个 JSON 对象」；旧版单对象文件在加载
+//     时按 legacy 读取一次，下一次写入自动迁移为 JSONL。
 //
 // 所有落盘都在宿主私有目录 `<memoryRoot>/.longlive/` 下，绝不写 profile/第三方目录。
 
@@ -64,6 +77,8 @@ export const PREVIEW_TTL_MS = 60_000;
 export const UNDO_TTL_MS = 24 * 60 * 60 * 1000;
 export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 export const IDEMPOTENCY_MAX = 1000;
+/** W4U-F8: live previews are capped too, so a preview flood cannot grow the Map without bound. */
+export const PREVIEWS_MAX = 512;
 export const REVIEW_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
 export const ACTIONS_SCHEMA = 'actions/v1';
 export const REVIEW_SCHEMA = 'review/v1';
@@ -80,6 +95,24 @@ const NOT_UNDOABLE = new Set(['restore', 'undo', 'annotate', 'dry-run', 'distill
 
 /** reason must be ≥10 chars for the human-decided actions. */
 const REASON_ACTIONS = new Set(['reject', 'return', 'distill.rollback', 'protection.add', 'protection.remove', 'review.reopen', 'relationship.update']);
+
+/**
+ * W4U-F1: actions that only ever wrote the private shadow ledger
+ * (`.longlive/actions/state.json` records/distills/archives). Until they are
+ * wired to the real card store they are read-only: preview/apply/undo reject
+ * with E_SHADOW_READ_ONLY (fail-closed) instead of reporting a fake "applied".
+ * Exported so tests and the panel UI can present the surface honestly.
+ */
+export const SHADOW_READ_ONLY_ACTIONS = Object.freeze([
+  'promote',
+  'merge',
+  'distill',
+  'archive',
+  'restore',
+  'apply',
+  'distill.rollback',
+]);
+const SHADOW_READ_ONLY_SET = new Set(SHADOW_READ_ONLY_ACTIONS);
 
 export class PanelActionError extends Error {
   constructor(code, message, status = 400, details = undefined) {
@@ -320,13 +353,56 @@ export function createActionService(options = {}) {
   /** idempotencyKey → { at, result } */
   const idempotency = new Map();
 
+  /**
+   * W4U-F8: expired previews used to be deleted only when applied, so a long
+   * running panel accumulated one dead entry per preview forever. Sweep on every
+   * mint (cheap: the Map is small and insertion-ordered) and hard-cap the rest.
+   */
+  function trimPreviews(nowMono) {
+    for (const [id, entry] of previews) {
+      if (Number.isFinite(entry.expiresMono) && nowMono > entry.expiresMono) previews.delete(id);
+    }
+    while (previews.size >= PREVIEWS_MAX) {
+      const oldest = previews.keys().next().value;
+      if (oldest === undefined) break;
+      previews.delete(oldest);
+    }
+  }
+
+  /**
+   * W4U-F2: the ledger is JSONL — one JSON object per line — so the writer and
+   * `readJsonl` agree on the shape. `atMono` is process-local only: a monotonic
+   * reading from a previous boot means nothing after restart, so it is never
+   * persisted (wall `at` is the cross-boot fallback, as before).
+   */
+  function trimIdempotency() {
+    if (idempotency.size <= IDEMPOTENCY_MAX) return;
+    const oldest = [...idempotency.entries()].sort((a, b) => (Number(a[1].at) || 0) - (Number(b[1].at) || 0));
+    for (const [oldKey] of oldest.slice(0, idempotency.size - IDEMPOTENCY_MAX)) idempotency.delete(oldKey);
+  }
+
   function loadIdempotency() {
     const read = readJsonl(idempotencyFile);
-    for (const row of read.rows) {
+    let rows = read.rows;
+    // Legacy migration: the pre-fix writer rewrote this file as ONE multi-line
+    // JSON object (`writeJsonAtomic`), which readJsonl reports as bad lines.
+    // Read that shape once so a restart does not silently forget the last key;
+    // the next rememberIdempotent() rewrites the file as proper JSONL.
+    if (rows.length === 0 && read.bad > 0) {
+      // W4U-F2b: readJsonFile() returns {ok,value}; the old code tested
+      // `.key` on the wrapper, so the legacy row was always dropped and a
+      // restart replayed a key it had already answered. Take `.value`, the
+      // same way readState() does below.
+      const legacy = readJsonFile(idempotencyFile);
+      const row = legacy.ok && legacy.value && typeof legacy.value === 'object' ? legacy.value : null;
+      if (row && typeof row.key === 'string' && row.result !== undefined) rows = [row];
+    }
+    for (const row of rows) {
       if (typeof row?.key === 'string' && row.result !== undefined) {
         idempotency.set(row.key, { at: Number(row.at) || 0, result: row.result });
       }
     }
+    trimIdempotency();
   }
   loadIdempotency();
 
@@ -507,6 +583,27 @@ export function createActionService(options = {}) {
     };
   }
 
+  /**
+   * W4U-F1: fail closed before any shadow write. The rejection is audited
+   * (`action.shadow-rejected`) so a caller cannot mistake "409" for "nothing
+   * happened"; if the audit chain itself is unusable we still reject (the write
+   * never happens), we just cannot add the row.
+   */
+  function rejectShadowAction(action, target) {
+    if (!SHADOW_READ_ONLY_SET.has(action)) return;
+    try {
+      appendAudit('action.shadow-rejected', target, { action }, { action, rejected: true, surface: 'shadow', readOnly: true });
+    } catch {
+      /* fail closed regardless of audit availability */
+    }
+    throw new PanelActionError(
+      'E_SHADOW_READ_ONLY',
+      `动作 ${action} 属于面板影子动作面：它只写 .longlive 私有账本，不写真实记忆卡库（topics/ / cards.writeCard）。在接线真实写路径前该动作显式只读并拒绝写（fail-closed）。`,
+      409,
+      { action, surface: 'shadow', realStore: 'topics/', readOnly: true },
+    );
+  }
+
   function appendAudit(action, target, before, after) {
     return audit.append({
       // A11: mark the panel HTTP surface explicitly (`actor`) and bind the same
@@ -574,21 +671,18 @@ export function createActionService(options = {}) {
   function rememberIdempotent(key, result) {
     if (typeof key !== 'string' || key === '') return;
     const at = now().getTime();
-    const atMono = monoNow();
-    idempotency.set(key, { at, atMono, result });
+    idempotency.set(key, { at, atMono: monoNow(), result });
+    trimIdempotency();
     try {
-      writeJsonAtomic(idempotencyFile, {
-        key,
-        at,
-        atMono,
-        result,
-      });
+      // Same JSONL shape readJsonl consumes; the live map is the source of truth
+      // so the file never keeps an entry the in-process cap has evicted.
+      writeJsonlAtomic(idempotencyFile, [...idempotency.entries()].map(([rowKey, value]) => ({
+        key: rowKey,
+        at: value.at,
+        result: value.result,
+      })));
     } catch {
       /* best effort; memory copy still prevents in-process replay */
-    }
-    if (idempotency.size > IDEMPOTENCY_MAX) {
-      const oldest = [...idempotency.entries()].sort((a, b) => (a[1].atMono ?? a[1].at) - (b[1].atMono ?? b[1].at));
-      for (const [oldKey] of oldest.slice(0, idempotency.size - IDEMPOTENCY_MAX)) idempotency.delete(oldKey);
     }
   }
 
@@ -1115,6 +1209,9 @@ export function createActionService(options = {}) {
     const target = body.target ?? {};
     const params = body.params ?? {};
     validateActionParams(action, target, params);
+    // W4U-F1: never mint a preview for an action that would only write the
+    // shadow ledger — the panel must not promise a write it cannot honour.
+    rejectShadowAction(action, target);
     const timestamp = nowIso(now);
     if (action === 'dry-run') {
       const plan = planDiffFor(params.action, target, params);
@@ -1132,7 +1229,10 @@ export function createActionService(options = {}) {
     const plan = planDiffFor(action, target, params);
     const currentVersion = currentVersionOf(action, target, params);
     const previewId = newId('pvw');
-    const expiresMono = monoNow() + PREVIEW_TTL_MS;
+    // W4U-F8: drop expired entries before minting the new one.
+    const mintedMono = monoNow();
+    trimPreviews(mintedMono);
+    const expiresMono = mintedMono + PREVIEW_TTL_MS;
     // Display-only wall timestamp derived from the boot-anchored effective wall.
     const expiresAt = new Date(effectiveWallMs() + PREVIEW_TTL_MS).toISOString();
     previews.set(previewId, {
@@ -1175,6 +1275,9 @@ export function createActionService(options = {}) {
     previews.delete(previewId);
     const expectedVersion = parseVersion(body.expectedVersion);
     const { action, target, params } = previewEntry;
+    // Defense in depth: a preview minted before the read-only policy (or by a
+    // future caller bypassing preview) still cannot write the shadow ledger.
+    rejectShadowAction(action, target);
     if (action === 'undo') throw new PanelActionError('E_ACTION_UNKNOWN', 'undo 请使用 POST /api/longlive/actions/undo。', 400);
     assertCas(action, target, params, expectedVersion);
     let effect;
@@ -1231,6 +1334,9 @@ export function createActionService(options = {}) {
     if (!record) throw new PanelActionError('E_ACTION_UNKNOWN', `动作不存在：${actionId}`, 404);
     if (record.state === 'undone') throw new PanelActionError('E_ILLEGAL_STATE', '该动作已 undo 过（不可再 undo）。', 409);
     if (record.undoable !== true) throw new PanelActionError('E_UNDO_NOT_ALLOWED', `${record.action} 不可 undo。`, 400);
+    // W4U-F1: legacy shadow records are not real memory writes; undoing them
+    // would mutate the shadow ledger again, so refuse (fail-closed).
+    rejectShadowAction(record.action, record.target);
     // Monotonic undo window: wall-clock rollback cannot revive an expired undo.
     if (!Number.isFinite(record.undoExpiresMono) || monoNow() > record.undoExpiresMono) {
       throw new PanelActionError('E_UNDO_EXPIRED', 'undo 窗口已过（24h）。', 409);

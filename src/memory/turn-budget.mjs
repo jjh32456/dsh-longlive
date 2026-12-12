@@ -125,7 +125,17 @@ export function charLength(text) {
 // 按 code point 裁剪（汉字/emoji 不会被切半），超限时补省略号，返回值自带「实际字数」。
 export function trimToChars(text, maxChars, options = {}) {
   const source = typeof text === 'string' ? text : String(text ?? '');
-  const limit = Math.max(0, Math.floor(Number(maxChars) || 0));
+  // F-W7B-092：maxChars 非法（undefined/NaN/负数）不能静默归 0——那会返回空串冒充“已裁剪”，
+  // 调用方看到的是“预算为 0”而不是“参数错了”。0 本身是合法值（显式裁空），照旧支持。
+  const requested = Number(maxChars);
+  if (!Number.isFinite(requested) || requested < 0) {
+    throw codedError(
+      'E_HG_TURN_BUDGET_CAP',
+      `maxChars 必须是 >=0 的有限数字，收到 ${JSON.stringify(maxChars)}`,
+      { maxChars },
+    );
+  }
+  const limit = Math.max(0, Math.floor(requested));
   const points = Array.from(source);
   if (points.length <= limit) return { text: source, chars: points.length, trimmed: false };
   if (limit === 0) return { text: '', chars: 0, trimmed: true };
@@ -169,27 +179,46 @@ export function composeTurnBlocks(blocks, options = {}) {
     };
   }
   const parts = measured.map((part) => {
-    const cap = Number(manifest.caps?.[part.lane] ?? 0);
+    // F-W7B-089：车道名拼错/新增时 cap 会取到 0，trimToChars(text,0) 让整块无声消失。
+    // 未知车道必须显式报错；已知车道但 manifest 缺 cap 时退回默认 cap，绝不按 0 处理。
+    if (!Object.prototype.hasOwnProperty.call(TURN_BUDGET_LANES, part.lane)) {
+      throw codedError(
+        'E_HG_TURN_BUDGET_LANE',
+        `未知车道 ${JSON.stringify(part.lane)}：不在 turn-budget 车道表内，拒绝静默裁成 0`,
+        { lane: part.lane, known: Object.keys(TURN_BUDGET_LANES) },
+      );
+    }
+    const configured = manifest.caps?.[part.lane];
+    const cap = typeof configured === 'number' && Number.isFinite(configured)
+      ? configured
+      : getTurnBudgetCap(part.lane);
     const holder = trimToChars(part.text, cap);
     return { lane: part.lane, text: holder.text, chars: holder.chars, cap, trimmed: holder.trimmed };
   });
   const trimmedLanes = new Set(parts.filter((part) => part.trimmed).map((part) => part.lane));
   const separators = Math.max(0, parts.length - 1) * 2; // 段间 '\n\n'
-  const budgetForParts = Math.max(0, totalChars - separators);
+  // F-W7B-090：240 字余量是保留额度，必须先从总量里扣掉，否则预算块会把它挤占；
+  // 原实现只扣分隔符，小总量（如 totalChars=1500）时 240 余量名存实亡。
+  const budgetForParts = Math.max(0, totalChars - reservedMargin - separators);
   let used = parts.reduce((sum, part) => sum + part.chars, 0);
   let over = Math.max(0, used - budgetForParts);
   for (const lane of TURN_BUDGET_TRIM_ORDER) {
     if (over <= 0) break;
-    const part = parts.find((candidate) => candidate.lane === lane && candidate.chars > 0);
-    if (!part) continue;
-    const target = Math.max(0, part.chars - over);
-    const holder = trimToChars(part.text, target);
-    part.text = holder.text;
-    part.chars = holder.chars;
-    part.trimmed = true;
-    used = parts.reduce((sum, candidate) => sum + candidate.chars, 0);
-    over = Math.max(0, used - budgetForParts);
-    trimmedLanes.add(lane);
+    // F-W7B-091：同 lane 可能有多块（如 recall 摘要 + 历史命中），原实现只裁第一块；
+    // 首块裁到 0 后仍 over>0 就跳过本 lane，后面的块永远不会被裁，总量可能继续超。
+    // 改为对同 lane 的块依次裁，直到 over<=0 或本 lane 所有块都裁到 0。
+    const laneParts = parts.filter((candidate) => candidate.lane === lane && candidate.chars > 0);
+    for (const part of laneParts) {
+      if (over <= 0) break;
+      const target = Math.max(0, part.chars - over);
+      const holder = trimToChars(part.text, target);
+      part.text = holder.text;
+      part.chars = holder.chars;
+      part.trimmed = true;
+      used = parts.reduce((sum, candidate) => sum + candidate.chars, 0);
+      over = Math.max(0, used - budgetForParts);
+      trimmedLanes.add(lane);
+    }
   }
   const text = parts.filter((part) => part.chars > 0).map((part) => part.text).join('\n\n');
   const composedChars = charLength(text);

@@ -220,6 +220,7 @@ export class AuditLog {
     this.bytes = 0;
     this.seq = 1;
     this.lastHash = AUDIT_GENESIS;
+    this.rotations = 0;
     this.closed = false;
   }
 
@@ -293,6 +294,7 @@ export class AuditLog {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     this.fd = fs.openSync(this.file, 'a');
     this.bytes = 0;
+    this.rotations += 1;
   }
 
   /** 追加一条记录，返回写入的对象（含 prev_hash/hash/crc）。 */

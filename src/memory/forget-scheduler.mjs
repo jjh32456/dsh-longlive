@@ -158,7 +158,9 @@ export function renderForgetDecayPending({ day, at = new Date(), forget = null, 
   if (decayProposals.length === 0) {
     lines.push('没有超过阈值的同主题衰减分组。', '');
   } else {
-    decayProposals.forEach((proposal, index) => {
+    // F-W7B-011: DECAY_PENDING_MAX_PROPOSALS existed but was never applied.
+    const shownDecay = decayProposals.slice(0, DECAY_PENDING_MAX_PROPOSALS);
+    shownDecay.forEach((proposal, index) => {
       const sources = relativeSourceIds(proposal.sourceIds);
       lines.push(`### ${index + 1}. 分组 #${index + 1}（源 ${proposal.sourceIds?.length ?? 0} 条：记录 ${proposal.records ?? 0} / 卡片 ${proposal.cards ?? 0}）`);
       lines.push(`- 最老：${proposal.ageDays ?? '-'} 天未引用（阈值 >${decayPolicy.unreferencedDays ?? 90}）`);
@@ -166,6 +168,9 @@ export function renderForgetDecayPending({ day, at = new Date(), forget = null, 
       lines.push(`- 下游动作：人工确认后交给 distill（原文保留，不删除）`);
       lines.push('');
     });
+    if (decayProposals.length > shownDecay.length) {
+      lines.push(`（报告只列前 ${shownDecay.length} 条；其余 ${decayProposals.length - shownDecay.length} 组未列出）`, '');
+    }
     const decayImmune = reasonCounts(decayResult.immune, (item) => item?.reason);
     if (decayImmune.length > 0) {
       lines.push('### 衰减免疫 / 跳过', '');

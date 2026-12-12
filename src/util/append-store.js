@@ -19,7 +19,10 @@ import { acquireLease, releaseLease } from '../memory/lock.js';
 
 export const APPEND_STORE_SCHEMA = 'append-store/v1';
 export const DEFAULT_APPEND_LOCK_TTL_MS = 30_000;
-export const DEFAULT_APPEND_LOCK_WAIT_MS = 3_000;
+// W4U-F7: appendJsonLine is synchronous, so every wait here blocks the host
+// event loop. Default to fail-closed (no wait); callers that can tolerate a
+// short block must opt in with an explicit waitMs.
+export const DEFAULT_APPEND_LOCK_WAIT_MS = 0;
 export const DEFAULT_QUARANTINE_DIRNAME = '.longlive/quarantine';
 
 let logger = null;
@@ -43,6 +46,81 @@ function bumpLabel(label, ok) {
   if (ok) slot.ok += 1; else slot.failed += 1;
 }
 
+// W4U-F6: write-health must be cumulative across processes and restarts. The
+// counters above begin at zero on every boot, so flushing them verbatim reset
+// the on-disk totals (a restart reported failed: 0) and a second instance
+// overwrote the first instance's numbers. Keep a per-root high-water mark of
+// what this process already published and merge only the delta on top of the
+// totals read back under the same write lock.
+const STAT_KEYS = Object.freeze(['attempts', 'ok', 'failed', 'locked', 'bytes', 'quarantined']);
+const flushedByRoot = new Map();
+
+function emptyStatsSnapshot() {
+  return {
+    schema: APPEND_STORE_SCHEMA,
+    attempts: 0,
+    ok: 0,
+    failed: 0,
+    locked: 0,
+    bytes: 0,
+    quarantined: 0,
+    byLabel: {},
+    lastError: null,
+  };
+}
+
+function toCount(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : 0;
+}
+
+function normalizeStatsSnapshot(value) {
+  const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  const out = emptyStatsSnapshot();
+  for (const key of STAT_KEYS) out[key] = toCount(source[key]);
+  const labels = source.byLabel && typeof source.byLabel === 'object' && !Array.isArray(source.byLabel) ? source.byLabel : {};
+  for (const [name, slot] of Object.entries(labels)) {
+    if (!slot || typeof slot !== 'object') continue;
+    out.byLabel[name] = { attempts: toCount(slot.attempts), ok: toCount(slot.ok), failed: toCount(slot.failed) };
+  }
+  out.lastError = source.lastError && typeof source.lastError === 'object' ? { ...source.lastError } : null;
+  return out;
+}
+
+function statsDelta(current, baseline) {
+  const delta = emptyStatsSnapshot();
+  for (const key of STAT_KEYS) delta[key] = Math.max(0, toCount(current[key]) - toCount(baseline[key]));
+  const names = new Set([...Object.keys(current.byLabel ?? {}), ...Object.keys(baseline.byLabel ?? {})]);
+  for (const name of names) {
+    const currentSlot = current.byLabel?.[name] ?? {};
+    const baseSlot = baseline.byLabel?.[name] ?? {};
+    const slot = {
+      attempts: Math.max(0, toCount(currentSlot.attempts) - toCount(baseSlot.attempts)),
+      ok: Math.max(0, toCount(currentSlot.ok) - toCount(baseSlot.ok)),
+      failed: Math.max(0, toCount(currentSlot.failed) - toCount(baseSlot.failed)),
+    };
+    if (slot.attempts || slot.ok || slot.failed) delta.byLabel[name] = slot;
+  }
+  return delta;
+}
+
+function mergeStats(base, delta, current) {
+  const merged = emptyStatsSnapshot();
+  for (const key of STAT_KEYS) merged[key] = toCount(base[key]) + toCount(delta[key]);
+  const names = new Set([...Object.keys(base.byLabel ?? {}), ...Object.keys(delta.byLabel ?? {})]);
+  for (const name of names) {
+    const baseSlot = base.byLabel?.[name] ?? {};
+    const deltaSlot = delta.byLabel?.[name] ?? {};
+    merged.byLabel[name] = {
+      attempts: toCount(baseSlot.attempts) + toCount(deltaSlot.attempts),
+      ok: toCount(baseSlot.ok) + toCount(deltaSlot.ok),
+      failed: toCount(baseSlot.failed) + toCount(deltaSlot.failed),
+    };
+  }
+  merged.lastError = current?.lastError ?? base.lastError ?? null;
+  return merged;
+}
+
 /** Install the plugin logger (and a test clock). Safe to call more than once. */
 export function configureAppendStore(options = {}) {
   if (options.logger && typeof options.logger.warn === 'function') logger = options.logger;
@@ -61,6 +139,7 @@ export function resetAppendStats() {
   stats.quarantined = 0;
   stats.byLabel = Object.create(null);
   stats.lastError = null;
+  flushedByRoot.clear();
 }
 
 /** Snapshot of the counters (status / metrics / doctor read this). */
@@ -100,10 +179,11 @@ function nowMs(now) {
 function sleepMs(ms) {
   try {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(1, Math.round(ms)));
+    return true;
   } catch {
-    /* Atomics.wait unavailable (exotic runtime): fall back to a bounded busy spin */
-    const end = Date.now() + Math.max(1, Math.round(ms));
-    while (Date.now() < end) { /* spin */ }
+    // No reliable synchronous sleep in this runtime. Do NOT busy-spin (W4U-F7):
+    // report failure to the caller so it can fail closed instead of burning CPU.
+    return false;
   }
 }
 
@@ -214,7 +294,9 @@ export function withFileLock(file, fn, options = {}) {
       if (nowMs(options.now) >= deadline) {
         return { ok: false, code: 'E_APPEND_LOCKED', error: { code: 'E_APPEND_LOCKED', message: `写锁被占用：${lockFile}` }, lockFile };
       }
-      sleepMs(Math.min(50, Math.max(5, deadline - nowMs(options.now))));
+      if (!sleepMs(Math.min(50, Math.max(5, deadline - nowMs(options.now))))) {
+        return { ok: false, code: 'E_APPEND_LOCKED', error: { code: 'E_APPEND_LOCKED', message: `写锁被占用且无法等待：${lockFile}` }, lockFile };
+      }
     }
   }
   try {
@@ -329,40 +411,57 @@ export function readJsonLines(file, options = {}) {
   return { ok: true, file: resolved, present: true, rows: limit > 0 ? rows.slice(-limit) : rows, badLines: bad.length };
 }
 
-/** Merge the append counters into `.longlive/metrics/write-health.json` (atomic). */
+/** Merge the append counters into `.longlive/metrics/write-health.json` (atomic, serialized). */
 export function flushAppendHealth(memoryRoot, options = {}) {
   const root = typeof memoryRoot === 'string' ? memoryRoot.trim() : '';
   if (root === '') return { ok: false, code: 'E_NO_MEMORY_ROOT' };
   const file = path.join(path.resolve(root), '.longlive', 'metrics', 'write-health.json');
-  let existing = {};
-  try {
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) existing = parsed;
-  } catch {
-    existing = {};
-  }
-  const payload = {
-    ...existing,
-    schema: existing.schema ?? 'write-health/v1',
-    appendStore: getAppendStats(),
-    updatedAt: new Date(nowMs(options.now)).toISOString(),
-  };
-  const tmp = `${file}.tmp-${process.pid}-${Date.now().toString(36)}`;
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const fd = fs.openSync(tmp, 'w');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  // Serialize the read-modify-write: two processes flushing at once must not
+  // clobber each other's merged document (W4U-F5). Callers may override the
+  // lock options (e.g. a shorter waitMs) via options.lock.
+  const lockOptions = { ...(options.lock && typeof options.lock === 'object' ? options.lock : {}), now: options.now };
+  const rootKey = path.resolve(root);
+  const locked = withFileLock(file, () => {
+    let existing = {};
     try {
-      fs.writeSync(fd, `${JSON.stringify(payload, null, 2)}\n`, null, 'utf8');
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) existing = parsed;
+    } catch {
+      existing = {};
     }
-    fs.renameSync(tmp, file);
-    return { ok: true, file };
-  } catch (error) {
-    try { fs.unlinkSync(tmp); } catch { /* best effort */ }
-    return { ok: false, file, code: error?.code ?? 'E_APPEND_HEALTH', error: String(error?.message ?? error) };
-  }
+    // W4U-F6: publish only what this process has not published yet, merged on
+    // top of the totals already on disk (read under the lock, so concurrent
+    // flushes add up instead of replacing each other).
+    const current = normalizeStatsSnapshot(getAppendStats());
+    const baseline = flushedByRoot.get(rootKey) ?? emptyStatsSnapshot();
+    const delta = statsDelta(current, baseline);
+    const merged = mergeStats(normalizeStatsSnapshot(existing.appendStore), delta, current);
+    const payload = {
+      ...existing,
+      schema: existing.schema ?? 'write-health/v1',
+      appendStore: { ...merged, schema: APPEND_STORE_SCHEMA },
+      updatedAt: new Date(nowMs(options.now)).toISOString(),
+    };
+    const tmp = `${file}.tmp-${process.pid}-${Date.now().toString(36)}`;
+    try {
+      const fd = fs.openSync(tmp, 'w');
+      try {
+        fs.writeSync(fd, `${JSON.stringify(payload, null, 2)}\n`, null, 'utf8');
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmp, file);
+      flushedByRoot.set(rootKey, current);
+      return { ok: true, file };
+    } catch (error) {
+      try { fs.unlinkSync(tmp); } catch { /* best effort */ }
+      return { ok: false, file, code: error?.code ?? 'E_APPEND_HEALTH', error: String(error?.message ?? error) };
+    }
+  }, lockOptions);
+  if (locked.ok) return locked.value;
+  return { ok: false, file, code: locked.code, error: locked.error };
 }
 
 export { stats as appendStats };

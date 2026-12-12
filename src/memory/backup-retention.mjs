@@ -190,6 +190,25 @@ export function planRetention(entries, options = {}) {
     }
   }
 
+  // 2b) file-count cap (F-W5C-01). `maxFiles` used to be a trigger only
+  // (`shouldRun`), so a directory already over the cap never shrank. Keep the
+  // latest backup of each base protected; delete the oldest unprotected ones
+  // until the count fits. If every base must keep its latest and there are
+  // more bases than `maxFiles`, the cap is unreachable — say so in the report
+  // instead of deleting a base's only copy.
+  let remaining = keptAfterAge().filter((entry) => !remove.has(entry.name));
+  if (remaining.length > opts.maxFiles) {
+    const removable = remaining
+      .filter((entry) => !protectedNames.has(entry.name))
+      .sort((a, b) => (Number(a.mtimeMs) || 0) - (Number(b.mtimeMs) || 0) || a.name.localeCompare(b.name));
+    for (const entry of removable) {
+      if (remaining.length <= opts.maxFiles) break;
+      remove.set(entry.name, 'count');
+      decisions.set(entry.name, `maxFiles>${opts.maxFiles}`);
+      remaining = remaining.filter((item) => item.name !== entry.name);
+    }
+  }
+
   // 3) sha dedupe (only for entries that survived age/size and carry a sha)
   const duplicates = [];
   const byContent = new Map();
@@ -224,8 +243,11 @@ export function planRetention(entries, options = {}) {
     options: {
       maxAgeDays: opts.maxAgeDays,
       maxBytes: opts.maxBytes,
+      maxFiles: opts.maxFiles,
       keepLatestPerBase: opts.keepLatestPerBase,
     },
+    countCapped: list.length > opts.maxFiles,
+    countCapReached: keep.length <= opts.maxFiles,
   };
 }
 
@@ -658,21 +680,41 @@ export function runBackupRetention(root, { dir = DEFAULT_BACKUP_DIR, options = {
   }
   const finalPlan = planRetention(listed, opts);
   const removed = [];
+  const errors = [];
   if (!dryRun) {
+    const keptRows = listed.filter((entry) => finalPlan.keep.some((item) => item.name === entry.name));
+    // F-W5-29: record every removal intent BEFORE the snapshot and the unlink,
+    // so a crash between them can never leave an unaccounted missing file.
+    for (const row of finalPlan.remove) {
+      appendManifestEntry(root, dirAbs, { name: row.name, __removed: true, reason: row.reason });
+    }
+    writeBackupManifest(root, dirAbs, { now: opts.now, entries: keptRows });
     for (const row of finalPlan.remove) {
       const abs = path.join(dirAbs, row.name);
       try {
-        const stat = fs.lstatSync(abs);
-        if (!stat.isFile() || stat.isSymbolicLink()) continue;
+        let stat = null;
+        try {
+          stat = fs.lstatSync(abs);
+        } catch (error) {
+          if (error?.code === 'ENOENT') continue; // already in the desired state
+          throw error;
+        }
+        if (!stat.isFile() || stat.isSymbolicLink()) {
+          const code = 'E_BACKUP_NOT_REGULAR';
+          errors.push({ name: row.name, code, message: 'removal target is not a regular file (symlink/dir); skipped fail-closed' });
+          appendManifestEntry(root, dirAbs, { ...(listed.find((item) => item.name === row.name) ?? { name: row.name }), __removed: false, error: code });
+          continue;
+        }
         fs.rmSync(abs, { force: true });
         removed.push(row);
-        appendManifestEntry(root, dirAbs, { name: row.name, __removed: true, reason: row.reason });
-      } catch {
-        /* a concurrently removed file is already in the desired state */
+      } catch (error) {
+        if (error?.code === 'ENOENT') continue;
+        const code = String(error?.code ?? 'E_BACKUP_DELETE');
+        errors.push({ name: row.name, code, message: String(error?.message ?? error).slice(0, 300) });
+        // The snapshot omitted it; re-add it because the file is still on disk.
+        appendManifestEntry(root, dirAbs, { ...(listed.find((item) => item.name === row.name) ?? { name: row.name }), __removed: false, error: code });
       }
     }
-    const keptRows = listed.filter((entry) => finalPlan.keep.some((item) => item.name === entry.name));
-    writeBackupManifest(root, dirAbs, { now: opts.now, entries: keptRows });
     const keptEntries = listManifestEntries(root, dirAbs)
       .filter((entry) => fs.existsSync(path.join(dirAbs, entry.name)))
       .map((entry) => ({
@@ -685,11 +727,22 @@ export function runBackupRetention(root, { dir = DEFAULT_BACKUP_DIR, options = {
           }
         })(),
       }));
-    if (keptEntries.length <= maxHashFiles) writeChecksumsFile(root, dirAbs, keptEntries, { generatedAt: opts.now });
-    else appendManifestEntry(root, dirAbs, { name: '.checksums-deferred', __removed: false, skipped: true, count: keptEntries.length });
+    if (keptEntries.length <= maxHashFiles) {
+      writeChecksumsFile(root, dirAbs, keptEntries, { generatedAt: opts.now });
+    } else {
+      // F-W5-29: do not leave a stale SHA256SUMS that still lists deleted files.
+      const staleChecksums = metaPaths(root, dirAbs).checksums;
+      let movedTo = null;
+      if (fs.existsSync(staleChecksums)) {
+        movedTo = relativePath(root, `${staleChecksums}.stale-${opts.now.toISOString().replace(/[:.]/g, '-')}`);
+        fs.renameSync(staleChecksums, path.join(root, movedTo));
+      }
+      appendManifestEntry(root, dirAbs, { name: '.checksums-deferred', __removed: false, skipped: true, count: keptEntries.length, staleChecksumsMovedTo: movedTo });
+    }
   }
   return {
-    ok: true,
+    ok: errors.length === 0,
+    errors,
     dryRun,
     dir: relativePath(root, dirAbs),
     policy: finalPlan.options,

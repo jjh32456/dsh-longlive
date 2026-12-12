@@ -16,23 +16,42 @@ function listAutoFiles(root) {
     .map((name) => ({ abs: path.join(dir, name), name, source: 'topics/auto' }));
 }
 
-function listOldDirect(root) {
+function listOldDirectDetailed(root) {
   // Deliberately filesystem-only: scanCards() may write card-audit.jsonl for
   // invalid/sidecar cards, so dry-run must not use it.
   const dir = path.join(root, 'topics');
-  if (!fs.existsSync(dir)) return [];
-  const out = [];
+  if (!fs.existsSync(dir)) return { cards: [], skipped: [] };
+  const cards = [];
+  // F-MEM-13：被跳过/读不出的旧卡以前完全静默（既不迁移、也不进任何账）。
+  const skipped = [];
   for (const name of fs.readdirSync(dir).sort()) {
     if (!name.startsWith('conclusion-t') || !name.endsWith('.md')) continue;
     const abs = path.join(dir, name);
+    const rel = path.join('topics', name).split(path.sep).join('/');
     let text = '';
-    try { text = fs.readFileSync(abs, 'utf8'); } catch { continue; }
-    const frontmatter = (text.match(/^---\s*\n([\s\S]*?)\n---/) ?? [])[1] ?? '';
+    try { text = fs.readFileSync(abs, 'utf8'); } catch (error) {
+      skipped.push({ rel, reason: 'read-failed', code: error?.code ?? null });
+      continue;
+    }
+    // 带 BOM 的卡以前 ^--- 匹配失败 → tags 空 → 被当成非 auto-conclusion 静默丢弃。
+    const normalized = text.replace(/^\uFEFF/, '');
+    const frontmatter = (normalized.match(/^---\s*\n([\s\S]*?)\n---/) ?? [])[1] ?? '';
+    if (frontmatter.trim() === '') {
+      skipped.push({ rel, reason: 'no-frontmatter' });
+      continue;
+    }
     const tags = (frontmatter.match(/^tags:\s*\[([^\]]*)\]/m) ?? [])[1] ?? '';
-    if (!tags.split(',').map((x) => x.trim().replace(/^['"]|['"]$/g, '')).includes('auto-conclusion')) continue;
-    out.push({ abs, name, source: 'topics/conclusion-*', rel: path.join('topics', name).split(path.sep).join('/') });
+    if (!tags.split(',').map((x) => x.trim().replace(/^['"]|['"]$/g, '')).includes('auto-conclusion')) {
+      skipped.push({ rel, reason: 'not-auto-conclusion' });
+      continue;
+    }
+    cards.push({ abs, name, source: 'topics/conclusion-*', rel });
   }
-  return out;
+  return { cards, skipped };
+}
+
+function listOldDirect(root) {
+  return listOldDirectDetailed(root).cards;
 }
 
 function countRecovered(root) {
@@ -134,7 +153,8 @@ export function migrateLegacyA1({ memoryRoot, dryRun = true, now = new Date(), r
     const destDir = path.join(root, '.longlive', 'staging', 'auto-cards');
     plan.push({ kind: 'topics/auto', source: file.abs, sourceRel: path.join('topics', 'auto', file.name).split(path.sep).join('/'), dest: uniqueDest(destDir, file.name) });
   }
-  for (const card of listOldDirect(root)) {
+  const legacyCards = listOldDirectDetailed(root);
+  for (const card of legacyCards.cards) {
     const destDir = path.join(root, '.longlive', 'staging', 'auto-cards', 'legacy-1.8.0');
     plan.push({ kind: 'topics/conclusion-*', source: card.abs, sourceRel: card.rel, dest: uniqueDest(destDir, card.name) });
   }
@@ -142,6 +162,8 @@ export function migrateLegacyA1({ memoryRoot, dryRun = true, now = new Date(), r
     schema: 'a1-legacy-migration/v1', generatedAt: now.toISOString(), memoryRoot: root,
     dryRun, moved: 0, recovered: 0, skipped: 0, items: [], log: path.join(root, '.longlive', 'logs', 'a1-migration.jsonl'),
     receiptPath: null, indexRebuilt: false, totalLegacy: 0,
+    // F-MEM-13：哪些旧卡被跳过、为什么，必须落账（以前一个字都没有）。
+    skippedItems: legacyCards.skipped,
   };
   receipt.recovered = countRecovered(root);
   const marker = readA1Marker(root);

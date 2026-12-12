@@ -342,8 +342,13 @@ export function readVerifiedAutoCards({ memoryRoot } = {}) {
  * `dryRun` performs the same read/dedupe pass without writing.
  */
 export function appendAutoCards({ memoryRoot, records, now = () => new Date(), dryRun = false, skipLock = false, resign = false } = {}) {
-  const root = path.resolve(String(memoryRoot ?? ''));
-  if (root === '') throw new Error('E_MEMORY_ROOT: appendAutoCards requires memoryRoot');
+  // W7A-AC2：先判 memoryRoot 再 resolve。path.resolve(String(undefined ?? '')) 返回 cwd，
+  // 旧代码的 `root === ''` 永远为假（死守卫）——调用方漏传 memoryRoot 时自动卡会按当前
+  // 工作目录解析路径（包括 .longlive 锁与卡文件），而不是 fail-closed 拒绝。
+  if (typeof memoryRoot !== 'string' || memoryRoot.trim() === '') {
+    throw new Error('E_MEMORY_ROOT: appendAutoCards requires memoryRoot');
+  }
+  const root = path.resolve(memoryRoot);
   const run = () => {
     const file = cardsPathOf(root);
     const existingCards = readAutoCards(root);

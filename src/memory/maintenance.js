@@ -20,6 +20,7 @@
 //   forget-pending-<YYYYMMDD>.md         (written here)
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
@@ -28,6 +29,11 @@ import { dayString, isoStamp } from './frontmatter.js';
 import { memoryRootFromConfig, resolveInside, relativePath } from './paths.js';
 import { ensureDir, readState, writeFileAtomic } from './state.js';
 import { memoryConsolidate, autoResolveProposals, proposalBacklog } from './consolidate.js';
+// 2.3.4 D7：常驻巩固扩展块（pending TTL / idle 门 / leader 门 / 报告上限），
+// 复用本文件那一个唯一 timer，不新建调度器。
+import { runConsolidateLite, liteOptionsFromConfig } from './consolidate-lite.mjs';
+// 2.3.4 D7：失败退避复用 catchup.mjs 的 15m/60m/6h，不另造一套并行退避。
+import { CATCHUP_BACKOFF_MS } from './catchup.mjs';
 import { memoryForget } from './forget.js';
 // 2.3.0 W2.3 lane forget：衰减/遗忘调度报告（只读提案；自动链绝不执行立碑/降级）。
 import { runForgetDecayScheduler, redactForgetReportText, scanReportPrivacy } from './forget-scheduler.mjs';
@@ -52,10 +58,18 @@ export const RUN_HISTORY_LIMIT = 30;
 export const DEFAULT_START_DELAY_MS = 500;
 export const MIDNIGHT_PAD_MS = 1000;
 const LOCK_STALE_MS = 10 * 60 * 1000;
+// F-W5-25: the lock carries its holder identity (`host` + `token`) so staleness
+// is decided by liveness, not by age. mtime age is only a fallback for a holder
+// whose pid cannot be checked (foreign host / unreadable record), because a
+// long maintenance run can legitimately hold the lock for longer than 10 min.
+const LOCK_HOST = os.hostname();
 
 export const AUTO_MAINTENANCE_DEFAULTS = Object.freeze({
   enabled: false,
   consolidate: true,
+  // 2.3.4 D7：consolidate-lite 槽（pending TTL / idle 门 / leader 门 / 报告上限）。
+  // 仍然复用同一个 timer；`consolidateLite:false` 只关这一个槽。
+  consolidateLite: true,
   forget: true,
   forgetSuggestions: true,
   // 2.3.0 W2.2：每日冲突候选扫描 + 再巩固对账（conflictScan:false 可关）。
@@ -145,6 +159,16 @@ function emptyState() {
     lastConsolidateReport: null,
     lastConsolidateProposals: null,
     lastConsolidateError: null,
+    // 2.3.4 D7：consolidate-lite 槽的日期键/报告/失败退避。失败时 attempts+1，
+    // nextRetryAt = now + catchup 的 15m/60m/6h；成功才推进日期。
+    lastConsolidateLiteDate: null,
+    lastConsolidateLiteAt: null,
+    lastConsolidateLiteStatus: null,
+    lastConsolidateLiteReport: null,
+    lastConsolidateLiteReportSha: null,
+    lastConsolidateLiteError: null,
+    lastConsolidateLiteAttempts: 0,
+    lastConsolidateLiteNextRetryAt: null,
     // 2.2.0 lane A：提案积压自动处理（consolidate.autoResolveProposals）的每日槽。
     // 2.3.0 lane pipeline（W1-4）：独立日期槽，B1 已跑而 B1b 未跑时启动补跑。
     lastAutoResolveDate: null,
@@ -197,17 +221,20 @@ function normalizeState(raw) {
   state.lastArchiveStateDate = isDay(raw.lastArchiveStateDate) ? raw.lastArchiveStateDate : null;
   state.lastMigrate200Date = isDay(raw.lastMigrate200Date) ? raw.lastMigrate200Date : null;
   state.lastConflictScanDate = isDay(raw.lastConflictScanDate) ? raw.lastConflictScanDate : null;
+  state.lastConsolidateLiteDate = isDay(raw.lastConsolidateLiteDate) ? raw.lastConsolidateLiteDate : null;
   for (const key of [
     'lastConsolidateAt', 'lastConsolidateReport',
     'lastForgetAt', 'lastForgetPending', 'lastForgetSuggestionsAt',
     'lastConclusionDistillAt', 'lastArchiveStateAt', 'lastArchiveStateStatus',
     'lastMigrate200At', 'lastMigrate200Status', 'lastAutoResolveAt',
     'lastConflictScanAt', 'lastConflictScanStatus',
+    'lastConsolidateLiteAt', 'lastConsolidateLiteStatus', 'lastConsolidateLiteReport',
+    'lastConsolidateLiteReportSha', 'lastConsolidateLiteNextRetryAt',
     'lastRunAt', 'lastRunDay', 'lastTrigger',
   ]) {
     if (raw[key] == null || typeof raw[key] === 'string') state[key] = raw[key] ?? null;
   }
-  for (const key of ['lastConsolidateError', 'lastForgetError', 'lastForgetSuggestionsError', 'lastConclusionDistillError', 'lastArchiveStateError', 'lastMigrate200Error', 'lastAutoResolveError', 'lastConflictScanError']) {
+  for (const key of ['lastConsolidateError', 'lastForgetError', 'lastForgetSuggestionsError', 'lastConclusionDistillError', 'lastArchiveStateError', 'lastMigrate200Error', 'lastAutoResolveError', 'lastConflictScanError', 'lastConsolidateLiteError']) {
     const value = raw[key];
     if (value == null) {
       state[key] = null;
@@ -226,6 +253,9 @@ function normalizeState(raw) {
   }
   for (const key of ['lastConsolidateProposals', 'lastForgetPendingCount', 'lastForgetSuggestionsQueued']) {
     if (Number.isFinite(raw[key])) state[key] = raw[key];
+  }
+  if (Number.isFinite(raw.lastConsolidateLiteAttempts) && raw.lastConsolidateLiteAttempts >= 0) {
+    state.lastConsolidateLiteAttempts = Math.floor(raw.lastConsolidateLiteAttempts);
   }
   state.lastConclusionDistillResult = raw.lastConclusionDistillResult
     && typeof raw.lastConclusionDistillResult === 'object'
@@ -263,36 +293,71 @@ function lockPathFor(root) {
 
 /**
  * Best-effort cross-process guard. Multiple sessions can share one memoryRoot;
- * without this, two startup ticks could both run the same day's jobs. The lock
- * is advisory and stale after 10 minutes, so a crashed process cannot block
- * maintenance forever.
+ * without this, two startup ticks could both run the same day's jobs.
+ *
+ * F-W5-25: staleness is decided by holder liveness — same-host `pid` is probed
+ * with signal 0, so a long maintenance run is never evicted after 10 minutes,
+ * and the age limit only applies when the holder cannot be checked (foreign
+ * host, unreadable record). A stale lock is moved aside and re-checked before
+ * deletion, so two contenders cannot both steal it and a re-created lock is
+ * never removed. `release()` only deletes a lock whose token is our own.
  */
+function newLockToken() {
+  return `${process.pid}-${Date.now().toString(36)}-${crypto.randomBytes(8).toString('hex')}`;
+}
+
+function pidIsAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error?.code === 'EPERM') return true;
+    if (error?.code === 'ESRCH') return false;
+    return null;
+  }
+}
+
+function readLockHolder(file) {
+  try {
+    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return value && typeof value === 'object' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function releaseLock(file, token) {
+  const holder = readLockHolder(file);
+  // Never remove a lock another process owns (or one we did not write).
+  if (holder?.token !== token) return false;
+  try {
+    fs.unlinkSync(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function acquireLock(root, { now = new Date() } = {}) {
   const file = lockPathFor(root);
   ensureDir(root, path.dirname(file));
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  const token = newLockToken();
+  for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       const fd = fs.openSync(file, 'wx');
       try {
         fs.writeSync(fd, JSON.stringify({
           pid: process.pid,
+          host: LOCK_HOST,
+          token,
           at: isoStamp(now),
           day: dayString(now),
         }));
       } finally {
         fs.closeSync(fd);
       }
-      return {
-        acquired: true,
-        path: file,
-        release: () => {
-          try {
-            fs.unlinkSync(file);
-          } catch {
-            /* already gone */
-          }
-        },
-      };
+      return { acquired: true, path: file, token, release: () => releaseLock(file, token) };
     } catch (error) {
       if (error?.code !== 'EEXIST') {
         return { acquired: false, reason: 'lock-error', error: errorInfo(error) };
@@ -303,21 +368,41 @@ function acquireLock(root, { now = new Date() } = {}) {
       } catch {
         continue;
       }
-      if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+      const holder = readLockHolder(file);
+      const holderPid = Number(holder?.pid);
+      const foreignHost = typeof holder?.host === 'string' && holder.host !== LOCK_HOST;
+      // alive === true  → 持有者还活着，无论多久都不抢（长任务不会被 10 分钟阈值撞破）。
+      // alive === false → 是死进程；仍等满阈值再抢，保持「崩溃最多阻塞 10 分钟」的旧契约。
+      // alive === null  → 无法判断（异 host / 老格式锁），只按 mtime 年龄判僵死。
+      const alive = foreignHost ? null : pidIsAlive(holderPid);
+      const agedOut = Date.now() - stat.mtimeMs > LOCK_STALE_MS;
+      const stale = agedOut && alive !== true;
+      if (!stale) return { acquired: false, reason: 'locked', holder };
+      // Steal safely: move the stale file aside, then confirm the moved record is
+      // the one we judged stale. Two processes that both judge it stale cannot
+      // both win the rename, and a lock re-created meanwhile is never deleted.
+      const stalePath = `${file}.stale-${process.pid}-${Date.now().toString(36)}`;
+      try {
+        fs.renameSync(file, stalePath);
+      } catch {
+        continue;
+      }
+      const moved = readLockHolder(stalePath);
+      if ((moved?.token ?? null) !== (holder?.token ?? null)) {
         try {
-          fs.unlinkSync(file);
+          if (!fs.existsSync(file)) fs.renameSync(stalePath, file);
+          else fs.unlinkSync(stalePath);
         } catch {
-          /* raced with another cleaner; retry */
+          /* best effort: the winner keeps the lock */
         }
         continue;
       }
-      let holder = null;
       try {
-        holder = JSON.parse(fs.readFileSync(file, 'utf8'));
+        fs.unlinkSync(stalePath);
       } catch {
-        /* unreadable holder is still a live lock */
+        /* best effort */
       }
-      return { acquired: false, reason: 'locked', holder };
+      continue;
     }
   }
   return { acquired: false, reason: 'locked' };
@@ -550,7 +635,12 @@ function runDailyMaintenanceSync({
   const wantConflictScan = config.conflictScan !== false;
   // 2.3.0 lane pipeline（W1-4）：B1b 有独立日期槽，B1 当天跑过而 B1b 没跑时启动补跑。
   const autoCfg = autoResolveOptions(config);
-  const wantAutoResolve = wantConsolidate && autoCfg.enabled !== false;
+  // 2.3.4 D7：autoResolve 默认关——必须显式 enabled===true 才跑；写卡只在
+  // 人工 accept 时发生（autoResolveProposals 的 T1 安全子集也不再默认触发）。
+  const wantAutoResolve = wantConsolidate && autoCfg.enabled === true;
+  // 2.3.4 D7：consolidate-lite 槽（同一 timer 里的一个槽，不是新调度器）。
+  const liteCfg = liteOptionsFromConfig(config);
+  const wantConsolidateLite = wantConsolidate && liteCfg.enabled;
   if (!wantConsolidate && !wantForget && !wantSuggestions && !wantDrafts && !wantArchiveState && !wantMigrate200 && !wantConflictScan) {
     return { ok: true, ran: false, reason: 'disabled', day, trigger };
   }
@@ -561,6 +651,7 @@ function runDailyMaintenanceSync({
     day,
     trigger,
     consolidate: null,
+    consolidateLite: null,
     autoResolve: null,
     forget: null,
     forgetSuggestions: null,
@@ -589,6 +680,7 @@ function runDailyMaintenanceSync({
   let state = read.state;
 
   let needConsolidate = wantConsolidate && state.lastConsolidateDate !== day;
+  let needConsolidateLite = wantConsolidateLite && state.lastConsolidateLiteDate !== day;
   let needAutoResolve = wantAutoResolve && state.lastAutoResolveDate !== day;
   let needForget = wantForget && state.lastForgetDate !== day;
   let needSuggestions = wantSuggestions && state.lastForgetSuggestionsDate !== day;
@@ -596,7 +688,7 @@ function runDailyMaintenanceSync({
   let needArchiveState = wantArchiveState && state.lastArchiveStateDate !== day;
   let needMigrate200 = wantMigrate200 && state.lastMigrate200Date !== day;
   let needConflictScan = wantConflictScan && state.lastConflictScanDate !== day;
-  if (!needConsolidate && !needAutoResolve && !needForget && !needSuggestions && !needDrafts && !needArchiveState && !needMigrate200 && !needConflictScan) {
+  if (!needConsolidate && !needConsolidateLite && !needAutoResolve && !needForget && !needSuggestions && !needDrafts && !needArchiveState && !needMigrate200 && !needConflictScan) {
     return { ...summary, reason: 'already-ran-today', state };
   }
 
@@ -620,6 +712,7 @@ function runDailyMaintenanceSync({
     if (latest.corrupt) summary.corruptState = true;
     state = latest.state;
     needConsolidate = wantConsolidate && state.lastConsolidateDate !== day;
+    needConsolidateLite = wantConsolidateLite && state.lastConsolidateLiteDate !== day;
     needAutoResolve = wantAutoResolve && state.lastAutoResolveDate !== day;
     needForget = wantForget && state.lastForgetDate !== day;
     needSuggestions = wantSuggestions && state.lastForgetSuggestionsDate !== day;
@@ -627,7 +720,7 @@ function runDailyMaintenanceSync({
     needArchiveState = wantArchiveState && state.lastArchiveStateDate !== day;
     needMigrate200 = wantMigrate200 && state.lastMigrate200Date !== day;
     needConflictScan = wantConflictScan && state.lastConflictScanDate !== day;
-    if (!needConsolidate && !needAutoResolve && !needForget && !needSuggestions && !needDrafts && !needArchiveState && !needMigrate200 && !needConflictScan) {
+    if (!needConsolidate && !needConsolidateLite && !needAutoResolve && !needForget && !needSuggestions && !needDrafts && !needArchiveState && !needMigrate200 && !needConflictScan) {
       return { ...summary, reason: 'already-ran-today', state };
     }
 
@@ -636,12 +729,23 @@ function runDailyMaintenanceSync({
       try {
         // 2.3.0 lane pipeline：把 autoResolve 的 maxSpan/maxText 也交给提案生成侧，
         // 让新提案在进积压前就按同一上限切单元（只切提案，不动 journal）。
-        const result = consolidate({}, { memoryRoot: root, now: at, autoResolve: { ...autoCfg } });
+        // 2.3.4 D7：把 lite 上限（窗口 7 天 / 256 条 / 512KB）交给提案生成侧，
+        // 让日常报告不再长到 2.4MB；人工 memory_consolidate 不带 lite，语义不变。
+        // consolidateLite 被显式关掉时也不带 lite（行为退回旧语义，不悄悄收窗）。
+        const result = consolidate({}, {
+          memoryRoot: root,
+          now: at,
+          autoResolve: { ...autoCfg },
+          ...(wantConsolidateLite ? { lite: liteCfg } : {}),
+        });
         const proposals = Array.isArray(result?.proposals) ? result.proposals.length : 0;
         summary.consolidate = {
           status: 'ran',
           reportRel: result?.reportRel ?? null,
           proposals,
+          reportedProposals: result?.reportedProposals ?? proposals,
+          reportTruncated: result?.reportTruncated === true,
+          reportBytes: result?.reportBytes ?? null,
           stateUpdated: result?.stateUpdated === true,
         };
         state.lastConsolidateDate = day;
@@ -659,6 +763,59 @@ function runDailyMaintenanceSync({
       }
     }
 
+    // ---- B1c: 2.3.4 D7 consolidate-lite（同一 timer 里的一个槽） ----------
+    // 职责：pending TTL/上限、idle/leader/headless 门、B1 失败时补跑一次、
+    // 每次运行写一行 gate-log；失败用 catchup 的 15m/60m/6h 退避，不推进日期。
+    if (needConsolidateLite) {
+      try {
+        const retryAtMs = Date.parse(state.lastConsolidateLiteNextRetryAt ?? '');
+        const lite = runConsolidateLite({
+          memoryRoot: root,
+          now: at,
+          day,
+          sessionId: config.sessionId,
+          options: liteCfg,
+          config: { ...config, memoryRoot: root, headless: config.headless === true },
+          generate: needConsolidate && summary.consolidate?.status !== 'ran',
+          retryAt: Number.isFinite(retryAtMs) ? retryAtMs : null,
+          consolidate,
+          logger,
+        });
+        summary.consolidateLite = { ...lite };
+        state.lastConsolidateLiteStatus = lite.status;
+        if (lite.status === 'ran') {
+          state.lastConsolidateLiteDate = day;
+          state.lastConsolidateLiteAt = isoStamp(at);
+          state.lastConsolidateLiteReport = lite.reportRel ?? summary.consolidate?.reportRel ?? null;
+          state.lastConsolidateLiteReportSha = lite.reportSha256 ?? null;
+          state.lastConsolidateLiteError = null;
+          state.lastConsolidateLiteAttempts = 0;
+          state.lastConsolidateLiteNextRetryAt = null;
+        } else if (lite.status === 'failed') {
+          state.lastConsolidateLiteError = { code: lite.reason, message: lite.message ?? '', at: isoStamp(at), day };
+          const attempts = (state.lastConsolidateLiteAttempts ?? 0) + 1;
+          state.lastConsolidateLiteAttempts = attempts;
+          const wait = CATCHUP_BACKOFF_MS[Math.min(attempts - 1, CATCHUP_BACKOFF_MS.length - 1)];
+          state.lastConsolidateLiteNextRetryAt = new Date(at.getTime() + wait).toISOString();
+          warnTo(
+            logger,
+            `[auto-maintenance] consolidate-lite 失败（${lite.reason}）— ${lite.message ?? ''}；${wait}ms 后重试，不推进日期`,
+          );
+        }
+      } catch (error) {
+        summary.consolidateLite = { status: 'failed', ...errorInfo(error) };
+        state.lastConsolidateLiteError = { ...errorInfo(error), at: isoStamp(at), day };
+        const attempts = (state.lastConsolidateLiteAttempts ?? 0) + 1;
+        state.lastConsolidateLiteAttempts = attempts;
+        const wait = CATCHUP_BACKOFF_MS[Math.min(attempts - 1, CATCHUP_BACKOFF_MS.length - 1)];
+        state.lastConsolidateLiteNextRetryAt = new Date(at.getTime() + wait).toISOString();
+        warnTo(
+          logger,
+          `[auto-maintenance] consolidate-lite 抛错（${summary.consolidateLite.code}）— ${summary.consolidateLite.message}；${wait}ms 后重试`,
+        );
+      }
+    }
+
     // ---- B1b: 2.2.0 lane A — 提案积压自动处理 ----------------------------
     // 「全量入库，取舍交给遗忘机制」：维护跑完 consolidate 后，把提案积压自动
     // 消化一部分——只对完全重复/结构异常 reject、对干净无目标段 accept，其余
@@ -669,7 +826,9 @@ function runDailyMaintenanceSync({
     // 成功而 B1b 失败/升级前没跑，当天就再也不会补跑。现在只要当日 B1b 槽未打勾
     // 就补跑（先 B1 后 B1b，顺序不变）；失败不推进日期，下一次启动维护重试。
     if (needAutoResolve) {
-      if (autoCfg.enabled !== false) {
+      // 2.3.4 D7：默认关（wantAutoResolve 已要求显式 enabled===true），
+      // 这里保持同口径，避免两处判断漂移。
+      if (autoCfg.enabled === true) {
         try {
           const auto = autoResolveProposals({
             root,
@@ -919,7 +1078,9 @@ function runDailyMaintenanceSync({
     // 探针失败只告警、不推进日期，下次补跑重试；绝不阻塞对话。
     if (needMigrate200) {
       try {
-        const result = probeMigrationPending({ memoryRoot: root, now: at });
+        // 维护槽是要落 pending.json 的调用方：c24 把 probePending 默认改成 dry-run，
+        // 这里必须显式 write:true（CLI/测试的默认 dry-run 语义不变）。
+        const result = probeMigrationPending({ memoryRoot: root, now: at, write: true });
         if (result && result.ok === true) {
           summary.migrate200 = {
             status: 'ran',
@@ -992,7 +1153,7 @@ function runDailyMaintenanceSync({
     }
 
     // ---- state -------------------------------------------------------------
-    if (!summary.consolidate && !summary.autoResolve && !summary.forget && !summary.conclusionDistill && !summary.archiveState && !summary.migrate200 && !summary.conflictScan && !summary.rotation) {
+    if (!summary.consolidate && !summary.consolidateLite && !summary.autoResolve && !summary.forget && !summary.conclusionDistill && !summary.archiveState && !summary.migrate200 && !summary.conflictScan && !summary.rotation) {
       return { ...summary, reason: 'nothing-to-do', state };
     }
     summary.ran = true;
@@ -1010,6 +1171,10 @@ function runDailyMaintenanceSync({
         forgetSuggestions: summary.forgetSuggestions?.status ?? 'skipped',
         ...(summary.consolidate?.status === 'ran' ? { consolidateReport: summary.consolidate.reportRel } : {}),
         ...(summary.consolidate?.status === 'failed' ? { consolidateError: summary.consolidate.code } : {}),
+        consolidateLite: summary.consolidateLite?.status ?? 'skipped',
+        ...(summary.consolidateLite?.status === 'ran' ? { consolidateLiteReport: summary.consolidateLite.reportRel } : {}),
+        ...(summary.consolidateLite?.status === 'skipped' ? { consolidateLiteReason: summary.consolidateLite.reason } : {}),
+        ...(summary.consolidateLite?.status === 'failed' ? { consolidateLiteError: summary.consolidateLite.code ?? summary.consolidateLite.reason } : {}),
         ...(summary.forget?.status === 'ran' ? { forgetPending: summary.forget.pendingRel } : {}),
         ...(summary.forget?.status === 'failed' ? { forgetError: summary.forget.code } : {}),
         conclusionDistill: summary.conclusionDistill?.status ?? 'skipped',
@@ -1235,6 +1400,8 @@ export const JOURNAL_DIR_REL = 'journal';
 export const JOURNAL_ARCHIVE_REL = '.longlive/archive/journal';
 export const JOURNAL_MANIFEST_REL = '.longlive/archive/journal/manifest.jsonl';
 export const JOURNAL_ROTATE_DEFAULTS = Object.freeze({ afterDays: 30, maxBytes: 2 * 1024 * 1024 });
+export const JOURNAL_ROTATION_STATE_REL = '.longlive/rotation/state.json';
+const JOURNAL_ROTATION_SCHEMA = 'journal-rotation/v1';
 const MONTH_JOURNAL_RE = /^(\d{4})-(\d{2})\.md$/;
 const DAY_JOURNAL_RE = /^(\d{4}-\d{2}-\d{2})\.md$/;
 // 2.3.0 lane pipeline（W1-3）：真实 journal 的行首不是裸日期：
@@ -1266,7 +1433,17 @@ function gzipTo(archiveDir, rel, bytes, now) {
   const gzRel = `${rel}.gz`;
   const gzAbs = path.join(archiveDir, gzRel);
   const gz = zlib.gzipSync(bytes, { level: 9 });
-  fs.writeFileSync(gzAbs, gz);
+  // F-W5-26: gz must be durable before the month file is unlinked — write to a
+  // temp name, fsync, then rename, so a crash never leaves a half-written gz.
+  const tmp = `${gzAbs}.tmp-${process.pid}-${Date.now()}`;
+  const fd = fs.openSync(tmp, 'wx');
+  try {
+    fs.writeSync(fd, gz);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmp, gzAbs);
   return { gzRel, gzAbs, gzBytes: gz.length };
 }
 
@@ -1275,6 +1452,90 @@ function appendRotationManifest(root, row) {
   ensureDir(root, path.dirname(file));
   fs.appendFileSync(file, `${JSON.stringify(row)}\n`, 'utf8');
   return file;
+}
+
+// ---------------------------------------------------------------------------
+// F-W5-26：月→日拆分的幂等账
+//
+// 旧顺序 append → gzip → unlink → manifest 不是幂等的：崩在 append 之后、unlink 之前，
+// 重跑会把整天内容再抄一遍（日文件翻倍、manifest 重复行）。现在以
+// (monthFile, day, sha256(body)) 为幂等键记在 `.longlive/rotation/state.json`；
+// 幂等账本身损坏时不静默清空（先留 .corrupt-* 证据），由「日文件已含该段」兜底。
+// ---------------------------------------------------------------------------
+function rotationStatePathOf(root) {
+  return resolveInside(root, JOURNAL_ROTATION_STATE_REL);
+}
+
+function readRotationState(root) {
+  const file = rotationStatePathOf(root);
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return {
+      ok: true,
+      corrupt: false,
+      days: parsed && typeof parsed.days === 'object' && parsed.days !== null ? parsed.days : {},
+      archives: parsed && typeof parsed.archives === 'object' && parsed.archives !== null ? parsed.archives : {},
+    };
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { ok: true, corrupt: false, days: {}, archives: {} };
+    try {
+      fs.copyFileSync(file, `${file}.corrupt-${isoStamp(new Date()).replace(/[:.]/gu, '-')}`);
+    } catch { /* best effort */ }
+    return { ok: false, corrupt: true, reason: 'rotation-state-unreadable', days: {}, archives: {} };
+  }
+}
+
+function writeRotationState(root, state) {
+  const file = rotationStatePathOf(root);
+  const payload = `${JSON.stringify({ schema: JOURNAL_ROTATION_SCHEMA, days: state.days, archives: state.archives }, null, 2)}\n`;
+  ensureDir(root, path.dirname(file));
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  const fd = fs.openSync(tmp, 'wx');
+  try {
+    fs.writeSync(fd, payload);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmp, file);
+}
+
+/** F-W6-63: 日文件整文件原子写（读旧内容 + 新段 → tmp → 读回校验 → rename）。 */
+function writeDayFileAtomic(root, dayFile, body) {
+  const existing = fs.existsSync(dayFile) ? fs.readFileSync(dayFile, 'utf8') : '';
+  const rel = relativePath(root, dayFile);
+  writeFileAtomic(root, rel, existing + body, { backup: false });
+}
+
+function dayFileAlreadyHasBody(dayFile, body) {
+  const needle = String(body).trim();
+  if (needle === '') return true;
+  try {
+    return fs.readFileSync(dayFile, 'utf8').includes(needle);
+  } catch {
+    return false;
+  }
+}
+
+function manifestHasRow(root, rel, sha256) {
+  const file = resolveInside(root, JOURNAL_MANIFEST_REL);
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return false;
+  }
+  for (const line of text.split('\n')) {
+    if (line.trim() === '') continue;
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (row && row.rel === rel && row.sha256 === sha256 && row.reason === 'month-to-day-split') return true;
+  }
+  return false;
 }
 
 /**
@@ -1312,26 +1573,61 @@ function splitMonthJournal(root, name, now, dryRun) {
   if (groups.size === 0) {
     return { name, ok: false, reason: 'no-dated-lines', lines: lines.length, undated, timeOnlyWithoutDay };
   }
-  const written = [];
-  if (!dryRun) {
-    for (const [day, groupLines] of groups) {
-      const dayFile = path.join(journalDir, `${day}.md`);
-      const body = `${groupLines.join('\n').replace(/\n+$/, '')}\n`;
-      fs.appendFileSync(dayFile, `${fs.existsSync(dayFile) ? '' : ''}${body}`, 'utf8');
-      written.push(`${JOURNAL_DIR_REL}/${day}.md`);
-    }
-    const bytes = fs.readFileSync(abs);
-    const archiveDir = resolveInside(root, JOURNAL_ARCHIVE_REL);
-    const archived = gzipTo(archiveDir, name, bytes, now);
-    fs.unlinkSync(abs);
-    appendRotationManifest(root, {
-      at: isoStamp(now), rel: `${JOURNAL_DIR_REL}/${name}`, gz: archived.gzRel,
-      bytes: bytes.length, gzBytes: archived.gzBytes, sha256: sha256Bytes(bytes),
-      reason: 'month-to-day-split', days: [...groups.keys()].sort(),
-    });
-    return { name, ok: true, split: true, days: [...groups.keys()].sort(), written, archived: archived.gzRel };
+  const days = [...groups.keys()].sort();
+  const planned = days.map((day) => {
+    const body = `${(groups.get(day) ?? []).join('\n').replace(/\n+$/, '')}\n`;
+    return { day, body, bodySha256: sha256Bytes(Buffer.from(body, 'utf8')) };
+  });
+  if (dryRun) {
+    return { name, ok: true, split: true, dryRun: true, days };
   }
-  return { name, ok: true, split: true, dryRun: true, days: [...groups.keys()].sort() };
+  const rotation = readRotationState(root);
+  const written = [];
+  for (const row of planned) {
+    const dayFile = path.join(journalDir, `${row.day}.md`);
+    const key = `${name}|${row.day}|${row.bodySha256}`;
+    // F-W5-26：崩溃窗口（append 完成、unlink 未执行）重跑时，靠幂等键或「日文件已含该段」
+    // 跳过追加，否则整天内容会被再抄一遍。
+    if (!rotation.days[key] && !dayFileAlreadyHasBody(dayFile, row.body)) {
+      // F-W6-63: 之前是直接 append，断电会留半截行，重跑再追加全量 → 残行污染。
+      // 改成整文件原子替换（tmp → 校验 → rename），崩溃时要么旧内容、要么完整新内容。
+      writeDayFileAtomic(root, dayFile, row.body);
+    }
+    rotation.days[key] = { day: row.day, bodySha256: row.bodySha256, at: isoStamp(now) };
+    written.push(`${JOURNAL_DIR_REL}/${row.day}.md`);
+  }
+  writeRotationState(root, rotation);
+
+  const bytes = fs.readFileSync(abs);
+  const sha256 = sha256Bytes(bytes);
+  const rel = `${JOURNAL_DIR_REL}/${name}`;
+  const archiveDir = resolveInside(root, JOURNAL_ARCHIVE_REL);
+  const prior = rotation.archives[name];
+  let gzRel = typeof prior?.gzRel === 'string' ? prior.gzRel : null;
+  if (gzRel === null || prior?.sha256 !== sha256 || !fs.existsSync(path.join(archiveDir, gzRel))) {
+    const archived = gzipTo(archiveDir, name, bytes, now);
+    gzRel = archived.gzRel;
+    rotation.archives[name] = { gzRel, bytes: bytes.length, sha256, at: isoStamp(now) };
+    writeRotationState(root, rotation);
+  }
+  const gzBytes = fs.statSync(path.join(archiveDir, gzRel)).size;
+  // manifest 行先落盘、月文件后 unlink：崩在两者之间时，重跑按 (rel, sha256) 判定该行
+  // 已写过，不会再写第二行（F-W5-26）。
+  if (!manifestHasRow(root, rel, sha256)) {
+    appendRotationManifest(root, {
+      at: isoStamp(now), rel, gz: gzRel,
+      bytes: bytes.length, gzBytes, sha256,
+      reason: 'month-to-day-split', days,
+    });
+  }
+  fs.unlinkSync(abs);
+  // 归档完成：清掉本月幂等账（月文件已不在，账目留着只会无限增长）。
+  delete rotation.archives[name];
+  for (const key of Object.keys(rotation.days)) {
+    if (key.startsWith(`${name}|`)) delete rotation.days[key];
+  }
+  writeRotationState(root, rotation);
+  return { name, ok: true, split: true, days, written, archived: gzRel };
 }
 
 /**

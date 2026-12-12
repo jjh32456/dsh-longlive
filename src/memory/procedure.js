@@ -42,8 +42,11 @@ import { withWriteEvidence as landWithWriteEvidence, UNIMPLEMENTED_CODE as LAND_
 import { MANUAL_SESSION, stampExtras } from './provenance.js';
 import { manifestPath, refreshManifest } from './manifest.js';
 import { appendConflictWith, detectConflicts } from './cards.js';
+// 常量放叶子模块（打断 procedure → land → conclusion-card → index → procedure 的环）。
+import { PROCEDURES_DIR } from './dirs.js';
 
-export const PROCEDURES_DIR = 'procedures';
+// 常量实体在 dirs.js；此处 re-export 保持 `./procedure.js` 旧导入路径可用。
+export { PROCEDURES_DIR };
 export const PROCEDURE_ACTIONS = Object.freeze(['save', 'list', 'get', 'report']);
 export const MAX_STRENGTH = 9;
 export const MAX_SALIENCE = 5;

@@ -61,14 +61,14 @@
 | 心跳 | `src/heartbeat.js` | turn 边界状态机维护 state/turn + 15s 定时/tool touch 刷新已绑定行；`0` 只关定时与 touch | 宿主内 |
 | 记忆存储 | `src/memory/*.js` | 卡片、索引、巩固、遗忘、程序卡、检索 | 宿主内 |
 | 并发/备份（2.3.0） | `src/memory/lock.js`、`backup-retention.mjs`、`state.js` | state 读改写跨进程租约与定向回滚；备份保留（30 天 / ≤2 GiB / sha256 去重 / UTF-8 清单 / 根文件快照）；`crashRecovery:true` 才写 WAL（默认关） | 宿主内 |
-| 记忆闭环（2.3.0） | `src/memory/task-state.mjs`、`conflict-scan.mjs`、`forget-scheduler.mjs`、`index-cache.mjs` | 工作帧 task-state（`.longlive/workframe/current.json`）；写卡后冲突候选 + 每日 B6 扫描；衰减/遗忘提案报告（自动链永不执行）；INDEX 预筛缓存 | 宿主内 |
+| 记忆闭环（2.3.0） | `src/memory/conflict-scan.mjs`、`forget-scheduler.mjs`、`index-cache.mjs` | 写卡后冲突候选 + 每日 B6 扫描；衰减/遗忘提案报告（自动链永不执行）；INDEX 预筛缓存 | 宿主内 |
 | 路径解析 | `src/memory/paths.js` | memoryRoot 五级优先、越界检查、严格模式 | 宿主内 |
 | R1 运行时 | `src/router/runtime.js` | off/shadow/on；只拦 4 个 memory 工具；fail-closed | 宿主内 |
 | 策略 | `src/policy-profile.js` | generic 基线 + 只许收窄的 overlay | 宿主内 |
 | runner | `scripts/auto-truncate-run.ps1` | 校验→关应用→切→验证→重启；退出码 0/2/3/4/5/6 | **宿主外** |
 | CLI | `scripts/truncate-cli.mjs` | 无工具层的最小切口；自带 live 拒绝 | **宿主外** |
 | doctor | `scripts/longlive-doctor.mjs` | 可选依赖/版本/安装计划；默认只读 | **宿主外** |
-| 面板 | `@jjh32456/dsh-longlive-panel@2.1.0` | 六层视图/截断记录/过滤器决策（未并入，显示样例）/影子记录/常驻 Router，只读；#28 `/api/longlive/workframe` 工作帧只读路由（字段级脱敏、缺文件 `E_WORKFRAME_ABSENT`、24h stale） | 独立可选插件 |
+| 面板 | `@jjh32456/dsh-longlive-panel@2.1.0` | 六层视图/截断记录/过滤器决策（未并入，显示样例）/影子记录/常驻 Router，只读；#23 `/api/longlive/frames` 帧栈只读路由保留（2.3.3 起只读取遗留帧文件，无写入方） | 独立可选插件 |
 | 共享大脑活动流 | `src/activity/*`（`sharedBrain.activity`，1.8.0 起默认开启） | 事件级写活动行（同 key ≤1 条/10s；turn/end 写结论行）到 `.longlive/board/activity.jsonl`；agent/pre-step 只注入其他会话的增量（判重/蒸馏/24h 活窗 + 3200 行护栏，超出窗口的行只搬进 `activity-YYYYMM.jsonl` 月档、不删除）；与 `presenceBus` 解耦 | 宿主内（只写记忆根） |
 | 校验器 | `<tools-dir>\ops\tools\verify-truncation.mjs`（本机示例，不在包内） | V1–V7 结构验收；不写不修 | **宿主外** |
 
@@ -127,5 +127,5 @@
 | R1 路由 shadow/on | 已实现，**on 未验收** | `src/router/runtime.js`；runbook §7 D9/D10 未做 |
 | 身份层 / 常驻 Router | **规划中** | README 第三层标"规划中" |
 | scope 打分 / 过滤器 | **规划中** | 面板 `/filter` 返回 `implemented:false` |
-| 2.3.0 并发安全 / 工作帧 / 自动冲突 / 衰减遗忘调度 / 索引幂等 / golden 评测 | 已实现 | `CHANGELOG.md` 2.3.0 段 + `test/task-state.test.mjs`、`test/wave3-index-lane.test.mjs`、`scripts/golden-eval.mjs` |
+| 2.3.0 并发安全 / 自动冲突 / 衰减遗忘调度 / 索引幂等 / golden 评测 | 已实现 | `CHANGELOG.md` 2.3.0 段 + `test/wave3-index-lane.test.mjs`、`scripts/golden-eval.mjs` |
 | 常驻看门进程 / 计划任务 | **未实现** | `scripts/` 无 daemon、无 `Register-ScheduledTask`（`watchdog-230.mjs` 是手动/外部调度的健康检查，不注册计划任务） |

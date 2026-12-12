@@ -92,8 +92,14 @@ export function createAdapterRegistry(adapters = []) {
       const items = []
       const errors = []
       const sources = []
+      // F-w4r-05：未实现 loadData 的 adapter 此前被 `continue` 静默跳过，调用方
+      // 只看到 ok:true 且完全不知道有 adapter 没贡献数据。显式登记到 missing。
+      const missing = []
       for (const adapter of entries.values()) {
-        if (typeof adapter.loadData !== 'function') continue
+        if (typeof adapter.loadData !== 'function') {
+          missing.push({ adapter: adapter.id, kind })
+          continue
+        }
         const result = safeCall(() => adapter.loadData(kind), { ok: false, error: { code: 'E_ADAPTER_DATA', message: `adapter ${adapter.id} loadData 异常` } })
         if (!result || !result.ok) {
           errors.push({ adapter: adapter.id, kind, code: (result && result.error && result.error.code) || 'E_ADAPTER_DATA', message: (result && result.error && result.error.message) || 'adapter 数据不可用' })
@@ -102,7 +108,7 @@ export function createAdapterRegistry(adapters = []) {
         items.push({ adapter: adapter.id, data: result.data, text: result.text || '', sourcePath: result.sourcePath || '' })
         sources.push(adapter.id)
       }
-      return { ok: errors.length === 0, items, sources, errors, degraded: errors.length > 0 }
+      return { ok: errors.length === 0, items, sources, errors, missing, degraded: errors.length > 0 }
     },
     problems,
   }
@@ -111,9 +117,14 @@ export function createAdapterRegistry(adapters = []) {
   return registry
 }
 
-/** 生产默认 registry：engram 是当前唯一样例；其它第三方插件只登记、不建 adapter。 */
-export function createDefaultRegistry() {
-  return createAdapterRegistry([createEngramAdapter()])
+/**
+ * 生产默认 registry：engram 是当前唯一样例；其它第三方插件只登记、不建 adapter。
+ * options 原样转交给 adapter 装配（宿主工具表 tools / invoke 等）；不传则 engram 保持
+ * absent 降级。F-w4r-03：此前这里恒调用 createEngramAdapter() 丢弃 options，导致
+ * adapter 面在生产恒 absent。
+ */
+export function createDefaultRegistry(options = {}) {
+  return createAdapterRegistry([createEngramAdapter(options)])
 }
 
 export const defaultRegistry = createDefaultRegistry()
@@ -124,17 +135,13 @@ export function adapterHealth() {
   return defaultRegistry.healthAll()
 }
 
-export function adapterModes() {
-  return defaultRegistry.probeAll().modes
-}
-
-export function adapterEntries() {
-  return defaultRegistry.list().map((adapter) => ({ id: adapter.id, mode: safeCall(() => adapter.mode, 'absent') }))
-}
-
-export function adapterCall(id, request) {
-  return defaultRegistry.call(id, request)
-}
+// W4R-06（B-P2-13，死代码清理）：这里以前还导出 adapterModes / adapterEntries /
+// adapterCall / planExternalAction / isExternalMemoryAction / isExternalMemoryTool /
+// externalLegacyWriteToolNames，全仓库 0 调用（scripts/、src/、test/ 全量扫描，见
+// _lane-bp213/repro.mjs R1）。无消费者的取用面等于纸面能力：读起来以为第三方适配器
+// 能被调用/被语义判定，实际没有任何路径走到。按 fail-closed 原则删除，而不是留一个
+// 永远不会被调用的“支持”门面。要恢复请连同真实调用点一起提交（doctor 已用
+// adapterHealth 展示适配器状态与模式；其余语义判定没有消费者）。
 
 /** 合并 adapter 提供的路由规则（保留 adapter 侧 _order 以复原原表顺序）。 */
 export function loadAdapterRoutingRules() {
@@ -148,7 +155,7 @@ export function loadAdapterRoutingRules() {
     if (Array.isArray(data.targets)) targets.push(...data.targets)
   }
   errors.push(...loaded.errors)
-  return { ok: errors.length === 0, rules, targets, items: loaded.items, errors, degraded: errors.length > 0 }
+  return { ok: errors.length === 0, rules, targets, items: loaded.items, errors, missing: loaded.missing ?? [], degraded: errors.length > 0 }
 }
 
 /** 合并 adapter 提供的动作别名。 */
@@ -160,14 +167,14 @@ export function loadAdapterAliases() {
     const data = item.data || {}
     if (Array.isArray(data.actions)) actions.push(...data.actions)
   }
-  return { ok: errors.length === 0, actions, errors, degraded: errors.length > 0 }
+  return { ok: errors.length === 0, actions, errors, missing: loaded.missing ?? [], degraded: errors.length > 0 }
 }
 
 /** 把 adapter 的策略片段（forbiddenActions / allowPrefixes）并入一份已校验的 profile。 */
 export function applyAdapterPolicy(policy) {
   const loaded = defaultRegistry.loadData('policy')
   if (!loaded.ok || typeof policy !== 'object' || policy === null) {
-    return { policy, degraded: !loaded.ok, errors: loaded.errors }
+    return { policy, degraded: !loaded.ok, errors: loaded.errors, missing: loaded.missing ?? [] }
   }
   const next = JSON.parse(JSON.stringify(policy))
   const forbidden = new Set(next.rest && Array.isArray(next.rest.forbiddenActions) ? next.rest.forbiddenActions : [])
@@ -179,7 +186,7 @@ export function applyAdapterPolicy(policy) {
   }
   if (next.rest) next.rest.forbiddenActions = [...forbidden]
   if (next.writeScope) next.writeScope.allowPrefixes = [...allowed]
-  return { policy: next, degraded: false, errors: [] }
+  return { policy: next, degraded: false, errors: [], missing: loaded.missing ?? [] }
 }
 
 export function optionalPeerNames() {
@@ -214,35 +221,10 @@ export function pluginEvidencePrefixes() {
 
 // ── 语义判定（核心不关心是哪家插件） ────────────────────────────────
 
-function externalActions() {
-  return defaultRegistry.list().flatMap((adapter) => (adapter.constants && adapter.constants.ACTION_NAMES) || [])
-}
-
-export function isExternalMemoryAction(action) {
-  if (typeof action !== 'string') return false
-  const trimmed = action.trim()
-  if (!trimmed) return false
-  return externalActions().some((name) => trimmed === name) || defaultRegistry.list().some((adapter) => {
-    const prefix = adapter.constants && adapter.constants.ACTION_PREFIX
-    return typeof prefix === 'string' && prefix && trimmed.startsWith(prefix)
-  })
-}
-
 export function isExternalMemoryTarget(target) {
   if (typeof target !== 'string') return false
   const trimmed = target.trim()
   return defaultRegistry.list().some((adapter) => trimmed === adapter.id)
-}
-
-export function isExternalMemoryTool(toolName) {
-  if (typeof toolName !== 'string') return false
-  const trimmed = toolName.trim()
-  return defaultRegistry.list().some((adapter) => {
-    const constants = adapter.constants || {}
-    if ((constants.LEGACY_TOOL_NAMES || []).includes(trimmed)) return true
-    const prefix = constants.TOOL_PREFIX
-    return typeof prefix === 'string' && prefix && trimmed.startsWith(prefix)
-  })
 }
 
 export function isExternalMemoryKind(kind) {
@@ -258,15 +240,6 @@ export function externalActionGroups(group) {
     if (groups && Array.isArray(groups[group])) out.push(...groups[group])
   }
   return [...new Set(out)]
-}
-
-export function planExternalAction(action) {
-  for (const adapter of defaultRegistry.list()) {
-    if (typeof adapter.plan !== 'function') continue
-    const result = safeCall(() => adapter.plan(action), { ok: false, degraded: true, code: 'E_ADAPTER_PLAN' })
-    if (result && result.code !== 'E_ADAPTER_ACTION') return { ...result, adapter: adapter.id }
-  }
-  return { ok: false, degraded: false, code: 'E_ADAPTER_UNKNOWN_ACTION', action }
 }
 
 export function externalProfileEditAction() {
@@ -287,15 +260,6 @@ export function externalWriteToolNames() {
   for (const adapter of defaultRegistry.list()) {
     const constants = adapter.constants || {}
     out.push(...(constants.WRITE_TOOL_NAMES || []))
-  }
-  return [...new Set(out)]
-}
-
-export function externalLegacyWriteToolNames() {
-  const out = []
-  for (const adapter of defaultRegistry.list()) {
-    const constants = adapter.constants || {}
-    out.push(...(constants.LEGACY_WRITE_TOOL_NAMES || []))
   }
   return [...new Set(out)]
 }

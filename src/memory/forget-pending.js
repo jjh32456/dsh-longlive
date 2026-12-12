@@ -43,6 +43,30 @@ function previousItems(previous) {
 }
 
 /**
+ * F-MEM-11：跨 dry-run 的首见日历史（path -> YYYY-MM-DD）。
+ *
+ * 旧实现只从 previous.items 取 firstSeen，而 items 只含「本次 dry-run 的提案」。
+ * 只要某张卡中间有一天没进入提案清单，下一次它再出现时 previous.items 里就没有它，
+ * 于是 firstSeen 被重置成当天——7 天逾期从「首次发现」退化成「最近一次连续出现」，
+ * 永远涨不到 N。这里把首见日独立累积在 state.firstSeenHistory，与 items 的
+ * 「本次提案」语义解耦（不变 state.items 的既有口径）。
+ */
+function firstSeenHistory(previous) {
+  const history = new Map();
+  const recorded = previous?.firstSeenHistory;
+  if (recorded && typeof recorded === 'object' && !Array.isArray(recorded)) {
+    for (const [relPath, firstSeen] of Object.entries(recorded)) {
+      if (typeof relPath === 'string' && relPath !== '' && isDayString(firstSeen)) history.set(relPath, firstSeen);
+    }
+  }
+  // 升级前写下的旧 state 没有 firstSeenHistory：用 items 回填，避免升级当天丢历史。
+  for (const item of previousItems(previous).values()) {
+    if (isDayString(item.firstSeen) && !history.has(item.path)) history.set(item.path, item.firstSeen);
+  }
+  return history;
+}
+
+/**
  * 由本次 dry-run 提案 + 上一次 state 计算 firstSeen / 逾期。
  * 返回 { state, report }：state 写回 memory-state.json；report 供内存返回/报告渲染。
  */
@@ -50,13 +74,17 @@ export function computeForgetPending({ proposals = [], previous = null, today = 
   const day = asDay(today);
   const at = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
   const prior = previousItems(previous);
+  const history = firstSeenHistory(previous);
   const items = [];
   const overdue = [];
   for (const proposal of Array.isArray(proposals) ? proposals : []) {
     const relPath = proposal?.path;
     if (typeof relPath !== 'string' || relPath === '') continue;
     const previousItem = prior.get(relPath);
-    const firstSeen = isDayString(previousItem?.firstSeen) ? previousItem.firstSeen : day;
+    const firstSeen = isDayString(previousItem?.firstSeen)
+      ? previousItem.firstSeen
+      : (history.get(relPath) ?? day);
+    history.set(relPath, firstSeen);
     const sinceFirstSeen = daysBetween(firstSeen, day);
     const daysSinceFirstSeen = Number.isFinite(sinceFirstSeen) ? sinceFirstSeen : 0;
     const item = {
@@ -87,6 +115,8 @@ export function computeForgetPending({ proposals = [], previous = null, today = 
     overdueDays: FORGET_PENDING_OVERDUE_DAYS,
     items,
     overdue,
+    // F-MEM-11：首见日历史（path -> YYYY-MM-DD），跨 dry-run 累积；排序保证字节稳定。
+    firstSeenHistory: Object.fromEntries([...history.entries()].sort((left, right) => left[0].localeCompare(right[0]))),
     escalated,
     escalatedAt: escalated ? isoStamp(at) : (previous?.escalatedAt ?? null),
   };

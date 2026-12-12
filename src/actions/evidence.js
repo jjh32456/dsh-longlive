@@ -7,6 +7,7 @@
 //   - 伪造证据（自己拼 JSON + 假签名）→ 验签失败 `E_HMAC_INVALID`，不落盘、不覆盖真证据。
 // 本模块不读取任何凭据文件，也不把 key 写进返回值。
 
+import fs from 'node:fs';
 import path from 'node:path';
 
 import { hmacHexFor, readJsonFile, sha256Hex, stableStringify, writeJsonAtomic } from './fs.js';
@@ -64,11 +65,15 @@ export function createEvidenceWriter(options = {}) {
       writtenAt: now().toISOString(),
     };
     writeJsonAtomic(file, record);
+    // F-w4r-10: hash the bytes that actually landed on disk (writeJsonAtomic
+    // pretty-prints with a trailing newline), not the in-memory compact JSON.
+    // Otherwise `sha256sum <file>` never matches fileSha256.
+    const fileSha256 = sha256Hex(fs.readFileSync(file));
     return {
       ok: true,
       path: file,
       packageSha256,
-      fileSha256: sha256Hex(JSON.stringify(record)),
+      fileSha256,
     };
   }
 

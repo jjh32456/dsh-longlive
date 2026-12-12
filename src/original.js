@@ -160,9 +160,9 @@ export function buildTurnItems(events) {
     let messageIndex = 0;
     let toolIndex = 0;
     let callIndex = 0;
-    for (const item of items) {
+    for (const [index, item] of items.entries()) {
       item.turn = turn;
-      item.index = items.indexOf(item);
+      item.index = index;
       if (item.kind === 'message') item.messageIndex = messageIndex++;
       else if (item.kind === 'tool') item.toolIndex = toolIndex++;
       else if (item.kind === 'call') item.callIndex = callIndex++;

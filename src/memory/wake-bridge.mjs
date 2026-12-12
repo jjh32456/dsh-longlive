@@ -29,6 +29,8 @@ import path from 'node:path';
 
 import { appendGateLog, canonicalJson } from '../recall/gate-log.mjs';
 import { nextLocalMidnight, MIDNIGHT_PAD_MS } from './maintenance.js';
+import { acquireLease, releaseLease, withSyncLease } from './lock.js';
+import { defaultMemoryRoot, isInsideRoot, memoryError, PATH_CODES } from './paths.js';
 
 /** 模块路径（红队/计数脚本用；唯一生产路径 = src/memory/wake-bridge.mjs）。 */
 export const WAKE_MODULE = 'memory/wake-bridge.mjs';
@@ -144,7 +146,27 @@ export const WAKE_TOOL_DENY = Object.freeze([
   'install',
   'pack',
   'publish',
+  'workflow',
+  'ralph',
+  'learn_meme',
 ]);
+
+/**
+ * F-W7B-099（fail-open 守卫）：记忆写面 / 会话与调度 / 插件管理只允许宿主进程，
+ * 后台唤醒会话唯一允许的记忆通道是 `memory_wake`（propose 由插件核落盘）。
+ * 前缀表兜住未来新增的同类工具：memory_* / schedule_* / session_* / plugin_* / worker_*
+ * 一律拒绝，唯一例外是受控提议通道 memory_wake。
+ */
+export const WAKE_TOOL_DENY_PREFIXES = Object.freeze(['memory_', 'schedule_', 'session_', 'plugin_', 'worker_']);
+
+/** 后台会话是否禁用该工具（拒绝表 + 前缀表；memory_wake 是唯一例外）。 */
+export function isWakeToolDenied(name) {
+  if (typeof name !== 'string' || name.trim() === '') return true;
+  const tool = name.trim();
+  if (tool === WAKE_TOOL_NAME) return false;
+  if (WAKE_TOOL_DENY.includes(tool)) return true;
+  return WAKE_TOOL_DENY_PREFIXES.some((prefix) => tool.startsWith(prefix));
+}
 
 /**
  * 默认值（I2 契约钉住；规格 §6.4 的数字不随环境变）。
@@ -331,6 +353,10 @@ function sha256Hex(text) {
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.trim() !== '';
 }
 
 // ---------------------------------------------------------------------------
@@ -587,8 +613,8 @@ export function normalizeWakeConfig(raw = {}, options = {}) {
       for (const name of src.allowTools) {
         if (typeof name !== 'string' || name.trim() === '') continue;
         const tool = name.trim();
-        if (WAKE_TOOL_DENY.includes(tool)) {
-          note(`allowTools 里的 ${tool} 在被拒表内（拒绝表优先），已忽略`, { key: 'allowTools', tool });
+        if (isWakeToolDenied(tool)) {
+          note(`allowTools 里的 ${tool} 属于记忆写面/会话/调度/插件管理（后台会话永久拒绝），已忽略`, { key: 'allowTools', tool });
           continue;
         }
         if (!allowTools.includes(tool)) allowTools.push(tool);
@@ -632,7 +658,7 @@ export function normalizeWakeConfig(raw = {}, options = {}) {
   const cfg = {
     enabled: src.enabled === true,
     triggers,
-    maxPerDay: clampInt('maxPerDay', WAKE_DEFAULTS.maxPerDay, 1, WAKE_BOUNDS.queueMax > 0 ? 20 : 20),
+    maxPerDay: clampInt('maxPerDay', WAKE_DEFAULTS.maxPerDay, 1, 20),
     cooldownSeconds: clampInt('cooldownSeconds', WAKE_DEFAULTS.cooldownSeconds, 600, 86400),
     timeoutSeconds: clampInt('timeoutSeconds', WAKE_DEFAULTS.timeoutSeconds, 10, 180),
     ticketTtlHours: clampInt('ticketTtlHours', WAKE_DEFAULTS.ticketTtlHours, 1, 24),
@@ -660,10 +686,32 @@ export function normalizeWakeConfig(raw = {}, options = {}) {
 
 /** 六类文件的绝对路径（input 可以是 memoryRoot 或已解析的 paths，幂等）。 */
 export function wakePaths(memoryRoot) {
-  // 数据面路径解析：传 root 字符串或 {root} 均可；已解析的 paths（root+queue+state 三键齐全）原样返回。
-  if (isPlainObject(memoryRoot) && typeof memoryRoot.root === 'string' && typeof memoryRoot.queue === 'string' && typeof memoryRoot.state === 'string') return memoryRoot;
+  // 数据面路径解析：传 root 字符串或 {root} 均可。
+  // 已解析的 paths（root+queue+state 三键齐全）先做越界校验再原样返回——此前原样返回不校验，
+  // `{queue:'C:\\x'}` 可把写入带到记忆根外（F-W7B-100）。
+  if (
+    isPlainObject(memoryRoot) &&
+    isNonEmptyString(memoryRoot.root) &&
+    isNonEmptyString(memoryRoot.queue) &&
+    isNonEmptyString(memoryRoot.state)
+  ) {
+    const root = path.resolve(memoryRoot.root);
+    for (const key of ['root', 'dir', 'queue', 'pending', 'autoAuthz', 'runsDir', 'panel', 'state', 'gateDir']) {
+      const value = memoryRoot[key];
+      if (!isNonEmptyString(value)) continue;
+      if (!isInsideRoot(root, value)) {
+        throw memoryError(
+          PATH_CODES.PATH_OUTSIDE_ROOT,
+          `wake 数据面路径越界：${key}=${value} 不在记忆根 ${root} 内（拒绝写到根外）`,
+        );
+      }
+    }
+    return memoryRoot;
+  }
   const rootInput = isPlainObject(memoryRoot) && typeof memoryRoot.root === 'string' ? memoryRoot.root : memoryRoot;
-  const root = path.resolve(String(rootInput));
+  // 空/缺省 root 落到 <DSH home>/longlive-memory；绝不 path.resolve('') 落进进程 CWD（F-W7B-100）。
+  const trimmed = typeof rootInput === 'string' ? rootInput.trim() : '';
+  const root = trimmed === '' ? defaultMemoryRoot() : path.resolve(trimmed);
   const dir = path.join(root, WAKE_DATA_REL);
   return {
     root,
@@ -824,6 +872,23 @@ export function writeWakePanel(input, panel) {
   return value;
 }
 
+/**
+ * W7A-WB1：票的“有效过期时刻”。新建票一定带 expiresAt（:1709 由 ttlHours 算），但历史行 /
+ * 外部写入的行可能缺这个字段或格式坏掉，四个消费点以前各判各的：
+ *  · buildWakePanel / wakeStatusReport：`Date.parse(x) > now` —— 缺字段 NaN 比较恒 false，
+ *    坏票永不算到期（面板/状态里的 due 计数永远偏低）；
+ *  · pruneQueue / pickTicket：`Number.isFinite(x) && x <= now` —— 缺字段=永不过期，坏票永不清理。
+ * 统一成一把尺：有合法 expiresAt 用它；缺失/坏格式回退到 createdAt + ticketTtlDays；createdAt
+ * 也读不出则视为已过期（判定依据都没有的票不放行、也不留在队列里）。
+ */
+function effectiveExpiryMs(row) {
+  const expiresAt = Date.parse(row?.expiresAt)
+  if (Number.isFinite(expiresAt)) return expiresAt
+  // 有效期读不出 => 视为“已过期”，而不是“永不过期”：fail-closed —— 无法验证有效期的票
+  // 既不能被放行（due 不计数），也不能永远赖在队列里（prune 会清理）。
+  return 0
+}
+
 /** 由队列/待批/runs 重建 panel（写盘；daily reconcile 与每次 run 结束时调用）。 */
 export function buildWakePanel(input, options = {}) {
   const paths = asPaths(input);
@@ -838,7 +903,7 @@ export function buildWakePanel(input, options = {}) {
     if (!['queued', 'failed'].includes(row.status)) continue;
     if (row.status === 'failed' && Number(row.retries ?? 0) >= Number(options.retryMax ?? WAKE_DEFAULTS.retryMax)) continue;
     bumpCount(byKind, String(row.kind ?? 'unknown'));
-    if (Date.parse(row.expiresAt) > now.getTime()) due += 1;
+    if (effectiveExpiryMs(row) > now.getTime()) due += 1;
   }
   const total = queue.filter((row) => ['queued', 'failed', 'running'].includes(row.status)).length;
   const lastRun = state.lastRun ?? (runs[0] ? { runId: runs[0].runId, status: runs[0].status, code: runs[0].code ?? null, at: runs[0].finishedAt ?? null } : null);
@@ -1155,8 +1220,15 @@ export function authorize(proposal, options = {}) {
   if (rel.blast_radius.cards > maxCards || rel.blast_radius.files > Math.max(maxFiles, options.maxFilesPerProposal ?? 0)) {
     return { ok: true, verdict: 'ESCALATE', ruleId: rule.ruleId, ruleHits, code: AUTHZ_CODES.BLAST_RADIUS, reason: `爆炸半径超限（cards ${rel.blast_radius.cards}/${maxCards}，files ${rel.blast_radius.files}）`, proposal: rel };
   }
-  const perRun = Number(options?.usage?.perRun?.[rule.ruleId] ?? 0);
-  const perDay = Number(options?.usage?.perDay?.[rule.ruleId] ?? 0);
+  // F-W7B-103：usage 既接受 {ruleId: n} 映射，也接受调用方的单规则计数（number），
+  // 否则 submitProposal 传数字时 `[ruleId]` 取属性得到 undefined，额度永远为 0（fail-open）。
+  const usageCount = (value, ruleId) => {
+    if (isPlainObject(value)) return Math.max(0, Number(value[ruleId] ?? 0) || 0);
+    if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, value);
+    return 0;
+  };
+  const perRun = usageCount(options?.usage?.perRun, rule.ruleId);
+  const perDay = usageCount(options?.usage?.perDay, rule.ruleId);
   if (perRun >= rule.quota.perRun || perDay >= rule.quota.perDay) {
     return { ok: true, verdict: 'ESCALATE', ruleId: rule.ruleId, ruleHits, code: AUTHZ_CODES.QUOTA_EXCEEDED, reason: `规则 ${rule.ruleId} 额度用尽（本轮 ${perRun}/${rule.quota.perRun}，今日 ${perDay}/${rule.quota.perDay}）`, proposal: rel };
   }
@@ -1192,11 +1264,18 @@ export async function applyProposal(root, proposal, verdict, options = {}) {
     await fsp.mkdir(path.dirname(abs), { recursive: true });
     let beforeSha = null;
     let backup = null;
-    if (fs.existsSync(abs)) {
-      beforeSha = sha256FileSync(abs);
-      if (p?.target?.beforeSha && String(p.target.beforeSha).toLowerCase() !== beforeSha) {
+    const exists = fs.existsSync(abs);
+    beforeSha = exists ? sha256FileSync(abs) : null;
+    // F-W7B-104：调用方给了 beforeSha 就必须校验，文件不存在同样是不符（不能静默创建）。
+    if (p?.target?.beforeSha) {
+      if (!exists) {
+        return { applied: false, code: AUTHZ_CODES.BEFORE_SHA_MISMATCH, reason: `target.beforeSha 不符（期望 ${p.target.beforeSha}，文件不存在）` };
+      }
+      if (String(p.target.beforeSha).toLowerCase() !== beforeSha) {
         return { applied: false, code: AUTHZ_CODES.BEFORE_SHA_MISMATCH, reason: `target.beforeSha 不符（期望 ${p.target.beforeSha}，实际 ${beforeSha}）` };
       }
+    }
+    if (exists) {
       backup = backupName(abs, now);
       await fsp.copyFile(abs, backup);
     }
@@ -1335,9 +1414,8 @@ export function pruneQueue(input, options = {}) {
       continue;
     }
     const createdAt = Date.parse(row.createdAt);
-    const expiresAt = Date.parse(row.expiresAt);
     const tooOld = Number.isFinite(createdAt) && now.getTime() - createdAt > WAKE_BOUNDS.ticketTtlDays * 86400000;
-    const ttlOut = Number.isFinite(expiresAt) && expiresAt <= now.getTime();
+    const ttlOut = effectiveExpiryMs(row) <= now.getTime();
     if (tooOld || ttlOut) {
       expired.push({ id: row.id ?? null, ticketId: row.ticket ?? row.id ?? null, status, retries: Number(row.retries ?? 0) });
       continue;
@@ -1445,9 +1523,11 @@ export function rotateAuthzLog(input, options = {}) {
   const size = Buffer.byteLength(text, 'utf8');
   const rows = readJsonl(paths.autoAuthz);
   const cutoff = now.getTime() - WAKE_BOUNDS.authzDays * 86400000;
+  // F-W7B-107: a row whose ts cannot be parsed is not fresh; keeping it made
+  // aged.length === rows.length always true, so the log could never shrink.
   const aged = rows.filter((row) => {
     const ts = Date.parse(row.ts);
-    return !Number.isFinite(ts) || ts >= cutoff;
+    return Number.isFinite(ts) && ts >= cutoff;
   });
   const needsRotate = lineCount > WAKE_BOUNDS.authzMaxLines || size > WAKE_BOUNDS.fileMaxBytes || aged.length !== rows.length;
   if (!needsRotate && options.force !== true) return { rotated: false, lines: lineCount, kept: rows.length };
@@ -1717,8 +1797,7 @@ export function pickTicket(input = {}, options = {}) {
   const expired = [];
   for (const row of rows) {
     const status = String(row.status ?? 'queued');
-    const expiresAt = Date.parse(row.expiresAt);
-    const ttlOut = Number.isFinite(expiresAt) && expiresAt <= now.getTime();
+    const ttlOut = effectiveExpiryMs(row) <= now.getTime();
     if (status === 'running') continue;
     if (ttlOut) {
       expired.push({ id: row.id, ticketId: row.ticket ?? row.id, reason: 'ttl' });
@@ -1756,14 +1835,21 @@ export function pickTicket(input = {}, options = {}) {
   return { ticket: candidates[0] ?? null, expired };
 }
 
+// F-W7B-110：wake-queue.jsonl 是整份读改写，票据状态迁移必须持同一把写锁。
+function queueLockFile(paths) {
+  return `${paths.queue}.lock`;
+}
+
 function updateTicket(input, ticketId, patch) {
   const paths = asPaths(input.root ?? input.memoryRoot ?? input);
-  const rows = readQueue(paths);
-  const index = rows.findIndex((row) => row?.id === ticketId);
-  if (index < 0) return null;
-  rows[index] = { ...rows[index], ...patch };
-  rewriteJsonl(paths.queue, rows);
-  return rows[index];
+  return withSyncLease(queueLockFile(paths), {}, () => {
+    const rows = readQueue(paths);
+    const index = rows.findIndex((row) => row?.id === ticketId);
+    if (index < 0) return null;
+    rows[index] = { ...rows[index], ...patch };
+    rewriteJsonl(paths.queue, rows);
+    return rows[index];
+  });
 }
 
 /** queued/failed → running。 */
@@ -1784,44 +1870,62 @@ export function markRunning(input = {}, ticketId, options = {}) {
 export function markFailed(input = {}, ticketId, options = {}) {
   const paths = asPaths(input.root ?? input.memoryRoot ?? input);
   const retryMax = Number.isFinite(Number(options.retryMax)) ? Number(options.retryMax) : WAKE_DEFAULTS.retryMax;
-  const row = readQueue(paths).find((item) => item?.id === ticketId);
-  if (!row) return { ok: false, code: WAKE_CODES.TICKET_NOT_FOUND, row: null, expired: false, retries: 0 };
-  const retries = Number(row.retries ?? 0) + 1;
-  const expired = retries >= retryMax;
-  const lastError = {
-    code: options.code ?? WAKE_CODES.UNEXPECTED,
-    message: typeof options.message === 'string' ? options.message : '',
-    at: isoOf(options.now ?? input.now),
-  };
-  if (expired) {
+  let expiredInfo = null;
+  const result = withSyncLease(queueLockFile(paths), {}, () => {
     const rows = readQueue(paths);
-    rewriteJsonl(paths.queue, rows.filter((item) => item?.id !== ticketId));
+    const index = rows.findIndex((item) => item?.id === ticketId);
+    if (index < 0) return { ok: false, code: WAKE_CODES.TICKET_NOT_FOUND, row: null, expired: false, retries: 0 };
+    const row = rows[index];
+    const retries = Number(row.retries ?? 0) + 1;
+    const expired = retries >= retryMax;
+    const lastError = {
+      code: options.code ?? WAKE_CODES.UNEXPECTED,
+      message: typeof options.message === 'string' ? options.message : '',
+      at: isoOf(options.now ?? input.now),
+    };
+    if (expired) {
+      rows.splice(index, 1);
+      expiredInfo = { retries, code: lastError.code };
+    } else {
+      rows[index] = {
+        ...row,
+        status: 'failed',
+        retries,
+        lastError,
+        runId: options.runId ?? row.runId ?? null,
+        failedAt: lastError.at,
+      };
+    }
+    rewriteJsonl(paths.queue, rows);
+    return { ok: true, row: { ...row, retries, status: expired ? 'expired' : 'failed', lastError }, expired, retries };
+  });
+  if (expiredInfo) {
     safeGate(paths, GATE_EVENTS.WAKE_FAIL, {
       decision: 'fail',
       code: WAKE_CODES.TICKET_EXPIRED,
-      reason: `票据 ${ticketId} 失败 ${retries} 次达到 retryMax=${retryMax}`,
-      evidence: [stringifyCounts({ ticketId, retries, code: lastError.code })],
+      reason: `票据 ${ticketId} 失败 ${expiredInfo.retries} 次达到 retryMax=${retryMax}`,
+      evidence: [stringifyCounts({ ticketId, retries: expiredInfo.retries, code: expiredInfo.code })],
     });
-  } else {
-    updateTicket(input, ticketId, { status: 'failed', retries, lastError, runId: options.runId ?? row.runId ?? null, failedAt: lastError.at });
   }
-  return { ok: true, row: { ...row, retries, status: expired ? 'expired' : 'failed', lastError }, expired, retries };
+  return result;
 }
 
 /** running → done/escalated（行从队列移除）。 */
 export function markDone(input = {}, ticketId, options = {}) {
   const paths = asPaths(input.root ?? input.memoryRoot ?? input);
-  const rows = readQueue(paths);
-  const index = rows.findIndex((row) => row?.id === ticketId);
-  if (index < 0) return { ok: false, code: WAKE_CODES.TICKET_NOT_FOUND };
-  const [row] = rows.splice(index, 1);
-  rewriteJsonl(paths.queue, rows);
-  return {
-    ok: true,
-    ticketId,
-    status: options.status ?? 'done',
-    ticket: { ...row, status: options.status ?? 'done', runId: options.runId ?? row.runId ?? null, retries: Number(row.retries ?? 0), finishedAt: isoOf(options.now ?? input.now) },
-  };
+  return withSyncLease(queueLockFile(paths), {}, () => {
+    const rows = readQueue(paths);
+    const index = rows.findIndex((row) => row?.id === ticketId);
+    if (index < 0) return { ok: false, code: WAKE_CODES.TICKET_NOT_FOUND };
+    const [row] = rows.splice(index, 1);
+    rewriteJsonl(paths.queue, rows);
+    return {
+      ok: true,
+      ticketId,
+      status: options.status ?? 'done',
+      ticket: { ...row, status: options.status ?? 'done', runId: options.runId ?? row.runId ?? null, retries: Number(row.retries ?? 0), finishedAt: isoOf(options.now ?? input.now) },
+    };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1978,7 +2082,7 @@ export function installWakeToolPolicy(agentCtx, {
   }
   const deny = Array.isArray(denyNames) ? denyNames.filter((name) => typeof name === 'string' && name !== '') : [];
   const never = new Set(['run_code', 'rpc', 'ptc']);
-  const allow = [...allowedTools].filter((name) => typeof name === 'string' && name !== '' && !never.has(name) && !deny.includes(name));
+  const allow = [...allowedTools].filter((name) => typeof name === 'string' && name !== '' && !never.has(name) && !isWakeToolDenied(name) && !deny.includes(name));
   if (allow.length === 0) throw wakeError(WAKE_CODES.TOOLSET_VIOLATION, '唤醒会话白名单为空（配置错误）');
   const agentId = agent?.id ?? agentCtx?.agent?.id ?? null;
   let disposeRestrict = null;
@@ -1990,6 +2094,7 @@ export function installWakeToolPolicy(agentCtx, {
       if (agentId && exec?.agent && exec.agent.id !== agentId) return undefined;
       if (name === '') return 'tool_denied: missing tool name';
       if (never.has(name)) return `tool_denied: "${name}" 是后台会话永久禁止的通道`;
+      if (isWakeToolDenied(name)) return `tool_denied: "${name}" 属于记忆写面/会话/调度/插件管理（后台会话永久禁止）`;
       if (deny.includes(name)) return `tool_denied: "${name}" 在 hardgate.wake.toolExclude 拒绝表里`;
       if (!allow.includes(name)) return `tool_denied: "${name}" 不在唤醒会话白名单里`;
       return undefined;
@@ -2142,6 +2247,35 @@ function appendAuthzAudit(paths, entry) {
 }
 
 /**
+ * F-W7B-103：读取本 run 与本日的按规则计数，供 authorize 的 quota 门使用。
+ * 本轮计数挂在 run.authzUsage；今日计数持久化在 wake-state.json 的 authzUsage，
+ * 跨进程重启仍有效（否则 dailyAuthz 恒 0，额度门永远放行 = fail-open）。
+ */
+function authzUsageOf(paths, run, now) {
+  const dayKey = dateKeyOf(now);
+  const perRun = isPlainObject(run?.authzUsage) ? { ...run.authzUsage } : {};
+  const state = readWakeState(paths);
+  const stored = isPlainObject(state.authzUsage) && state.authzUsage.dayKey === dayKey && isPlainObject(state.authzUsage.perRule)
+    ? state.authzUsage.perRule
+    : {};
+  return { dayKey, perRun, perDay: { ...stored } };
+}
+
+/** 记录一次 AUTO 判定（本 run + 今日），今日计数原子写回 wake-state。 */
+function recordAuthzUsage(paths, run, ruleId, usage) {
+  if (typeof ruleId !== 'string' || ruleId === '') return;
+  if (run) {
+    run.authzUsage = isPlainObject(run.authzUsage) ? run.authzUsage : {};
+    run.authzUsage[ruleId] = Math.max(0, Number(run.authzUsage[ruleId] ?? 0) || 0) + 1;
+  }
+  const perRule = { ...(isPlainObject(usage?.perDay) ? usage.perDay : {}) };
+  perRule[ruleId] = Math.max(0, Number(perRule[ruleId] ?? 0) || 0) + 1;
+  const state = readWakeState(paths);
+  state.authzUsage = { dayKey: usage?.dayKey ?? dateKeyOf(new Date()), perRule };
+  writeWakeState(paths, state);
+}
+
+/**
  * 提交一条提议给本模块 auto-authz 规则表（AUTO 才写；ESCALATE/DENY 只记账）。
  * 后台会话只能通过 memory_wake propose 通道走到这里；插件核自己做写盘，模型不碰文件。
  */
@@ -2150,17 +2284,16 @@ export async function submitProposal(runtime, run, proposal, options = {}) {
   const now = nowDateOf(options.now ?? runtime.now?.() ?? Date.now());
   const at = isoOf(now);
   const startedAt = Date.now();
+  const usage = authzUsageOf(paths, run, now);
   const result = await authorizeAndApply({
     root: runtime.root,
     proposal,
     rules: runtime.authzRules ?? DEFAULT_RULES,
-    usage: {
-      perRun: run?.usage?.perRun ?? 0,
-      perDay: runtime.dailyAuthz ?? 0,
-    },
+    usage: { perRun: usage.perRun, perDay: usage.perDay },
     now,
     maxFilesPerProposal: runtime.cfg?.maxFilesPerRun ?? WAKE_DEFAULTS.maxFilesPerRun,
   });
+  if (result.verdict === 'AUTO') recordAuthzUsage(paths, run, result.ruleId, usage);
   const entry = {
     ts: at,
     runId: run?.runId ?? null,
@@ -2258,6 +2391,25 @@ export async function runWakeCycle(input = {}) {
   if (!cfg.enabled) return { ok: false, ran: false, code: WAKE_CODES.DISABLED, reason: 'DISABLED' };
   if (runtime.running) return { ok: false, ran: false, code: WAKE_CODES.BUSY, reason: 'BUSY' };
 
+  // F-W7B-113：runtime.running 只是进程内标志（check-then-act 无锁），多进程/多宿主
+  // 仍可并发 drain 双花配额。这里加一把持久 run 租约：跨进程互斥，进程崩溃按 TTL 失效。
+  const runLockFile = path.join(paths.dir, 'run.lock');
+  const claimHolder = `wake-${process.pid}-${randomUUID().slice(0, 8)}`;
+  let claim = null;
+  try {
+    claim = acquireLease(runLockFile, {
+      holder: claimHolder,
+      ttlMs: Math.max(60000, (Number(cfg.timeoutSeconds ?? WAKE_DEFAULTS.timeoutSeconds) + 120) * 1000),
+      waitTimeoutMs: 0,
+    });
+  } catch (error) {
+    if (error?.code === 'E_LOCKED' || error?.code === 'E_LOCK_TIMEOUT') {
+      return { ok: false, ran: false, code: WAKE_CODES.BUSY, reason: 'BUSY', holder: error?.detail?.holder ?? null };
+    }
+    throw error;
+  }
+  try {
+
   // 每次 run 前重探能力（§4）；失败 → 0 会话 0 重试 + 可见。
   const probe = probeWakeCapabilities(runtime, { version: runtime.capabilityVersion, bundleList: runtime.bundleList });
   runtime.capability = probe.capability;
@@ -2324,6 +2476,7 @@ export async function runWakeCycle(input = {}) {
     receiptSha256: null,
   };
   runtime.running = { runId, startedAt };
+  state.running = { runId, holder: claimHolder, startedAt };
   let handle = null;
   let outcome = { ok: false, ran: true, runId, status: 'failed' };
   try {
@@ -2393,6 +2546,7 @@ export async function runWakeCycle(input = {}) {
     } catch (error) {
       run.errors.push({ code: error?.code ?? WAKE_CODES.STORE_WRITE_FAILED, message: String(error?.message ?? error), phase: 'record' });
     }
+    state.running = null;
     try {
       writeWakeState(paths, state);
     } catch {
@@ -2402,6 +2556,9 @@ export async function runWakeCycle(input = {}) {
     runtime.running = null;
   }
   return outcome;
+  } finally {
+    releaseLease(runLockFile, claim.holder);
+  }
 }
 // ---------------------------------------------------------------------------
 // 进程内注册表（按 memoryRoot 解析，同进程多根互不串）
@@ -2747,7 +2904,7 @@ export function registerHardgateWake(ctx, rawCfg = {}, options = {}) {
   if (!bridge.enabled && !upgradeable) return { ...bridge, registered: false, preStep: false, daily: null, capabilityRefresh: async () => false };
 
   const disposers = [];
-  // 1) pre-step 常驻钩子（{prepend:false}：排在 working-frame 等内建注入之后）。
+  // 1) pre-step 常驻钩子（{prepend:false}：排在 recall 等内建注入之后）。
   const handler = async (payload, next) => {
     if (Number(payload?.step ?? 1) !== 1) return next();
     if (isSubagentPayload(payload)) return next();
@@ -2933,8 +3090,7 @@ export function wakeStatusReport(input = {}) {
     if (!['queued', 'failed'].includes(status)) continue;
     if (status === 'failed' && Number(row.retries ?? 0) >= Number(cfg?.retryMax ?? WAKE_DEFAULTS.retryMax)) continue;
     bumpCount(byKind, String(row.kind ?? 'unknown'));
-    const expiresAt = Date.parse(row.expiresAt);
-    if (!Number.isFinite(expiresAt) || expiresAt > now.getTime()) due += 1;
+    if (effectiveExpiryMs(row) > now.getTime()) due += 1;
   }
   const total = queue.filter((row) => ['queued', 'failed', 'running'].includes(String(row.status ?? 'queued'))).length;
   const missingCapability = capability?.code === CAPABILITY_MISSING_CODE;

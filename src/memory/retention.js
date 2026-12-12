@@ -4,8 +4,7 @@
 //   L0 raw events   `.longlive/events/**`、session 日志复制品：通常不可变，
 //                   只能经截断/手术（§4.1.1 分级）；任何常规遗忘路径不得触碰。
 //   L1 distill      `.longlive/distill/**`：合并摘要，保留 gist，旧版 append 不删。
-//   L2 cards/index  卡片、索引、working-frame：可归档但**必须可恢复**；
-//                   working-frame 属宿主私有，永久受保护（不参与 memory_forget）。
+//   L2 cards/index  卡片、索引：可归档但**必须可恢复**。
 //   L3 archive      `.longlive/archive/**`、`epochs/**`、`tombstones.md`：仅纯噪声/重复，
 //                   可恢复可审计；重要事件永禁入。
 //
@@ -24,16 +23,22 @@ import { evaluateRetentionColdGate } from '../retention/cold-gate.mjs';
 export const RETENTION_SCHEMA = 'retention/v1';
 export const RETENTION_LAYERS = Object.freeze(['L0', 'L1', 'L2', 'L3']);
 export const PROTECTED_MANIFEST = '.longlive/protected.json';
-export const FRAMES_DIR = '.longlive/working';
 
 function normRel(value) {
-  return String(value ?? '').replace(/\\/g, '/').replace(/^\/+/, '');
+  // F-MEM-09（P2 wave6）：只 strip 反斜杠/前导斜杠时，`topics/./secret.md` 与
+  // `topics//secret.md` 会被当成不同路径，绕过 exactly-match 的保护名单。
+  // 这里丢弃空段与 `.` 段（保留 `..`，避免把跨目录路径悄悄折叠成受保护路径）。
+  return String(value ?? '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .split('/')
+    .filter((segment) => segment !== '' && segment !== '.')
+    .join('/');
 }
 
 /** Classify a path into a retention layer (pure, no IO). */
 export function retentionLayerOf(relPath) {
   const rel = normRel(relPath);
-  if (rel.startsWith('.longlive/working/')) return 'L2';
   if (rel.startsWith('.longlive/distill')) return 'L1';
   if (rel.startsWith('.longlive/archive/') || rel.startsWith('epochs/') || rel === 'tombstones.md') return 'L3';
   if (rel.startsWith('.longlive/events') || rel.startsWith('.longlive/index/') || rel.startsWith('.longlive/audit/')) return 'L0';
@@ -56,13 +61,30 @@ export function readProtectionManifest(memoryRoot) {
   try {
     raw = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
   } catch {
-    return { present: false, defaultProtected: false, entries: [], file };
+    // D1 (v-e25b): a manifest path that EXISTS but is not a readable regular file
+    // (directory, symlink/other placeholder) is a broken guard, not a missing
+    // manifest. Treat it exactly like a corrupt file so the protection does not
+    // fail open. Only a genuinely absent path keeps the legacy behaviour.
+    let exists = false;
+    try { fs.lstatSync(file); exists = true; } catch { exists = false; }
+    if (exists) {
+      return { present: true, corrupt: true, defaultProtected: true, entries: [], file };
+    }
+    return { present: false, corrupt: false, defaultProtected: false, entries: [], file };
   }
   let parsed;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return { present: false, defaultProtected: false, entries: [], file };
+    // F-W6-36 (P2, wave6): a corrupt manifest must not fail open.  A missing file
+    // keeps the legacy forgettable behaviour above; an unparsable list is a broken
+    // guard, so ordinary L2/L3 cards stay protected.
+    return { present: true, corrupt: true, defaultProtected: true, entries: [], file };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+    || (typeof parsed.entries !== 'undefined' && !Array.isArray(parsed.entries))) {
+    // Parsable but structurally broken: same fail-safe as a corrupt file.
+    return { present: true, corrupt: true, defaultProtected: true, entries: [], file };
   }
   const entries = Array.isArray(parsed?.entries)
     ? parsed.entries.filter((entry) => entry && typeof entry.id === 'string').map((entry) => ({
@@ -77,6 +99,7 @@ export function readProtectionManifest(memoryRoot) {
     : [];
   return {
     present: true,
+    corrupt: false,
     defaultProtected: parsed?.default !== 'allow',
     entries,
     file,
@@ -84,18 +107,25 @@ export function readProtectionManifest(memoryRoot) {
 }
 
 /**
- * Whether a card/path may be forgotten. Frames are always protected (A6: 纳入保留体系),
- * protected entries are protected unless `l2GatePass === true` (fail-safe: false/undefined
- * protect), and an unknown path under L0 is never deletable by the forget path.
+ * Whether a card/path may be forgotten. Protected entries are protected unless
+ * `l2GatePass === true` (fail-safe: false/undefined protect), and an unknown path
+ * under L0 is never deletable by the forget path.
  */
 export function isProtectedPath({ memoryRoot, relPath }) {
   const rel = normRel(relPath);
   if (rel === '') return true;
   const layer = retentionLayerOf(rel);
   if (layer === 'L0') return true;
-  if (rel.startsWith(FRAMES_DIR) || rel.endsWith('.hmac') || rel.endsWith('.lock')) return true;
+  // A6: working frames are live state, never forgettable — even with no
+  // protection manifest present. Ordinary L2/L3 cards keep the legacy
+  // missing-manifest behaviour (forgettable) so existing forget flows work.
+  if (rel === '.longlive/working' || rel.startsWith('.longlive/working/')) return true;
+  if (rel.endsWith('.hmac') || rel.endsWith('.lock')) return true;
   const manifest = readProtectionManifest(memoryRoot);
-  const hit = manifest.entries.find((entry) => entry.id === rel);
+  // Windows 路径大小写不敏感：保护名单匹配统一按 lower-case key 比较，
+  // 否则 topics/Secret.md 的保护条目会被 topics/secret.md 绕过（F-W7B-078）。
+  const relKey = rel.toLowerCase();
+  const hit = manifest.entries.find((entry) => entry.id.toLowerCase() === relKey);
   if (hit) return hit.l2GatePass !== true;
   // C1 fail-safe: absent manifest or protected-by-default means refuse.
   return manifest.defaultProtected === true;

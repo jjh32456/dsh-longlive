@@ -1,7 +1,7 @@
 // src/metrics/prestep-latency.mjs — B3 时延责任归因（pre-step 编排器 observability）
 //
 // 目的：把「思考/回忆时间（t_question → t_evidence_ready）」拆成可归因的阶段：
-//   boot（开机卡）/ shared（共享活动流）/ working（工作帧）/ recall（召回编排）/
+//   boot（开机卡）/ shared（共享活动流）/ working（历史阶段，保留读取）/ recall（召回编排）/
 //   inject（消息合并入 messages）/ budget（召回预算裁剪）
 // 另记 degradations[]：gate 跳过 / embedding 回退 / 零命中 / 预算裁剪 / 异常 fail-open。
 //

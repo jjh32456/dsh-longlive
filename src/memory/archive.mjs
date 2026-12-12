@@ -21,6 +21,7 @@ import crypto from 'node:crypto';
 import { dayString, isoStamp } from './frontmatter.js';
 import { ensureBackup } from '../backup.js';
 import { memoryIndex as rebuildMemoryIndex } from './index.js';
+import { withSyncLease } from './lock.js';
 
 export const BATCH = 'C';
 export const MODULE = 'memory/archive.mjs';
@@ -74,6 +75,26 @@ function resolveRoot(memoryRoot) {
 function insideRoot(root, rel) {
   const abs = path.resolve(root, rel);
   return abs === root || abs.startsWith(root + path.sep);
+}
+
+/** tmp→fsync→rename；失败清 tmp。目标要么不存在，要么是完整内容（崩溃一致性）。 */
+function writeTextDurable(abs, text) {
+  const tmp = `${abs}.tmp-${process.pid}-${Date.now().toString(36)}`;
+  let fd;
+  try {
+    fd = fs.openSync(tmp, 'wx');
+    fs.writeFileSync(fd, text, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(tmp, abs);
+  } catch (error) {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw error;
+  }
 }
 
 function normalizeEdge(edge, now) {
@@ -172,7 +193,7 @@ function ensureFrontmatterHistorical(text) {
     return `---\nlifecycle: historical\n---\n\n${src}`;
   }
   if (/^[ \t]*lifecycle[ \t]*:/m.test(block[1])) {
-    return src.replace(/^([ \t]*lifecycle[ \t]*:[ \t]*).+$/m, '$1historical');
+    return src.replace(/^([ \t]*lifecycle[ \t]*:[ \t]*).+$/gm, '$1historical');
   }
   return `---\n${block[1]}\nlifecycle: historical\n---\n${src.slice(block[0].length)}`;
 }
@@ -198,11 +219,21 @@ export function archiveTurn(input = {}) {
   // staging 清退由 archive-staging.mjs 自己写 `.longlive/archive/staging-expired/`。
   const toRel = `${ARCHIVE_DIR_REL}/${month}/${path.basename(fromRel)}`;
   const toAbs = path.join(root, toRel);
-  if (fs.existsSync(toAbs)) throw archiveError('E_HG_ARCHIVE_MIGRATE_MISMATCH', `归档目标已存在: ${toRel}`);
   const text = fs.readFileSync(abs, 'utf8');
   const next = ensureFrontmatterHistorical(text);
-  fs.mkdirSync(path.dirname(toAbs), { recursive: true });
-  fs.writeFileSync(toAbs, next, 'utf8');
+  // 崩溃残留（目标已写、源未删）重试要能收尾：目标内容一致 = 上次已完成一半，
+  // 继续删源/写边/重建 INDEX，而不是永久拒绝。内容不同才是真冲突。
+  let recovered = false;
+  if (fs.existsSync(toAbs)) {
+    const existing = fs.readFileSync(toAbs, 'utf8');
+    if (existing !== next) {
+      throw archiveError('E_HG_ARCHIVE_MIGRATE_MISMATCH', `归档目标已存在且内容不同: ${toRel}`);
+    }
+    recovered = true;
+  } else {
+    fs.mkdirSync(path.dirname(toAbs), { recursive: true });
+    writeTextDurable(toAbs, next);
+  }
   fs.unlinkSync(abs);
   const edge = appendEdge({
     memoryRoot: root,
@@ -225,6 +256,7 @@ export function archiveTurn(input = {}) {
     ok: true,
     moved: true,
     archived: true,
+    recovered,
     from: fromRel,
     to: toRel,
     bytes: Buffer.byteLength(next, 'utf8'),
@@ -262,39 +294,135 @@ function writeArchiveState(root, state, now) {
   return { path: file, sha256: sha256(text), bytes: Buffer.byteLength(text, 'utf8') };
 }
 
+/** F-MEM-06: 损坏的归档状态先隔离留证，再以空状态继续；绝不静默覆盖。 */
+function quarantineArchiveState(root, detail, now) {
+  const src = path.join(root, ARCHIVE_STATE_REL);
+  if (!fs.existsSync(src)) return null;
+  const dir = path.join(root, '.longlive', 'quarantine');
+  fs.mkdirSync(dir, { recursive: true });
+  const dest = path.join(dir, `archive-state-corrupt-${now.getTime()}.json`);
+  try {
+    fs.renameSync(src, dest);
+  } catch {
+    try {
+      fs.copyFileSync(src, dest);
+      fs.rmSync(src, { force: true });
+    } catch (error) {
+      throw archiveError('E_HG_ARCHIVE_STATE_CORRUPT', `归档状态损坏且无法隔离: ${error?.message ?? error}`);
+    }
+  }
+  return { path: dest, reason: String(detail ?? 'corrupt') };
+}
+
 /**
  * 槽位自动运行：按 slot 记录 lastRunAt，节流；未命中槽表不跑。
  * 传入 rel/cardRel 时才做一次归档移动。
+ *
+ * F-MEM-06：整个「读 state → 跑槽 → 写 state」在跨进程写锁内完成，两个进程同时
+ * 进入时只有一个真正执行；损坏 state 先隔离再继续，不再静默当成「从没跑过」。
  */
 export function maybeAutoRunArchive(input = {}) {
   const root = resolveRoot(input.memoryRoot ?? input.root);
   const now = toDate(input.now);
   const slot = String(input.slot ?? 'manual');
   if (!ARCHIVE_SLOTS.includes(slot)) throw archiveError('E_HG_ARCHIVE_MIGRATE_MISMATCH', `未知归档槽: ${slot}`);
+  const lockFile = path.join(root, '.longlive', 'hardgate', 'archive-state.lock');
+  let outcome;
+  try {
+    outcome = withSyncLease(lockFile, {}, () => runArchiveSlot({ root, now, slot, input }));
+  } catch (error) {
+    if (error?.code === 'E_LOCKED' || error?.code === 'E_LOCK_TIMEOUT') {
+      return { ok: false, code: 'E_HG_ARCHIVE_BUSY', ran: false, reason: 'locked', slot };
+    }
+    throw error;
+  }
+  return outcome;
+}
+
+function runArchiveSlot({ root, now, slot, input }) {
   const interval = Number.isFinite(input.minIntervalMs) ? Math.max(0, Number(input.minIntervalMs)) : ARCHIVE_MIN_INTERVAL_MS;
-  const read = input.lastRun && typeof input.lastRun === 'object' ? { ok: true, state: input.lastRun } : readArchiveState(root);
+  const read = input.lastRun && typeof input.lastRun === 'object'
+    ? { ok: true, state: input.lastRun, corrupt: null }
+    : readArchiveState(root);
+  const quarantined = read.ok === false ? quarantineArchiveState(root, read.corrupt, now) : null;
   const last = read.state?.slots?.[slot] ?? read.state?.lastRunAt ?? null;
   const lastMs = typeof last === 'string' ? Date.parse(last) : NaN;
   if (Number.isFinite(lastMs) && now.getTime() - lastMs < interval) {
-    return { ok: true, ran: false, reason: 'throttled', slot, nextAt: new Date(lastMs + interval).toISOString() };
+    return { ok: true, ran: false, reason: 'throttled', slot, nextAt: new Date(lastMs + interval).toISOString(), quarantined };
   }
   const rel = String(input.rel ?? input.cardRel ?? '').trim();
   let result = null;
   if (rel !== '') result = archiveTurn({ memoryRoot: root, now, rel, reason: `slot:${slot}` });
+  let cleanup = null;
+  try {
+    cleanup = cleanupStaleArchiveTemps({ memoryRoot: root, now });
+  } catch (error) {
+    cleanup = { ok: false, code: error?.code ?? 'E_HG_ARCHIVE_OFFLINE', message: String(error?.message ?? error).slice(0, 200) };
+  }
   const state = {
     ...read.state,
     lastRunAt: isoStamp(now),
     slots: { ...(read.state?.slots ?? {}), [slot]: isoStamp(now) },
   };
   const write = writeArchiveState(root, state, now);
-  return { ok: true, ran: result !== null, reason: result ? 'moved' : 'no-target', slot, result, state: write };
+  return { ok: true, ran: result !== null, reason: result ? 'moved' : 'no-target', slot, result, cleanup, state: write, quarantined };
+}
+
+/**
+ * 扫掉崩溃残留的 `<target>.tmp-<pid>-<ts>`（默认 24h 前，最多 1000 条）。
+ * 只删 basename 含 `.tmp-` 的普通文件；symlink/目录一律跳过。供 maybeAutoRunArchive 调用。
+ */
+export function cleanupStaleArchiveTemps({ memoryRoot, maxAgeMs = 24 * 60 * 60 * 1000, now = new Date(), limit = 1000 } = {}) {
+  const root = resolveRoot(memoryRoot);
+  const cutoff = toDate(now).getTime() - Math.max(0, Number(maxAgeMs) || 0);
+  const max = Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : 1000;
+  const removed = [];
+  let scanned = 0;
+  let truncated = false;
+  function walk(dir) {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const abs = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        walk(abs);
+        continue;
+      }
+      if (!entry.isFile() || !entry.name.includes('.tmp-')) continue;
+      scanned += 1;
+      let stat;
+      try {
+        stat = fs.statSync(abs);
+      } catch {
+        continue;
+      }
+      if (stat.mtimeMs > cutoff) continue;
+      if (removed.length >= max) {
+        truncated = true;
+        continue;
+      }
+      try {
+        fs.unlinkSync(abs);
+        removed.push(path.relative(root, abs).replace(/\\/g, '/'));
+      } catch { /* raced with another cleaner */ }
+    }
+  }
+  walk(root);
+  return { ok: true, root, cutoff: new Date(cutoff).toISOString(), maxAgeMs, scanned, removed: removed.length, removedFiles: removed, truncated };
 }
 
 /**
  * 写守卫：先确认可回滚备份，否则拒写。EPERM/EACCES 等 IO 拒绝一律转 E_HG_BACKUP。
  * 传入 writer 时执行 writer()；否则传入 path+content 时做原子写。
+ * 目标必须落在 memoryRoot 内（绝对路径与 `../` 相对路径都按越界拒写）。
  */
 export function guardWriteArchive(input = {}) {
+  const root = resolveRoot(input.memoryRoot);
   const sessionPath = String(input.sessionPath ?? '').trim();
   if (sessionPath === '') {
     throw archiveError('E_HG_ARCHIVE_OFFLINE', '写守卫缺少 sessionPath：无法确认备份可用，拒写');
@@ -317,12 +445,13 @@ export function guardWriteArchive(input = {}) {
   }
   const target = String(input.path ?? input.cardPath ?? '').trim();
   if (target === '') return { ok: true, backup, written: false };
-  const file = path.isAbsolute(target) ? target : path.resolve(input.memoryRoot ?? process.cwd(), target);
+  const file = path.isAbsolute(target) ? path.resolve(target) : path.resolve(root, target);
+  if (!insideRoot(root, target)) {
+    throw archiveError('E_HG_ARCHIVE_WRONG_VOLUME', `写入目标越出 memoryRoot: ${target}`);
+  }
   const content = String(input.content ?? '');
-  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(tmp, content, 'utf8');
-  fs.renameSync(tmp, file);
+  writeTextDurable(file, content);
   return { ok: true, backup, written: true, path: file, bytes: Buffer.byteLength(content, 'utf8') };
 }
 
@@ -363,7 +492,7 @@ export function enqueueArchiveQueue({ memoryRoot, now = new Date(), code, sha256
   lines.push(JSON.stringify(row));
   const kept = lines.slice(-MAX_QUEUE_LINES);
   fs.writeFileSync(file, `${kept.join('\n')}\n`, 'utf8');
-  return { ok: true, file, rows: kept.length, dropped: lines.length - kept.length + Math.max(0, lines.length - kept.length) };
+  return { ok: true, file, rows: kept.length, dropped: Math.max(0, lines.length - kept.length) };
 }
 
 // ---------------------------------------------------------------------------

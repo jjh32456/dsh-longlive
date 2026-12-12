@@ -319,21 +319,6 @@ export function writeLatestCardAtomic(memoryRoot, card) {
 
 // ------------------------------------------------------------------ audit board
 
-function appendRawLine(file, line) {
-  const dir = path.dirname(file);
-  if (!ensureDir(dir)) return { ok: false, code: 'E_HANDOFF_WRITE' };
-  const fd = fs.openSync(file, 'a');
-  try {
-    fs.writeSync(fd, `${line}\n`, null, 'utf8');
-    try { fs.fsyncSync(fd); } catch { /* best effort */ }
-    return { ok: true };
-  } catch (error) {
-    return { ok: false, code: error?.code ?? 'E_HANDOFF_WRITE' };
-  } finally {
-    try { fs.closeSync(fd); } catch { /* already closed */ }
-  }
-}
-
 /**
  * Append one audit row. No正文, no plaintext cwd — the caller builds the row.
  * Adds the M4 idempotency key `h`, then runs the throttled boundedness trim.

@@ -407,6 +407,24 @@ function readProfile(name, dir = POLICY_PROFILE_DIR) {
   }
 }
 
+// P2/F-w4r-04：adapter 策略片段缺失时不再静默丢弃。核心 profile 仍走原校验路径
+// （validateBase 不变），但返回对象必须带显式 degraded 标志 + 结构化 warnings，
+// 让调用方/doctor 能看见「adapter 片段没并进来」，而不是只留一个可选字段。
+const POLICY_FRAGMENT_DROPPED = 'E_ADAPTER_POLICY_FRAGMENT_DROPPED';
+
+function policyFragmentDegradation(errors) {
+  return {
+    degraded: true,
+    warnings: (Array.isArray(errors) ? errors : []).map((error) => ({
+      code: POLICY_FRAGMENT_DROPPED,
+      severity: 'warning',
+      adapter: error && error.adapter ? error.adapter : 'unknown',
+      cause: error && error.code ? error.code : 'E_ADAPTER_DATA',
+      message: 'adapter 策略片段被丢弃：本应并入的禁动作/写作用域未生效，policy 退回已校验核心 profile',
+    })),
+  };
+}
+
 // options.dir 只给测试用：指向另一份 policies/（URL），用来在 tmp 里放坏文件，
 // 避免套件运行期间往包树写样本（P6 会给包树拍快照）。生产调用不传。
 export function loadPolicyProfile(name = POLICY_PROFILE_DEFAULT, options = {}) {
@@ -421,11 +439,18 @@ export function loadPolicyProfile(name = POLICY_PROFILE_DEFAULT, options = {}) {
     // M2-E：adapter 策略片段（第三方写作用域等）在核心 profile 校验后并入；失败仅降级。
     const patched = applyAdapterPolicy(base);
     if (patched.degraded) {
-      return { ok: true, name, policy: patched.policy, sources: [`${name}.json`], adapterDegraded: patched.errors };
+      return {
+        ok: true,
+        name,
+        policy: patched.policy,
+        sources: [`${name}.json`],
+        adapterDegraded: patched.errors,
+        ...policyFragmentDegradation(patched.errors),
+      };
     }
     const patchedProblem = validateBase(patched.policy, name);
     if (patchedProblem) return patchedProblem;
-    return { ok: true, name, policy: patched.policy, sources: [`${name}.json`] };
+    return { ok: true, name, policy: patched.policy, sources: [`${name}.json`], degraded: false, warnings: [] };
   }
   const overlayRead = readProfile(name, dir);
   if (overlayRead.error) return overlayRead.error;
@@ -437,11 +462,25 @@ export function loadPolicyProfile(name = POLICY_PROFILE_DEFAULT, options = {}) {
   // M2-E：adapter 策略片段并入（失败仅降级，不阻塞核心 profile）。
   const patched = applyAdapterPolicy(policy);
   if (patched.degraded) {
-    return { ok: true, name, policy: patched.policy, sources: [`${POLICY_PROFILE_BASE}.json`, `${name}.json`], adapterDegraded: patched.errors };
+    return {
+      ok: true,
+      name,
+      policy: patched.policy,
+      sources: [`${POLICY_PROFILE_BASE}.json`, `${name}.json`],
+      adapterDegraded: patched.errors,
+      ...policyFragmentDegradation(patched.errors),
+    };
   }
   const patchedProblem = validateBase(patched.policy, name);
   if (patchedProblem) return patchedProblem;
-  return { ok: true, name, policy: patched.policy, sources: [`${POLICY_PROFILE_BASE}.json`, `${name}.json`] };
+  return {
+    ok: true,
+    name,
+    policy: patched.policy,
+    sources: [`${POLICY_PROFILE_BASE}.json`, `${name}.json`],
+    degraded: false,
+    warnings: [],
+  };
 }
 
 export function configurePolicyProfile(name) {

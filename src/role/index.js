@@ -175,7 +175,7 @@ export function registerRole(ctx, config = {}, options = {}) {
     return { enabled: false, hooks, modules, config: cfg, reason: 'no-memory-root', dispose: noop };
   }
 
-﻿  modules.interfaces = createRoleInterfaces({ memoryRoot, now, caller, auditKey });
+  modules.interfaces = createRoleInterfaces({ memoryRoot, now, caller, auditKey });
 
   // 运行期真实调用计数器（任务 激活证据）：只由真实 hook / 注入回调递增。
   const runtime = {

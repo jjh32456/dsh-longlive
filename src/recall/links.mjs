@@ -28,6 +28,8 @@ import {
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 
+import { withSyncLease } from '../memory/lock.js';
+
 export const LINKS_SCHEMA = 'recall-links/v1';
 export const LINKS_DIR_REL = join('.longlive', 'recall');
 export const LINKS_FILE_NAME = 'links.jsonl';
@@ -272,6 +274,7 @@ export function loadLinks({ memoryRoot, cache } = {}) {
     bytes: 0,
     mtimeMs: 0,
     size: 0,
+    sha256: '',
     edges: [],
     bad: 0,
     duplicates: 0,
@@ -293,6 +296,7 @@ export function loadLinks({ memoryRoot, cache } = {}) {
       bytes: Buffer.byteLength(text, 'utf8'),
       mtimeMs: stat.mtimeMs,
       size: stat.size,
+      sha256: sha256(text),
       edges: parsed.edges,
       bad: parsed.bad,
       duplicates: parsed.duplicates,
@@ -449,6 +453,9 @@ export function applyFeedback({ edges, pending, feedback, now = Date.now(), conf
           denyCount: (Number(existing.evidence?.denyCount ?? 0) || 0) + (feedback === 'deny' ? 1 : 0),
           lastAt: at,
           lastUsedAt: at,
+          // 再次使用=衰减时钟重启：否则 applyDecay 的 periods<=applied 保护
+          // 会让这条边此后再也不衰减（F-W6R-01）。
+          decayedPeriods: 0,
           ...(sessionId ? { sessions: uniqSessions(existing.evidence?.sessions, sessionId) } : {}),
         };
         changes.push({ term, cardPath, from, to, delta, reason: feedback });
@@ -595,7 +602,7 @@ function pruneBackups(backupDir) {
  * 落 links-audit.jsonl / backups/（构建器的 --out 用这条）。
  * @returns {{ok:boolean, path:string, bytes:number, sha256:string, backupPath:string|null, error?:string}}
  */
-export function writeLinksStore({ memoryRoot, file = '', edges, now = Date.now(), auditRows = [], backup = true } = {}) {
+export function writeLinksStore({ memoryRoot, file = '', edges, now = Date.now(), auditRows = [], backup = true, baseSha256 = null } = {}) {
   const base = linksPaths(memoryRoot);
   const customFile = String(file ?? '').trim();
   const paths = customFile === ''
@@ -605,28 +612,48 @@ export function writeLinksStore({ memoryRoot, file = '', edges, now = Date.now()
         return { dir, file: customFile, audit: join(dir, LINKS_AUDIT_FILE_NAME), backupDir: join(dir, LINKS_BACKUP_DIR_NAME) };
       })();
   const at = iso(now);
+  const content = serializeLinks(edges);
+  const digest = sha256(content);
+  const auditRowsOut = Array.isArray(auditRows) && auditRows.length > 0 ? auditRows : [{ action: 'write' }];
   try {
-    mkdirSync(paths.dir, { recursive: true });
-    const content = serializeLinks(edges);
-    let backupPath = null;
-    if (backup && existsSync(paths.file)) {
-      mkdirSync(paths.backupDir, { recursive: true });
-      const stamp = at.replace(/[:.]/g, '-');
-      backupPath = join(paths.backupDir, `links-${stamp}.jsonl`);
-      try {
-        copyFileSync(paths.file, backupPath);
-        pruneBackups(paths.backupDir);
-      } catch {
-        backupPath = null; // 备份失败不阻塞主写入，但审计里会记 backup:false
+    // F-W6R-02：整表覆盖写必须持锁；调用方给 snapshot sha 时再校验一次（CAS），
+    // 期间别人写过就拒绝覆盖，让调用方重读重放，而不是静默丢掉刚学的边。
+    return withSyncLease(`${paths.file}.lock`, {}, () => {
+      if (baseSha256 !== null) {
+        const currentSha = existsSync(paths.file) ? sha256(readFileSync(paths.file, 'utf8')) : '';
+        if (currentSha !== baseSha256) {
+          appendClaims(paths.audit, auditRowsOut.map((row) => ({ at, ...row, sha256: digest, stale: true, baseSha256, currentSha })));
+          return {
+            ok: false,
+            stale: true,
+            code: 'E_LINKS_STALE',
+            path: paths.file,
+            bytes: 0,
+            sha256: currentSha,
+            backupPath: null,
+            error: 'E_LINKS_STALE',
+          };
+        }
       }
-    }
-    const tmp = join(paths.dir, `.${LINKS_FILE_NAME}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
-    writeFileSync(tmp, content, 'utf8');
-    renameSync(tmp, paths.file);
-    const digest = sha256(content);
-    const rows = Array.isArray(auditRows) && auditRows.length > 0 ? auditRows : [{ action: 'write' }];
-    appendClaims(paths.audit, rows.map((row) => ({ at, ...row, sha256: digest, edges: Array.isArray(edges) ? edges.length : 0 })));
-    return { ok: true, path: paths.file, bytes: Buffer.byteLength(content, 'utf8'), sha256: digest, backupPath };
+      mkdirSync(paths.dir, { recursive: true });
+      let backupPath = null;
+      if (backup && existsSync(paths.file)) {
+        mkdirSync(paths.backupDir, { recursive: true });
+        const stamp = at.replace(/[:.]/g, '-');
+        backupPath = join(paths.backupDir, `links-${stamp}.jsonl`);
+        try {
+          copyFileSync(paths.file, backupPath);
+          pruneBackups(paths.backupDir);
+        } catch {
+          backupPath = null; // 备份失败不阻塞主写入，但审计里会记 backup:false
+        }
+      }
+      const tmp = join(paths.dir, `.${LINKS_FILE_NAME}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+      writeFileSync(tmp, content, 'utf8');
+      renameSync(tmp, paths.file);
+      appendClaims(paths.audit, auditRowsOut.map((row) => ({ at, ...row, sha256: digest, edges: Array.isArray(edges) ? edges.length : 0 })));
+      return { ok: true, path: paths.file, bytes: Buffer.byteLength(content, 'utf8'), sha256: digest, backupPath };
+    });
   } catch (error) {
     return { ok: false, path: paths.file, bytes: 0, sha256: '', backupPath: null, error: String(error?.code ?? error?.message ?? error) };
   }
@@ -660,12 +687,28 @@ export function runLinkMaintenance({ memoryRoot, store, now = Date.now(), config
     const decayed = applyDecay(store.edges, { now, config: cfg });
     if (decayed.changes.length === 0) return { ok: false, skipped: true, reason: 'no-change' };
     const capped = enforceCaps(decayed.edges, cfg);
-    const written = writeLinksStore({
+    let written = writeLinksStore({
       memoryRoot,
       edges: capped.edges,
       now,
+      baseSha256: store.sha256 ?? null,
       auditRows: [{ action: 'decay', sessionId, changes: decayed.changes, dropped: capped.dropped }],
     });
+    if (written.code === 'E_LINKS_STALE') {
+      // 期间别人写过：重读一次、重算衰减、再写一次（有界，不无限重试）。
+      const fresh = loadLinks({ memoryRoot });
+      if (fresh.error || fresh.writable === false) return { ok: false, skipped: true, reason: 'not-writable' };
+      const retryDecay = applyDecay(fresh.edges, { now, config: cfg });
+      const retryCapped = enforceCaps(retryDecay.edges, cfg);
+      written = writeLinksStore({
+        memoryRoot,
+        edges: retryCapped.edges,
+        now,
+        baseSha256: fresh.sha256 ?? null,
+        auditRows: [{ action: 'decay', sessionId, changes: retryDecay.changes, dropped: retryCapped.dropped, retried: true }],
+      });
+      return { ok: written.ok === true, written, changes: retryDecay.changes };
+    }
     return { ok: written.ok === true, written, changes: decayed.changes };
   } catch (error) {
     return { ok: false, error: String(error?.code ?? error?.message ?? error) };

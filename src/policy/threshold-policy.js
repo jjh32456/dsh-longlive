@@ -59,7 +59,9 @@ export const TRUNCATE_DEFAULTS = Object.freeze({
 
 export function evaluateFoldTrigger({ inputTokens, triggerTokens = FOLD_TRIGGER_TOKENS } = {}) {
   const input = finiteNonNegative(inputTokens, 'inputTokens');
-  return { triggered: input >= triggerTokens, inputTokens: input, triggerTokens };
+  // F-W3b-14: triggerTokens 之前直接参与比较，'abc' 之类会被静默当成 false。
+  const trigger = finiteNonNegative(triggerTokens, 'triggerTokens');
+  return { triggered: input >= trigger, inputTokens: input, triggerTokens: trigger };
 }
 
 export const THRESHOLD_DEFAULTS = Object.freeze({
@@ -116,7 +118,10 @@ export function classifyFoldFailure(reason) {
 }
 
 export function foldRetrySchedule({ turn = 0, now = Date.now() } = {}) {
-  return { retryTurn: Number(turn) + FOLD_RETRY_MIN_TURNS, retryAt: Number(now) + FOLD_RETRY_MIN_MS };
+  // F-W3b-14: turn/now 之前走 Number()，字符串输入产出 retryTurn: NaN，调度器静默失效。
+  const turnNumber = finiteNonNegative(turn, 'turn');
+  const nowNumber = finiteNonNegative(now, 'now');
+  return { retryTurn: turnNumber + FOLD_RETRY_MIN_TURNS, retryAt: nowNumber + FOLD_RETRY_MIN_MS };
 }
 
 export function thresholdEnforceability() {

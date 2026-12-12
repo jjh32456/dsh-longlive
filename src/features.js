@@ -23,7 +23,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-import { collectOpenCard, resolveMemoryRoot } from './identity/handover.js';
+import { collectOpenCard as defaultCollectOpenCard, deriveCardFailure, resolveMemoryRoot } from './identity/handover.js';
 import {
   claimCardMarker,
   finalizeCardMarker,
@@ -42,14 +42,8 @@ import {
   placeAfterFirstHuman,
   sameMessageOrder,
 } from './identity/inject-position.js';
-import {
-  composePreStepBlocks,
-  createWorkingFrameStore,
-  insertWorkingMessage,
-  updateFrameFromMessages,
-} from './memory/working-frame.js';
 import { apply as applyAutoRecall } from './recall/index.js';
-import { startPrestepPhase } from './metrics/prestep-latency.mjs';
+import { registerRecallForceGuard } from './recall/force-guard.mjs';
 import { createBus, normalizeSessionId, shouldAckOnTurnEnd } from './bus/bus.mjs';
 import { createMaintenanceScheduler } from './memory/maintenance.js';
 import { registerDailyHealth } from './memory/memory-health.mjs';
@@ -196,7 +190,7 @@ export function normalizeFeatureConfig(config = {}) {
   // 既有 defaults 快照（feature-flags deepEqual）逐字节不变。
   if (wake) normalized.hardgate = { wake: { ...wake } };
   // 2.3.0 lane pipeline（W1-4）：autoResolve 单元上限 raw 透传（不新增 schemastery
-  // 叶子，config schema 153 节点锁不变；同 2.1.0 continuity/readGate 与 hardgate.wake
+  // 叶子，config schema 153 节点锁不变；同 2.1.0 readGate 与 hardgate.wake
   // 的做法）。profile 可写顶层 `autoResolve.{maxSpan,maxText}` 或
   // `autoMaintenance.autoResolve.*`，顶层优先；这里只浅拷贝原样透传，数值钳制仍在
   // consolidate.js 的 autoUnitLimits（默认 10 行 / 800 字）。不带该键时输出形状不变。
@@ -266,11 +260,28 @@ function keyOf(agent) {
  * to write handover drafts.
  */
 function registerIdentityCard(ctx, cfg, memoryRoot, warn) {
+  // 调试用：允许把 collectOpenCard 换成别的实现（默认就是 handover 的那个）。生产路径不受影响。
+  const collectOpenCard = typeof cfg.collectOpenCard === 'function' ? cfg.collectOpenCard : defaultCollectOpenCard;
   const states = new Map();
+  // 记忆根的真实路径：warn 里要用真路径，不是配置原文。
+  const memoryRootText = () => {
+    try {
+      return memoryRoot ? path.resolve(memoryRoot) : resolveMemoryRoot({});
+    } catch {
+      return '(未解析)';
+    }
+  };
+  // 失败必记、成功不刷屏：同一会话同一原因码只记一次，走 logger.warn，不受任何 info 开关限制。
+  const warnEmptyOnce = (state, code, detail) => {
+    const token = String(code);
+    if (state.emptyWarned.has(token)) return;
+    state.emptyWarned.add(token);
+    warn(`[identity-card] ${code}: 第 1 步无法注入开机卡，下一轮重试并重新生成 — ${detail} | memoryRoot=${memoryRootText()}`);
+  };
   const stateFor = (key) => {
     let state = states.get(key);
     if (!state) {
-      state = { card: null, opened: false, warned: false, markerWarned: false };
+      state = { card: null, opened: false, warned: false, markerWarned: false, emptyWarned: new Set() };
       states.set(key, state);
     }
     return state;
@@ -308,7 +319,13 @@ function registerIdentityCard(ctx, cfg, memoryRoot, warn) {
       return next();
     }
     const marker = readCardMarker({ memoryRoot: markerRoot, sessionId });
-    if (marker.ok && marker.exists) return next();
+    let staleMarker = null;
+    if (marker.ok && marker.exists) {
+      const openedAt = Date.parse(marker.marker?.openedAt ?? '');
+      const staleAfterMs = Number.isFinite(Number(cfg.reinjectAfterMs)) ? Number(cfg.reinjectAfterMs) : 30 * 60 * 1000;
+      if (!Number.isFinite(openedAt) || Date.now() - openedAt < staleAfterMs) return next();
+      staleMarker = marker;
+    }
     if (!marker.ok) {
       // 读/解析失败、sessionId 对不上：fail-closed 到「不重复注入」。
       if (!state.markerWarned) {
@@ -316,6 +333,11 @@ function registerIdentityCard(ctx, cfg, memoryRoot, warn) {
         warn(`[identity-card] 开机标记不可用（${marker.code ?? 'E_MARKER'}），跳过注入以免重复。`);
       }
       return next();
+    }
+
+    if (staleMarker) {
+      // 长间隔/会话恢复后重开一次：释放旧标记，下面 claimCardMarker 会重新抢占。
+      releaseCardMarker(staleMarker);
     }
 
     if (state.card === null) {
@@ -332,16 +354,30 @@ function registerIdentityCard(ctx, cfg, memoryRoot, warn) {
           recentBudgetChars: cfg.recentBudgetChars,
           handoffSummary: cfg.handoffSummary,
         });
-        state.card = typeof card?.text === 'string' ? card.text : '';
-      } catch (error) {
-        state.card = '';
-        if (!state.warned) {
-          state.warned = true;
-          warn(`[identity-card] 开机卡生成失败：${error?.code ?? error?.message ?? error}`);
+        const text = typeof card?.text === 'string' ? card.text : '';
+        // 空卡不缓存：state.card 保持 null，下一个 pre-step 重新生成。
+        // 「有正文但五节全缺」也算空卡（hollowIsEmpty），否则那张「未配置」形的卡会占住唯一一次注入机会。
+        const failure = deriveCardFailure(card, { hollowIsEmpty: true });
+        if (failure) {
+          // 失败必记：logger.warn，不受任何 info 开关限制；同一会话同一原因只记一次。
+          warnEmptyOnce(state, failure.code, `原因=${failure.reason} | statePath=${failure.statePath ?? '(默认)'}`);
+          // 空卡不占 marker：否则下一轮 readCardMarker 直接放行，重试永远到不了。
+          const failed = claimCardMarker({ memoryRoot: markerRoot, sessionId });
+          if (failed.ok) releaseCardMarker(failed);
+          // 空卡直接放行、不注入；state.card 仍是 null，下一个 step 1 重新生成。
+          return next();
+        } else {
+          state.card = text;
         }
+      } catch (error) {
+        // 生成抛错同样不缓存、不占 marker：下一轮照样重试，且必须留下告警。
+        warnEmptyOnce(state, 'CARD_BUILD_FAILED', `原因=collectOpenCard 抛错：${error?.code ?? error?.message ?? error} | statePath=${cardPath ?? '(默认)'}`);
+        const failed = claimCardMarker({ memoryRoot: markerRoot, sessionId });
+        if (failed.ok) releaseCardMarker(failed);
       }
     }
-    if (state.card.trim() === '') return next();
+    // 空卡走到这里：不注入，留给下一轮。（原来这里还有一行 state.card.trim() 的早退判断，
+    // 空串已在上面判过，留着只会掩盖入口。）
 
     const createUserMessage = await resolveUserMessageFactory(cfg.createUserMessage);
     if (!createUserMessage) return next();
@@ -445,7 +481,22 @@ function registerPresenceBus(ctx, cfg, memoryRoot, warn) {
 
       state.bus ??= createBus({ root, sessionId, memoryRoot: memoryRoot ?? undefined });
       const pending = state.bus.poll({ since: 0, limit: 100 });
+      const control = pending.messages.filter((message) => message.kind === 'control');
       const messages = pending.messages.filter((message) => message.kind !== 'control');
+      // W7A-FT1：control 消息既不入 spool 也不回显，但必须 ack —— 以前直接 filter 掉、
+      // 从不 ack，bus 的 inbox 里它们永远 pending：poll(since:0, limit:100) 每轮先返回这批
+      // 控制消息（按 ts 排序），100 条就占满分页窗，真正的 note/conclusion 永远取不到；
+      // 而且后续 poll 会无限重复消费同一批 control。控制消息本来就是“通知已送达即丢弃”，
+      // ack 才是唯一会让它退出的动作。
+      for (const message of control) {
+        try {
+          state.bus.ack(message.id);
+        } catch (error) {
+          if (error?.code !== 'E_NOT_FOUND') {
+            warn(`[presence-bus] control ack 失败 ${message.id}: ${error?.code ?? error?.message ?? error}`);
+          }
+        }
+      }
       if (messages.length === 0) return;
 
       const spoolDir = path.join(root, 'spool');
@@ -617,80 +668,6 @@ function registerSurgeryReceipt(ctx, receipt, warn, { memoryRoot = null } = {}) 
  * for a single startup log line; with every flag off it touches nothing.
  */
 
-/**
- * v2.6.4 §14.2 连续性：pre-step 注入未过期的 working-frame（≤300 字）。
- * 注入顺序由 handler 注册顺序保证：[boot, shared, working, recall]；本函数在
- * autoRecall 之前注册（同一 append 语义），working 块因此出现在 recall 之前。
- * 过期帧不注入（标 stale，不删）；时钟回拨 fail closed 后静默跳过。
- */
-function registerWorkingFrame(ctx, options = {}) {
-  const memoryRoot = options.memoryRoot ?? null;
-  const warn = typeof options.warn === 'function' ? options.warn : () => {};
-  if (!memoryRoot) return false;
-  let store = null;
-  try {
-    store = createWorkingFrameStore({
-      memoryRoot,
-      now: options.now,
-      monoNow: options.monoNow,
-    });
-  } catch (error) {
-    warn(`[working-frame] 初始化失败（${error?.code ?? error?.message ?? error}），跳过注入。`);
-    return false;
-  }
-  ctx.on('agent/pre-step', async (payload, next) => {
-    if (Number(payload?.step) !== 1) return next();
-    if (isSubagent(payload?.agent)) return next();
-    const decision = await next();
-    if (!decision || decision.kind === 'reject' || !Array.isArray(decision.messages)) return decision;
-    const sessionId = keyOf(payload.agent);
-    const turn = Number.isInteger(payload?.turn) ? payload.turn : 0;
-    // B3: working phase = frame lookup + injection + next-turn focus update (timing only).
-    const workPhase = startPrestepPhase(sessionId, turn, 'working');
-    try {
-      let block = null;
-      try {
-        block = store.frameForInjection({ sessionId });
-      } catch (error) {
-        warn(`[working-frame] 注入判定失败（${error?.code ?? error?.message ?? error}）。`);
-        return decision;
-      }
-      let message = null;
-      if (block && block.inject === true && typeof block.text === 'string' && block.text.trim() !== '') {
-        try {
-          // 任务: composePreStepBlocks has a REAL production call point (order [boot, shared, working, recall]).
-          const composed = composePreStepBlocks([{ kind: 'working', text: block.text }]);
-          const workingText = composed[0]?.text ?? block.text;
-          message = assertInjectionSource({
-            id: `working-frame-${randomUUID()}`,
-            role: 'user',
-            content: [{ type: 'text', text: workingText }],
-            source: injectionSource(),
-          });
-        } catch (error) {
-          warn(`[working-frame] 注入消息被拒绝（${error?.code ?? error?.message ?? error}）。`);
-          message = null;
-        }
-      }
-      // EA-05: this turn's focus is recorded for the NEXT turn (real caller, always runs).
-      try {
-        updateFrameFromMessages({
-          store,
-          sessionId,
-          messages: Array.isArray(decision.messages) ? decision.messages : (payload?.messages ?? []),
-          turn,
-        });
-      } catch (error) {
-        warn(`[working-frame] 焦点更新失败（${error?.code ?? error?.message ?? error}）。`);
-      }
-      // EA-04: real order [boot, shared, working, recall].
-      return message === null ? decision : { ...decision, messages: insertWorkingMessage(decision.messages, message) };
-    } finally {
-      try { workPhase.end(); } catch { /* timing only */ }
-    }
-  });
-  return true;
-}
 
 /** Pure activation switch resolver (任务 A1): default ON, explicit false / env = kill switch. */
 export function resolveActivationSwitches(config = {}, options = {}, env = process.env) {
@@ -769,9 +746,8 @@ export function registerFeatures(ctx, config = {}, options = {}) {
 
   // 02 跨会话交接卡（handoff）：默认关闭（字面 enabled:true 才注册）；独立 kill
   // switch DSH_LONGLIVE_DISABLE_HANDOFF=1 → normalizeHandoffConfig 里置 enabled:false。
-  // 注册顺序在 identityCard/proactive 之后、workingFrame 之前：pre-step 里它在
-  // boot/shared 之后 splice，workingFrame 再包一层，于是注入相对序为
-  // [真 user, 开机卡, 共享大脑提示, 交接卡, 工作帧, 自动想起]（V6 只断言相对序）。
+  // 注册顺序在 identityCard/proactive 之后：pre-step 里它在 boot/shared 之后 splice，
+  // 于是注入相对序为 [真 user, 开机卡, 共享大脑提示, 交接卡, 自动想起]（V6 只断言相对序）。
   // 没有 memoryRoot 时 warn-skip（对齐 sharedBrain/autoMaintenance 的写法）。
   if (cfg.handoff.enabled) {
     if (!memoryRoot) {
@@ -796,18 +772,6 @@ export function registerFeatures(ctx, config = {}, options = {}) {
     }
   }
 
-  // v2.6.4 连续性最小集：working-frame 只随 memoryV2 开启（默认 off）；
-  // 注册顺序在 identityCard 之后、autoRecall 之前 => 注入顺序 [boot, shared, working, recall]。
-  if (memoryV2On && options.workingFrame !== false) {
-    try {
-      if (registerWorkingFrame(ctx, { memoryRoot, warn, now: options.now, monoNow: options.monoNow })) {
-        enabled.push('workingFrame');
-      }
-    } catch (error) {
-      warn(`[working-frame] 注册失败（${error?.code ?? error?.message ?? error}）`);
-    }
-  }
-
   // M04：硬门 handler 恒注册（kill switch 也是注册态）。
   // autoRecall.enabled=false 不再「不挂钩子」——apply() 里 handler 恒挂，交给 brain 走
   // killswitch 分支：注入「硬门已被关闭（配置）」告警块 + gate-log decision=disabled。
@@ -825,13 +789,10 @@ export function registerFeatures(ctx, config = {}, options = {}) {
     // A3/A4：embedding 是 autoRecall 的一个可选后端，不属于 normalizeFeatureConfig
     // 的三块开关（feature-flags 的既有 deepEqual 锁死了那个输出形状）。
     if (config.embedding && typeof config.embedding === 'object') recallConfig.embedding = config.embedding;
-    // 1.8.8 M2：强制触发 + 链路学习。两个键都从 raw profile 配置读：
-    //   autoRecall.forceOnUserMessage（默认 true；显式 false 回落 1.8.7）
-    //   recall.links.（默认开启；links.enabled:false 回落 1.8.7）
-    // 不进 normalizeFeatureConfig 的输出形状（1.8.7 的 deepEqual 锁死了那个形状），
-    // recall 也不声明 schemastery 节点（settings schema 节点数保持不变）。
+    // 2.4.1：forceOnUserMessage 已废弃（谓词是唯一触发规则），不再透传。
+    // recall.links 仍从 raw profile 配置读；不进 normalizeFeatureConfig 的输出形状
+    // （1.8.7 的 deepEqual 锁死了那个形状），recall 也不声明 schemastery 节点。
     const rawAutoRecall = config.autoRecall && typeof config.autoRecall === 'object' ? config.autoRecall : {};
-    if (rawAutoRecall.forceOnUserMessage !== undefined) recallConfig.forceOnUserMessage = rawAutoRecall.forceOnUserMessage;
     // 2026-11-26 红队复攻 P2-5：privacyPolicy 也走 raw 透传（'drop' 默认 / 'title' 只遮摘要；
     // 标题与路径命中在任何策略下都整卡丢弃）。recall-core 内部归一化，其余值一律回落 drop。
     if (rawAutoRecall.privacyPolicy !== undefined) recallConfig.privacyPolicy = rawAutoRecall.privacyPolicy;
@@ -849,10 +810,15 @@ export function registerFeatures(ctx, config = {}, options = {}) {
       recallConfig.archiveStatePath = rawRecall.archiveStatePath;
     }
     if (rawRecall.archiveFailOpen !== undefined) recallConfig.archiveFailOpen = rawRecall.archiveFailOpen;
-    // 2.1.0（集成 lane）：连续性 volatile / MemoryReader 索引开关走 raw profile 透传
+    // 2.1.0（集成 lane）：MemoryReader 索引开关走 raw profile 透传
     // （不扩 normalizeFeatureConfig 输出形状与 schemastery 节点数，153 节点锁不变）。
-    if (rawRecall.continuity && typeof rawRecall.continuity === 'object') recallConfig.continuity = rawRecall.continuity;
     if (rawRecall.readGate && typeof rawRecall.readGate === 'object') recallConfig.readGate = rawRecall.readGate;
+    // BRAIN-FIT L0（2.4.0）：整块 raw 透传（默认关；enabled===true 才启用）。
+    // D-01 裁决：config.js 不声明 schemastery 叶子（节点数锁 168 不变），本块是**唯一**入口。
+    // 与上一行注释不同：召回侧并非完全不校验——recall/index.js 只做 kill 文件检查并把
+    // ringMaxBytes/stateMaxBytes 原样传入 brain-fit.mjs，非法值（非有限正数）在那里回落常量；
+    // enabled 只认严格 === true。
+    if (config.brainFit && typeof config.brainFit === 'object') recallConfig.brainFit = config.brainFit;
     applyAutoRecall(ctx, recallConfig);
     // The hardgate handler is always registered (kill switch is decided inside
     // src/recall/index.js), but a killed recall is NOT an opt-in feature: the
@@ -899,10 +865,25 @@ export function registerFeatures(ctx, config = {}, options = {}) {
         const archiveStatePathRaw = typeof rawRecallArchive.archiveStatePath === 'string' && rawRecallArchive.archiveStatePath.trim() !== ''
           ? rawRecallArchive.archiveStatePath
           : null;
+        const rawMaintenance = config && typeof config.autoMaintenance === 'object' && config.autoMaintenance !== null
+          ? config.autoMaintenance
+          : {};
+        // 2.3.4 D7：consolidate-lite 的配置走 raw 透传（不进 normalizeFeatureConfig，
+        // 保持 defaults 快照与 schemastery 节点锁不变）；顶层优先，其次
+        // autoMaintenance.consolidateLite。会话 id 供 leader/idle 判定使用。
+        const consolidateLiteRaw = (config && typeof config.consolidateLite === 'object'
+          && config.consolidateLite !== null && !Array.isArray(config.consolidateLite))
+          ? config.consolidateLite
+          : ((rawMaintenance.consolidateLite && typeof rawMaintenance.consolidateLite === 'object'
+            && !Array.isArray(rawMaintenance.consolidateLite))
+            ? rawMaintenance.consolidateLite
+            : undefined);
         const scheduler = createMaintenanceScheduler({
           memoryRoot,
           config: {
             ...cfg.autoMaintenance,
+            ...(consolidateLiteRaw ? { consolidateLite: { ...consolidateLiteRaw } } : {}),
+            sessionId: typeof options.sessionId === 'string' && options.sessionId !== '' ? options.sessionId : null,
             // Host-injected session root; never derive it from an implicit
             // memory root or the current machine's home.
             sessionsRoot: options.sessionsRoot ?? null,
@@ -987,6 +968,11 @@ export function registerFeatures(ctx, config = {}, options = {}) {
         const retentionJob = registerRetention(ctx, {
           memoryRoot,
           config: config.retention,
+          // F-w5r-01：冷档配置（config.recall.archiveRoot 等）以前没有传进 janitor，
+          // runRetention 只能看到 config.recall = {} → coldGate.configured 恒 false，
+          // handoff 层永远 skipped('cold-archive-not-configured')：配置了冷档也不生效。
+          // 这里把 recall 块原样转交（retention 的 config 是严格白名单，不能塞进 retention）。
+          recallConfig: config.recall && typeof config.recall === 'object' ? config.recall : undefined,
           now: config.now,
           timers: config.timers,
           warn,
@@ -1018,7 +1004,7 @@ export function registerFeatures(ctx, config = {}, options = {}) {
       warn(`[longlive] role 装配失败（${error?.code ?? error?.message ?? error}）— 已跳过`);
     }
   }
-  // H 批 hardgate 唤醒桥（N15）：常驻钩子插在 role kernel 之后、内建 working-frame 注入之后
+  // H 批 hardgate 唤醒桥（N15）：常驻钩子插在 role kernel 之后
   // （pre-step {prepend:false}）。它是「后台会话工厂」而不是审查器：能力探测（auto preset +
   // 0.2.3-alpha.2）失败一律 fail-closed（0 会话 0 重试），只写 gate-log/panel 让人能看见。
   // daily 对账 timer 由 wake-bridge 自己按 nextLocalMidnight 调度，独立于 autoMaintenance。
@@ -1063,6 +1049,38 @@ export function registerFeatures(ctx, config = {}, options = {}) {
       now: typeof config.now === 'function' ? config.now : undefined,
     });
     if (actionGate.registered) enabled.push('actionGate');
+  }
+
+  // 2.3.4 v2：召回强制守卫（默认关；只认 recall.forceGuard.enabled === true）。
+  // 回执权威在召回插件进程内（recall pre-step 每轮签发）；磁盘 receipts 只作审计。
+  // 环境变量 LONGLIVE_RECALL_FORCE_GUARD 已移除——开闸只有配置一条路，回滚水龙头是
+  // <memoryRoot>/.longlive/recall-force.disabled。
+  // ownToolNames 走 features.js 真实注册路径显式传入（红队 P0-3：漏传会让 unknown 轮
+  // 把 memory_recall 自己拦死，模型无路自愈）。名单以 src/tools.js 实际注册名为准。
+  {
+    const sessionId = typeof options.sessionId === 'string' && options.sessionId !== '' ? options.sessionId : undefined;
+    const forceGuard = registerRecallForceGuard(ctx, {
+      config: config.recall && typeof config.recall === 'object' ? config.recall.forceGuard : undefined,
+      memoryRoot,
+      warn,
+      sessionId,
+      ownToolNames: [
+        'memory_recall',
+        'memory_recall_v2',
+        'memory_index',
+        'memory_consolidate',
+        'memory_procedure',
+        'memory_wake',
+        'memory_reinforce',
+        'memory_feedback',
+        'memory_forget',
+        'memory_conflicts',
+      ],
+    });
+    if (forceGuard.registered) enabled.push('recallForceGuard');
+    else if (forceGuard.reason && forceGuard.reason !== 'off' && forceGuard.reason !== 'no-memory-root') {
+      warn(`[longlive] recall force guard 未注册（${forceGuard.reason}）— 已跳过`);
+    }
   }
 
   // 2.3.1：round-first 门（回合首问 + 回执 + 分类器）。默认 enforce，与 action-gate 并列注册。

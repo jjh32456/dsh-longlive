@@ -1,6 +1,6 @@
 # CONFIG.md — @jjh32456/longlive（久视）配置手册
 
-适用版本：**2.3.1**（以包内 `package.json` 的 `version` 为准）。所有默认值以该源码树为准。
+适用版本：**2.5.0**（以包内 `package.json` 的 `version` 为准）。所有默认值以该源码树为准。
 读者：会改 YAML、会看日志，但没参与开发的人。
 
 ---
@@ -176,9 +176,11 @@ patch 关掉，引擎加载失败时 `entry.js` 自动回退 stock，`/compact` 
       config:
         hotTruncate:
           mode: cut
-          retainTurns: 4
-          retainTokens: 8000
+          retainTurns: 1
+          retainTokens: 0
           autoMinTokens: 350000
+          minCutTokens: 0
+          cutAllHistory: false      # 2.3.2 新增，默认关闭
 ```
 
 只覆盖要改的键即可：profile 的 `cordis.patch.yml` 按 `id` 合并，不必重复整段 `- insert:`。
@@ -197,13 +199,18 @@ patch 关掉，引擎加载失败时 `entry.js` 自动回退 stock，`/compact` 
 | 键 | 类型 | 默认值 | 合法值 / 范围 | 改了要重启？ | 风险与说明 |
 |---|---|---|---|---|---|
 | `hotTruncate.mode` | string | `cut` | `off` \| `cut` \| `auto` | 是 | `off` 让位 stock；`cut` 在宿主每步按阈值检查并响应压缩调用；`auto` 再加 `agent/status=idle` 时自动切。非法值在 `normalizeOptions` 直接抛错，entry 回退 stock（`src/compaction/engine-core.js`） |
-| `hotTruncate.retainTurns` | integer | `4` | ≥ 0 | 是 | 切完保留最近 4 轮完成对话；只有**同时**满足轮数与 token 下限的整轮才留下，未完成的轮永远不切 |
-| `hotTruncate.retainTokens` | integer | `8000` | ≥ 0 | 是 | 保留窗口的估算 token 下限；与 `retainTurns` 一起决定切点 |
+| `hotTruncate.retainTurns` | integer | `1` | ≥ 0 | 是 | 切完只保留最近 1 个已完成轮（默认 1），其余由每轮召回补足；未完成的轮永远不切 |
+| `hotTruncate.retainTokens` | integer | `0` | ≥ 0 | 是 | 保留窗口的估算 token 下限（默认 `0` = 不设 token 下限，只按轮数保留）；只有**同时**满足轮数与 token 下限才停，所以设正数时会为凑够 token 多留几轮 |
 | `hotTruncate.autoMinTokens` | integer | `350000`（1.8.3 策略线；1.6.4 历史默认 300k） | ≥ 0 | 是 | 自动切（`cut` 的每步压力检查、`auto` 的空闲切）达到该估算 token 数才剪；手动 `/compact` 与请求溢出恢复不受此限。1.8.3 默认 350k（1.6.4 历史 300k）是为了避开前缀缓存失效——每次切刀改写上下文前缀，下一轮剩余上下文全价重算 |
+| `hotTruncate.minCutTokens` | integer | `0` | ≥ 0 | 是 | 切刀的最小收益门槛：可切历史的估算量必须超过「指针文本 + 该值」才切（`src/compaction/engine-core.js` 的 `shadowedTokenCount < pointerTokens + minCutTokens` 判断）；`0` = 不加门槛 |
+| `hotTruncate.cutAllHistory` | boolean | `false` | `true` / `false` | 是 | 2.3.2 新增、**默认关闭**。`true` 时切掉所有早于当前轮的已完成轮；**此时 `retainTurns` / `retainTokens` 被忽略**（`engine-core.js` 的 cutAll 分支直接取当前轮边界，不再做保留窗口计算）。必须与召回机制一起开：历史靠插件每轮重新注入的卡与归档指针承接，否则会话接不上上文 |
+
+**`minCutTokens` 是唯一的下刀门槛**：它管「这一刀值不值」——只有可切历史的估算量超过「归档指针文本 + 该值」才下刀，为的是避免切完指针比切掉的还长。2.3.2 评估后**不提供保留上限旋钮**（`cutAllHistory` 切完只剩当前轮，上限没有作用对象），保留侧只由 `retainTurns` / `retainTokens` 与 `cutAllHistory` 决定。
 
 **成本理由**：切刀不调 LLM，但会改写上下文前缀，使模型的前缀缓存失效，下一轮要按全价重算
 剩余上下文。1.6.3 的 30k 触发 + 6 轮保留在长对话里几乎每轮一刀；1.6.4 改成 300k 触发 +
-保留 4 轮，切刀间隔拉长到十几轮，缓存命中率上去、账单下来。
+保留 4 轮，切刀间隔拉长到十几轮，缓存命中率上去、账单下来；当前默认再收到**只保留 1 个已完成轮**
+（`retainTurns: 1` / `retainTokens: 0`），更早的轮由每轮召回补足。
 
 ### 1.4b D2 工具输出裁剪 `d2`（默认开启）
 
@@ -618,12 +625,12 @@ config:
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `autoRecall.forceOnUserMessage` | `true` | 每条真实用户任务消息在 `agent/pre-step` 第 1 步强制召回一次，绕过 `everyNTurns`/quiet 门控；纯应答（「好/继续/收到」等 ≤6 字且无任务动词）不强制。显式 `false` 完全回落到 1.8.7 的按轮次触发。 |
+| `autoRecall.forceOnUserMessage` | `true` | 1.8.8–2.4.6 的强制触发开关；**2.4.1 起废弃并忽略**。触发由 memory-first 谓词唯一判决；保留键位只为兼容旧 profile。 |
 | `autoRecall.privacyPolicy` | `'drop'` | 隐私命中策略，只接受 `'drop'` 或 `'title'`。**标题或路径**命中 → 整卡不注入（任何策略都一样，与主召回路径一致）；**摘要**命中时：`'drop'` 整卡丢弃，`'title'` 保留标题、摘要渲染为 `[已隐藏]`（item 带 `privacyRedacted:true`）。该键 1.8.7 未文档化，1.8.8 补入。 |
 | `recall.links.enabled` | `true` | 词→卡链路层：读 `<memoryRoot>/.longlive/recall/links.jsonl`（离线由 `scripts/recall-links-build.mjs` 从种子 CSV 生成），命中词即注入对应卡；`false` 回落 1.8.7 关键词/语义召回。 |
 | `recall.links.learn` | `true` | 在线学习：用户确认/否认时调整边权（原子写 + 备份 + 审计；30 天未用衰减；每词 ≤5 卡、每卡 ≤50 词）。 |
 | `recall.links.linkSupplement` | `false` | 2.1.0：`false`（默认）= 链路命中即直连——用 MemoryReader 只读命中卡正文（`readHits`）后跳过 `getCards`/embedding/`chooseRecall`；0 命中才回落原链路。`true` = opt-in 保留 2.0.0「链路命中 + 文本召回合并」补漏模式。 |
-| `recall.continuity.enabled` | `'auto'` | 2.1.0：连续性 volatile 快照开关。`'auto'`（默认）= 检测到宿主 `__DSH_VOLATILE_CONTEXT__` 哨兵才注入 volatile 块（不写会话）；无宿主补丁时零注入（2.0.0 行为）。`true` = 强制（无哨兵时按 v0.2 持久块回落，degraded 标记）；`false` = 全关。 |
+| `recall.continuity.enabled` | （已移除） | 2.3.3 删除 continuity（每步注入）：身份归开机卡、回忆归 autoRecall。此键不再读取，写进 profile 会被忽略。 |
 | `recall.readGate.index` | `false` | 2.1.0：MemoryReader 索引读取开关（opt-in）。`true` 时召回候选改读 `.longlive/index/cards.idx.json`（索引路径默认在系统临时目录，不写记忆根）；索引 schema 目前不含 body/salience/strength/date，默认关闭以保证 2.0.0 打分口径不变；失败自动回落旧 `loadCards` 路径。 |
 | `sharedBrain.activity.retainHours` | `24` | 共享大脑活板按时间窗裁剪（1–720 小时）；更早的行搬进 `activity-YYYYMM.jsonl` 月档，**不删除**，按 seq 仍可回查。 |
 | `sharedBrain.activity.recentMaxRows` | `3200` | 活板行数护栏（100–20000），先按时间裁、再按行数裁，裁掉的行同样进月档。 |
@@ -685,7 +692,7 @@ config:
 
 - `state` 崩溃恢复 WAL：只有调用方显式传 `crashRecovery:true`（`updateState` / `patchState`）才写 WAL 意图；默认路径不创建 `.longlive/index`。配置层没有这个键，不要往 profile 里写。
 - `autoProcedure.enabled` 仍默认 `false`（理由与证据见 [FEATURES.md](FEATURES.md) 的 2.3.0 段）。
-- 工作帧跨 mid-session compaction 不补注：宿主压缩调用没有 payload 信号，只在新进程/新会话首步 rehydrate。
+- 工作帧（`recall.continuity` + working-frame 每步注入）已在 2.3.3 移除，不再有补注/水合行为。
 
 ---
 

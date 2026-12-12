@@ -20,7 +20,8 @@ import { parseFrontmatter, dayString, isoStamp } from './frontmatter.js';
 import {
   appendAudit, listMarkdownFiles, updateState, writeFileAtomic,
 } from './state.js';
-import { PROCEDURES_DIR, scanProcedures } from './procedure.js';
+import { scanProcedures } from './procedure.js';
+import { PROCEDURES_DIR, RECALL_SCAN_DIRS } from './dirs.js';
 import { getIndexFreshness } from './index-freshness.js';
 import {
   cacheRowToCard,
@@ -37,11 +38,9 @@ export const INDEX_FILE = 'INDEX.md';
 export const PROCEDURES_HEADING = `### 程序性（${PROCEDURES_DIR}/）`;
 
 const SCAN_DIRS = ['topics', 'journal'];
-/**
- * 召回面扫描目录：卡片面 + procedures（程序卡）。索引面（memoryIndex）仍用
- * SCAN_DIRS，procedures 由 scanProcedures 单独计入「程序性」表，避免重复计数。
- */
-export const RECALL_SCAN_DIRS = Object.freeze(['topics', 'journal', PROCEDURES_DIR]);
+// RECALL_SCAN_DIRS 的实体在 dirs.js（叶子模块），这里 re-export 保持旧的
+// `from './index.js'` 导入路径（recall.js / recall-v2.js 依赖它）。
+export { RECALL_SCAN_DIRS };
 export const RAW_DIRS = ['raw', 'topics/raw'];
 export const RAW_INDEX_POLICY = 'excluded-by-default';
 export const RAW_OPT_IN_FIELD = 'index';

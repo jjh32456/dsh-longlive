@@ -24,7 +24,7 @@ import { computeBackoff } from '../background/retry.mjs';
 import { parseAction } from '../background/router.mjs';
 import { assembleContext } from './context.mjs';
 import { normalizeRouterConfig } from './config.mjs';
-import { InstanceLock, LOCK_RENEW_MS, STANDBY_RETRY_MS } from './lock.mjs';
+import { InstanceLock, LOCK_RENEW_MS, STANDBY_RETRY_MS, defaultHost } from './lock.mjs';
 import { dayKey, reconcileRuns, scanDayUsage, verifyRunAnchors } from './reconcile.mjs';
 import { loadContextSources } from './sources.mjs';
 import { buildStatus, KNOWN_WARNING_CODES, writeStatus } from './status.mjs';
@@ -1054,7 +1054,10 @@ export class RouterService {
           lockDir: locksDir,
           ttlMs: clampLeaseTtl(this.config.writerLeaseMs),
           renewalsMax: this.config.leaseRenewMax,
-          holder: { sessionId: 'router-service', runId: this.runId, pid: process.pid, host: 'local' },
+          // The real machine name, not a literal: a lease is cross-machine data,
+          // and a hardcoded 'local' makes a second host treat this unexpired
+          // lease as a dead same-host holder and reclaim it (F-router-17).
+          holder: { sessionId: 'router-service', runId: this.runId, pid: process.pid, host: defaultHost() },
           now,
           audit,
         });

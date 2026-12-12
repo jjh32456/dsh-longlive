@@ -33,23 +33,27 @@
 import { closeSync, openSync, readSync, statSync } from 'node:fs';
 
 import { appendGateLog, gateLogPaths } from '../recall/gate-log.mjs';
-import { classifyShell, splitShellSegments } from './classifier.mjs';
+import { buildFailRow } from './fail-mode.mjs';
+import { findActionReceipt } from './receipt-store.mjs';
+import { classifyHighRiskCall } from './tool-classify.mjs';
+
+// 2.3.2 B1：高危分类只认 tool-classify.mjs 的唯一登记表（原内联 SHELL_RULES /
+// KEYWORD_KINDS / actionKindsForText / 回滚判定全部搬走）。这里 re-export 保持旧导入面
+// （src/tools.js、测试仍从 action-gate 取 ACTION_KEYWORDS / actionKindsForText /
+// classifyActionCall / isRollbackCommand）。
+export {
+  ACTION_KEYWORDS,
+  SHELL_TOOL_NAMES,
+  SHELL_RULES,
+  actionKindsForText,
+  classifyHighRiskCall as classifyActionCall,
+  isRollbackCommand,
+} from './tool-classify.mjs';
 
 /** 默认配置：默认开启、默认强制、回执窗 90 秒（60–120 秒之间）。 */
 export const ACTION_GATE_DEFAULTS = Object.freeze({ enabled: true, mode: 'enforce', windowMs: 90 * 1000 });
 
 const ACTION_GATE_MODES = Object.freeze(['enforce', 'shadow']);
-
-/** 回执匹配词：动作类关键词（中文 + 英文，子串匹配、大小写不敏感）。 */
-export const ACTION_KEYWORDS = Object.freeze([
-  '发布', '安装', '回滚', '删除',
-  'publish', 'install', 'rollback', 'remove',
-]);
-
-/** 动作类命令只在 shell 工具上判定；plugin_manager 单独按 action 参数判定。 */
-export const SHELL_TOOL_NAMES = Object.freeze(['pwsh', 'bash', 'bash_local']);
-
-const PLUGIN_MANAGER_TOOL = 'plugin_manager';
 
 /** 回执尾部读取上限（字节）与回执时间窗（毫秒，2.3.0 冻结 60–120 秒）。 */
 const RECEIPT_TAIL_BYTES = 64 * 1024;
@@ -57,152 +61,7 @@ export const RECEIPT_WINDOW_MS = 90 * 1000;
 export const RECEIPT_WINDOW_MIN_MS = 60 * 1000;
 export const RECEIPT_WINDOW_MAX_MS = 120 * 1000;
 
-/* ------------------------------------------------------------------ *
- * 「回滚」判定：只认命令起始动词 / cmdlet 组合。
- *
- * 旧口径（2.2.0）对整条命令文本 /rollback\b|回滚/i，会把
- *   Get-Content CHANGELOG.md | Select-String "回滚"
- *   Set-Content notes.txt "不要回滚"
- *   echo 回滚
- * 这类只是在参数/字符串里出现「回滚」的只读命令全拦掉（RT P1-2）。
- * 新口径按 shell 分段（; && || | 换行）看每段起始 token：
- *   - 起始就是 rollback / rollback.ps1 / Rollback-Plugin 之类；
- *   - 起始是解释器/包管理器/版本控制工具（node、npm run、python、pwsh -File、git 等），
- *     紧跟的第一个非选项参数是回滚脚本名或 revert/rollback 动词。
- * 字符串里出现「回滚」但起始动词不是回滚命令的一律不算。
- * ------------------------------------------------------------------ */
-
-const RUNNER_TOOLS = new Set([
-  'node', 'nodejs', 'npx', 'tsx', 'deno', 'bun',
-  'python', 'python3', 'py',
-  'pwsh', 'powershell', 'bash', 'sh', 'zsh', 'cmd',
-  'npm', 'pnpm', 'yarn',
-  'git',
-]);
-
-function unquoteToken(token) {
-  return String(token ?? '').replace(/^['"]+/, '').replace(/['"]+$/, '');
-}
-
-function basenameOf(token) {
-  const cleaned = unquoteToken(token).replace(/^[&.]\s*/, '');
-  const parts = cleaned.split(/[\\/]/).filter((part) => part !== '');
-  return parts.length > 0 ? parts[parts.length - 1] : '';
-}
-
-/** token 本身是不是「回滚」命令/脚本/cmdlet 的名字（不是任意文本里出现回滚）。 */
-function isRollbackName(token) {
-  const raw = unquoteToken(token).trim();
-  if (raw === '') return false;
-  const base = basenameOf(raw);
-  const lower = base.toLowerCase();
-  if (lower === 'rollback' || lower === 'revert' || lower === 'undo' || lower === '回滚') return true;
-  // 脚本名：rollback.ps1 / rollback.mjs / rollback_v2.ps1 / rollback-report.sh 等（必须带脚本扩展名）
-  const SCRIPT_EXT = /\.(?:ps1|psm1|cmd|bat|exe|mjs|cjs|js|ts|sh|zsh|py|rb|pl)$/;
-  if (SCRIPT_EXT.test(lower) && /^(?:rollback|revert|undo)[-_.][\w.-]*$/.test(lower)) return true;
-  if (SCRIPT_EXT.test(lower) && /^(?:rollback|revert|undo)[\w.-]*$/.test(lower)) return true;
-  // PowerShell 自定义 cmdlet 组合：Rollback-Plugin / Revert-Migration / Undo-Deploy
-  return /^(?:Rollback|Revert|Undo)-[A-Za-z][\w-]*$/.test(raw);
-}
-
-function segmentIsRollback(segment) {
-  const raw = segment.trim();
-  if (raw === '') return false;
-  const tokens = raw.split(/\s+/);
-  let index = 0;
-  // & .\rollback.ps1 / . .\rollback.ps1 —— 跳过调用运算符
-  while (index < tokens.length && (tokens[index] === '&' || tokens[index] === '.')) index += 1;
-  if (index >= tokens.length) return false;
-  const head = tokens[index];
-  if (isRollbackName(head)) return true;
-  const headTool = basenameOf(head).toLowerCase();
-  if (headTool === 'cmd.exe') return segmentIsRollback(['cmd', ...tokens.slice(index + 1)].join(' '));
-  if (!RUNNER_TOOLS.has(headTool)) return false;
-  // 只看头的下游第一个非选项 token：-File / -Command / -c / -- / run 等跳过后再看。
-  for (let cursor = index + 1; cursor < tokens.length; cursor += 1) {
-    const token = unquoteToken(tokens[cursor]);
-    if (token === '') continue;
-    if (token === 'run' || token === '--') continue;
-    if (token.startsWith('-') || token.startsWith('/')) continue;
-    return isRollbackName(token);
-  }
-  return false;
-}
-
-/**
- * 整条命令是否属于「回滚」类（只认命令起始动词/cmdlet 组合）。
- * 2.3.1 A4（R3-F01）：分段改用分类器的引号感知实现——单/双引号与括号里的 | ; 不再当命令分隔符，
- * 只读命令里 'undo|rollback' 这类引号内文本不会再被误判成回滚命令。
- */
-export function isRollbackCommand(text) {
-  if (typeof text !== 'string' || text.trim() === '') return false;
-  const { segments, problems } = splitShellSegments(text);
-  if (problems.length > 0) return false; // 引号/括号不闭合：分类器已判非读，这里不额外判定回滚
-  return segments.some((segment) => segmentIsRollback(segment));
-}
-
-// 窄口径高危规则：只覆盖「发布 / 插件装卸 / 递归删除 / 回滚 / 硬重置」五类，
-// 常规开发命令（npm install、npm test、git status 等）一律不命中。
-const SHELL_RULES = Object.freeze([
-  // 2.3.1 R4 探针修正：命令名可带引号（& 'npm' publish）或 Windows 扩展名（npm.cmd publish）
-  { kind: 'publish', label: '发布', keywords: ['发布', 'publish'], re: /(?:^|[&;|\s]+)['"]?(?:npm|pnpm|yarn)(?:\.(?:cmd|exe|bat))?['"]?\s+publish\b/i },
-  // 2.3.1 R4：gh release 仅当 classifier 判非读时命中（bash/未知 shell 的 gh 是 GitHub CLI；
-  // pwsh 的 gh 是 Get-History 只读别名 → 不会走到这里）。kind 保留 2.3.0 canonical 'release'
-  // （回执侧 publish↔release 别名互认，actionKindsForText 仍推导 publish+release 双值）。
-  { kind: 'release', label: '发版', keywords: ['发布', 'publish'], re: /\bgh\s+release\b/i },
-  {
-    kind: 'plugin',
-    label: '插件装卸',
-    keywords: ['安装', 'install', 'remove'],
-    re: /\bplugin_manager\b[\s\S]{0,120}?\b(?:install|remove|add)\b/i,
-  },
-  {
-    kind: 'delete',
-    label: '递归删除',
-    keywords: ['删除', 'remove'],
-    re: /\bRemove-Item\b[\s\S]{0,240}?-Recurse\b/i,
-  },
-  {
-    kind: 'delete',
-    label: '递归删除',
-    keywords: ['删除', 'remove'],
-    // 2.3.1 R4 探针修正：rm -r（无 f）同样是递归删除；原正则只认 r…f / f…r
-    re: /\brm\s+-[a-zA-Z]*r[a-zA-Z]*\b/i,
-  },
-  { kind: 'delete', label: '递归删除', keywords: ['删除', 'remove'], re: /\b(?:rd|rmdir)\s+\/s\b/i },
-  { kind: 'delete', label: '递归删除', keywords: ['删除', 'remove'], re: /\b(?:del|erase)\s+\/[a-z]*s[a-z]*\b/i },
-  { kind: 'rollback', label: '回滚', keywords: ['回滚', 'rollback'], test: isRollbackCommand },
-  { kind: 'reset', label: '硬重置', keywords: ['回滚', 'reset'], re: /\bgit\s+reset\s+--hard\b/i },
-]);
-
-/** 关键词 → 可接受的动作 kind 集合（回执按 kind 匹配，见 rowIsActionReceipt）。 */
-const KEYWORD_KINDS = (() => {
-  const map = new Map();
-  for (const rule of SHELL_RULES) {
-    for (const keyword of rule.keywords) {
-      const key = keyword.toLowerCase();
-      if (!map.has(key)) map.set(key, new Set());
-      map.get(key).add(rule.kind);
-    }
-  }
-  return map;
-})();
-
-/**
- * 文本（query / procedure 名 / 路径）里出现的动作关键词能接受哪些 kind。
- * 供 memory_recall 动作回执写 actionKind，以及 lane-B 程序卡回执的反推。
- * 只做确定性字面匹配，不做分词/相似度。
- */
-export function actionKindsForText(text) {
-  const lower = String(text ?? '').toLowerCase();
-  const kinds = new Set();
-  for (const [keyword, keywordKinds] of KEYWORD_KINDS) {
-    if (lower.includes(keyword)) {
-      for (const kind of keywordKinds) kinds.add(kind);
-    }
-  }
-  return [...kinds].sort();
-}
+// 2.3.2 B1：高危规则表与回滚判定已搬到 tool-classify.mjs（唯一登记表）。
 
 /**
  * 归一化 actionGate 配置。kill switch：DSH_LONGLIVE_DISABLE_ACTION_GATE=1 / true。
@@ -222,51 +81,6 @@ export function normalizeActionGateConfig(raw, env = process.env) {
     : ACTION_GATE_DEFAULTS.windowMs;
   return { enabled: true, mode, windowMs };
 }
-
-/** 从工具参数里取出命令文本（只认 command / cmd 两个常见键）。 */
-function commandTextOf(args) {
-  if (typeof args === 'string') return args;
-  if (!args || typeof args !== 'object') return '';
-  for (const key of ['command', 'cmd']) {
-    const value = args[key];
-    if (typeof value === 'string' && value.trim() !== '') return value;
-  }
-  return '';
-}
-
-/**
- * 判定一次工具调用是否属于动作类高危命令。
- * 返回 { action:false } 或 { action:true, kind, label, keywords }。
- * 不执行命令、不读盘、无副作用。
- */
-export function classifyActionCall(toolName, args) {
-  const name = typeof toolName === 'string' ? toolName : '';
-  if (name === PLUGIN_MANAGER_TOOL) {
-    const action = args && typeof args === 'object' && typeof args.action === 'string' ? args.action : '';
-    if (/(?:install|remove|add)/i.test(action)) {
-      return { action: true, kind: 'plugin', label: '插件装卸', keywords: ['安装', 'install', 'remove'] };
-    }
-    return { action: false };
-  }
-  if (!SHELL_TOOL_NAMES.includes(name)) return { action: false };
-  const text = commandTextOf(args);
-  if (text === '') return { action: false };
-  // 2.3.1 A4（R3-F01）：先用引号感知分类器判只读——只读命令永不误拦；
-  // 只有语义非读的命令才继续跑高危规则（引号里的「回滚 / publish」文字不参与判定）。
-  // 2.3.1 R4：把工具名传给分类器做 shell 分支（pwsh 的 gh=Get-History 只读；bash 的 gh=GitHub CLI 可写）。
-  if (classifyShell(text, { shell: name }).verdict === 'read') return { action: false };
-  for (const rule of SHELL_RULES) {
-    const hit = typeof rule.test === 'function' ? rule.test(text) : rule.re.test(text);
-    if (hit) {
-      // 2.3.1 R4（probe rr48）：bash 语义下 gh release 是 GitHub CLI 的发布动作，kind 归一到 'publish'；
-      // pwsh 保留 2.3.0 canonical 'release'（两者经 KIND_ALIASES 互认，回执匹配语义不变）。
-      const kind = rule.kind === 'release' && name !== 'pwsh' && name !== 'powershell' ? 'publish' : rule.kind;
-      return { action: true, kind, label: rule.label, keywords: rule.keywords.slice() };
-    }
-  }
-  return { action: false };
-}
-
 /**
  * 无回执时的拒绝串：只给一条显式放行路径——调用 memory_recall 拿有效回执。
  * 2.3.1 A5（R3-F15）：删掉「改 actionGate.mode=shadow / 关 DSH_LONGLIVE_DISABLE_ACTION_GATE」
@@ -314,8 +128,9 @@ function evidenceValue(evidence, key) {
   const found = [];
   for (const item of evidence) {
     if (typeof item !== 'string') continue;
+    // FIX-AG2：kind= 允许出现在行中（恢复 fix-p3b 收窄前的旧行为）；行首命中由 indexOf 天然优先。
     const index = item.indexOf(prefix);
-    if (index !== 0 && index < 0) continue;
+    if (index < 0) continue;
     const start = index + prefix.length;
     if (start <= 0) continue;
     const value = item.slice(start);
@@ -453,11 +268,44 @@ function readTailRows(memoryRoot) {
   return rows;
 }
 
+/** 把配置里的回执窗夹回 60–120 秒（2.3.0 冻结口径）。 */
+function boundedReceiptWindow(windowMs) {
+  const requested = Number(windowMs);
+  return Number.isFinite(requested)
+    ? Math.min(RECEIPT_WINDOW_MAX_MS, Math.max(RECEIPT_WINDOW_MIN_MS, requested))
+    : RECEIPT_WINDOW_MS;
+}
+
 /**
- * 查回执：同会话（sessionId 有效时）或同为空会话、时间窗内（60–120 秒）、kind 匹配的 ok 行。
- * 读失败按「无回执」返回 false，并只通过传入的 warn 报告一次（由调用方去重）。
+ * 2.3.2 B2：放行依据 = 同进程内单点回执（receipt-store.mjs），不再读 gate-log。
+ *
+ * 红队实测（B2）：旧实现只按形状读磁盘 gate-log，会话自己追加一条形状合法的行就能
+ * 放行 `rm -rf`。现在磁盘行只做事后审计；进程重启后内存 Map 为空 → 需要回执的动作
+ * 按「无回执」处理（要求重新调用 memory_recall），绝不回退到读盘放行。
+ *
+ * memoryRoot / warn 参数保留是为了不破坏调用面，判定完全不依赖它们。
  */
 export function hasActionReceipt({
+  memoryRoot, // eslint-disable-line no-unused-vars -- 保留旧调用面；判定不读盘
+  sessionId = null,
+  now = Date.now(),
+  windowMs = RECEIPT_WINDOW_MS,
+  actionKind = null,
+  warn = null, // eslint-disable-line no-unused-vars -- 保留旧调用面；内存读取无需告警
+} = {}) {
+  return Boolean(findActionReceipt({
+    sessionId,
+    actionKind,
+    now,
+    windowMs: boundedReceiptWindow(windowMs),
+  }));
+}
+
+/**
+ * 事后审计专用：按旧口径从 gate-log 尾部读「形状合法」的回执行。
+ * 门不再调用它（B2）；保留导出供审计脚本/测试核对磁盘记录，绝不能拿来做放行依据。
+ */
+export function hasActionReceiptOnDisk({
   memoryRoot,
   sessionId = null,
   now = Date.now(),
@@ -466,10 +314,7 @@ export function hasActionReceipt({
   warn = null,
 } = {}) {
   if (typeof memoryRoot !== 'string' || memoryRoot === '') return false;
-  const requested = Number(windowMs);
-  const boundedWindow = Number.isFinite(requested)
-    ? Math.min(RECEIPT_WINDOW_MAX_MS, Math.max(RECEIPT_WINDOW_MIN_MS, requested))
-    : RECEIPT_WINDOW_MS;
+  const boundedWindow = boundedReceiptWindow(windowMs);
   let rows;
   try {
     rows = readTailRows(memoryRoot);
@@ -544,7 +389,14 @@ export function registerActionGate(ctx, options = {}) {
     }
     return { enabled: true, mode, windowMs, registered: false, reason: 'no-host-guard' };
   }
-  if (!memoryRoot) return { enabled: true, mode, windowMs, registered: false, reason: 'no-memory-root' };
+  if (!memoryRoot) {
+    // F-W7A-AG1（P2 wave6）：旧实现静默 return——调用方拿到 registered:false 却没有任何
+    // 告警/日志，配置少传一个 memoryRoot 就等于动作门悄悄失效（fail-open 且不可见）。
+    const message = '[longlive] action gate: 缺少 memoryRoot，动作门无法登记回执（降级：不阻断，仅告警）';
+    if (warn) warn(message);
+    else console.warn?.(message);
+    return { enabled: true, mode, windowMs, registered: false, reason: 'no-memory-root' };
+  }
 
   let warned = false;
   const warnOnce = (message) => {
@@ -559,7 +411,7 @@ export function registerActionGate(ctx, options = {}) {
       const name = typeof execution?.name === 'string' ? execution.name : '';
       if (name === '') return undefined;
       if (ownToolNames && ownToolNames.has(name)) return undefined;
-      const verdict = classifyActionCall(name, execution?.arguments);
+      const verdict = classifyHighRiskCall(name, execution?.arguments);
       if (!verdict.action) return undefined;
       const session = resolveExecutionSession(execution);
       if (hasActionReceipt({
@@ -589,8 +441,38 @@ export function registerActionGate(ctx, options = {}) {
       if (mode === 'shadow') return undefined;
       return buildRefusal(verdict, { windowMs });
     } catch (error) {
-      warnOnce(`[longlive] action gate: 判定异常（${error?.code ?? error?.message ?? error}）— 已 fail-open 放行`);
-      return undefined;
+      // 2.4.7 B1（W4G-P1-5）：判定异常不再 fail-open 放行——与 round-first 同口径，
+      // 交 fail-mode.mjs 的 guard-error（P0：enforce→deny / shadow→shadow）裁决，
+      // 并写一条 gate-log 行，让「异常放行 / 异常拒绝」可数（旧实现静默放行且不留痕）。
+      let session = { sessionId: null, source: 'none' };
+      try {
+        session = resolveExecutionSession(execution);
+      } catch {
+        /* 会话解析也失败：按无源处理 */
+      }
+      try {
+        const row = buildFailRow('guard-error', {
+          mode,
+          readOnly: false,
+          sessionId: session.sessionId,
+          error,
+          detail: 'action-gate.guard',
+          access: 'high-risk',
+        });
+        warnOnce(row.message);
+        writeGateRowSafe(memoryRoot, { ...row.gateLog }, warnOnce);
+        if (row.decision === 'deny') {
+          if (typeof row.refusal?.reason === 'string' && row.refusal.reason !== '') return row.refusal.reason;
+          return 'E_FAILMODE_GUARD_ERROR: 门判定异常，无法确认本轮回执——动作已拒绝（fail-closed）。'
+            + '先调用 memory_recall("<关键词>") 拿到回执后重试。';
+        }
+        return undefined;
+      } catch (buildError) {
+        warnOnce(`[longlive] action gate: fail-mode 裁决异常（${buildError?.code ?? buildError?.message ?? buildError}）— fail-closed`);
+        if (mode === 'shadow') return undefined;
+        return 'E_FAILMODE_GUARD_ERROR: 门判定异常，无法确认本轮回执——动作已拒绝（fail-closed）。'
+          + '先调用 memory_recall("<关键词>") 拿到回执后重试。';
+      }
     }
   };
 

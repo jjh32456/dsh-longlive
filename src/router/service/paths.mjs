@@ -55,11 +55,14 @@ export function routerPaths({ memoryRoot, vaultDir } = {}) {
   const vault = vaultDir
     ? path.resolve(vaultDir)
     : (memoryRoot ? path.join(path.resolve(memoryRoot), '.longlive', ROUTER_DIR_NAME) : null);
+  const vaultParent = vault ? path.dirname(vault) : null;
+  // Custom vault without memoryRoot: vault is normally `<root>/.longlive/router`,
+  // so its parent may itself be `.longlive`; strip one level to find the root that owns live/.
   const liveRoot = memoryRoot
     ? path.resolve(memoryRoot)
-    // Custom vault without memoryRoot: vault is normally `<root>/.longlive/router`,
-    // so its parent is the memory root that owns the live directory.
-    : (vault ? path.dirname(vault) : null);
+    : (vaultParent
+      ? (path.basename(vaultParent) === '.longlive' ? path.dirname(vaultParent) : vaultParent)
+      : null);
   return {
     vaultDir: vault,
     liveRoot,

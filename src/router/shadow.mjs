@@ -22,10 +22,9 @@
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { pluginEvidencePrefixes } from '../adapters/registry.js';
 import { fileURLToPath } from 'node:url';
 
-import { RULES, route } from './route.js';
+import { RULES, route, runtimeFor, writeScopeErrors } from './route.js';
 import { loadFixtures, fixtureInput } from './judge.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -72,6 +71,20 @@ function err(code, message, extra = {}) {
   return { code, message, ...extra };
 }
 
+/**
+ * F-router-09：shadow 的默认规则集必须跟 route() 实际使用的运行时一致。
+ *
+ * 以前五个入口（checkTable/competingRules/ctxWarnings/guard/analyze）默认都是 RULES
+ * （generic 表）。切到 owner-rulings 等 profile 后，route() 用 profile 展开后的规则表
+ * 判定，shadow 仍拿 generic 判——R-MEM-LOCAL 这类 profile 补充规则不出现在
+ * competing/guard 里，profile 对 general 规则的收窄也看不见，影子记录与真实决策分叉。
+ * runtimeFor() 与 route() 共用同一个缓存与载入失败形状（rules=[]），载入失败时
+ * checkTable 会按「表坏了」fail-closed，不回退 generic。
+ */
+function activeRules() {
+  return runtimeFor().rules;
+}
+
 function isInside(child, parent) {
   const c = path.resolve(child);
   const p = path.resolve(parent);
@@ -83,7 +96,7 @@ function isInside(child, parent) {
 // 1. 规则表体检：表坏了，任何判定都不可信 → 直接拒绝
 // ---------------------------------------------------------------------------
 
-export function checkTable(rules = RULES) {
+export function checkTable(rules = activeRules()) {
   const errors = [];
   if (!Array.isArray(rules)) {
     return { ok: false, errors: [err(SHADOW_CODES.TABLE, '规则表不是数组：无法判定，拒绝')] };
@@ -172,7 +185,7 @@ function ctxFieldPresent(matcher, ctx) {
   return missing;
 }
 
-export function competingRules(input, rules = RULES) {
+export function competingRules(input, rules = activeRules()) {
   const text = textOr(input && (input.utterance ?? input.text)).toLowerCase();
   const kind = textOr(input && input.kind).toLowerCase();
   const candidates = readCandidates(input);
@@ -202,7 +215,7 @@ export function competingRules(input, rules = RULES) {
 }
 
 // 关键词命中但 ctx 字段缺/类型错：这类规则被 route() 静默跳过，必须让人看见。
-export function ctxWarnings(input, hits, rules = RULES) {
+export function ctxWarnings(input, hits, rules = activeRules()) {
   const warnings = [];
   const byId = new Map(rules.map((rule) => [rule.id, rule]));
   const ctx = readContext(input);
@@ -240,7 +253,7 @@ export function classifyDecision(decision) {
   return 'unknown';
 }
 
-export function guard(input, result, { rules = RULES, maxDecisions = MAX_DECISIONS } = {}) {
+export function guard(input, result, { rules = activeRules(), maxDecisions = MAX_DECISIONS } = {}) {
   const errors = [];
   const warnings = [];
   const table = checkTable(rules);
@@ -351,15 +364,15 @@ export function guard(input, result, { rules = RULES, maxDecisions = MAX_DECISIO
 
 // writeScope 判定与 judge.mjs 的 validateWriteScope 同一套口径（此处不 import judge，
 // 避免影子层把 judge 的耦合带进来；两边一致性由 test/router-shadow.test.mjs 对齐断言）。
-export function validWriteScope(scope) {
-  const value = textOr(scope);
-  if (!value) return true; // 空 = 不写
-  if (/^[A-Za-z]:/.test(value)) return false;
-  if (value.startsWith('/') || value.startsWith('\\')) return false;
-  if (value.includes('..')) return false;
-  if (value.includes('~')) return false;
-  const prefixes = ['memory/', ...pluginEvidencePrefixes(), 'taskboard:', 'sandbox:', 'evidence:', 'fixtures:'];
-  return prefixes.some((prefix) => value.startsWith(prefix));
+// F-router-08 (P2, wave6): 硬编码前缀清单与 route 的 profile allow 是两套；owner
+// profile 收窄 allow 后影子仍按旧清单判 PASS。统一复用 route.writeScopeErrors，
+// 默认取当前生效 profile 的 policy。
+export function validWriteScope(scope, policy = null) {
+  // D4 (v-e25b): mirror route.writeScopeErrors exactly — an empty/whitespace or
+  // non-string scope is an invalid entry there, so shadow must refuse it too
+  // instead of treating "no usable scope" as "nothing to write".
+  if (typeof scope !== 'string' || !scope.trim()) return false;
+  return writeScopeErrors([scope], policy || runtimeFor().policy).length === 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -378,7 +391,7 @@ export function sampleHit(key, { rate = 1, seed = 'r1-shadow' } = {}) {
 // 5. 单条分析 + 记录
 // ---------------------------------------------------------------------------
 
-export function analyze(input, { rules = RULES, routeImpl = route } = {}) {
+export function analyze(input, { rules = activeRules(), routeImpl = route } = {}) {
   const result = routeImpl(input);
   const verdict = guard(input, result, { rules });
   return {
@@ -497,18 +510,25 @@ export function computeMetrics(records) {
 
 export function computeMetricsFromFile(file) {
   const text = readFileSync(file, 'utf8');
-  const records = text
-    .split(/\r?\n/)
-    .filter((line) => line.trim())
-    .map((line) => {
-      try {
-        return JSON.parse(line);
-      } catch {
-        return null;
-      }
-    })
-    .filter(Boolean);
-  return { records: records.length, metrics: computeMetrics(records) };
+  const records = [];
+  const badLineNumbers = [];
+  const lines = text.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (!line.trim()) continue;
+    try {
+      records.push(JSON.parse(line));
+    } catch {
+      // F-W2-12: 坏行之前被静默 filter 掉，records 计数偏小且调用方以为统计完整。
+      badLineNumbers.push(index + 1);
+    }
+  }
+  return {
+    records: records.length,
+    metrics: computeMetrics(records),
+    badLines: badLineNumbers.length,
+    badLineNumbers,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -596,7 +616,11 @@ export function writeJsonl(file, records) {
 }
 
 export function reviewPath(outDir, date) {
-  return path.join(resolveOutDir(outDir), `review-${date}.jsonl`);
+  const dir = resolveOutDir(outDir);
+  const file = path.join(dir, `review-${date}.jsonl`);
+  // F-router-10: --date is caller-controlled; a `..` segment used to escape outDir.
+  assertInside(file, dir);
+  return file;
 }
 
 // ---------------------------------------------------------------------------
@@ -746,6 +770,14 @@ export function main(argv) {
   if (options.metrics) {
     const result = computeMetricsFromFile(options.metrics);
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    if (result.badLines > 0) {
+      // F-W2-12: 有坏行时统计不完整，必须让脚本调用方看见非零退出。
+      process.stderr.write(
+        `metrics 文件有 ${result.badLines} 行无法解析（行号 ${result.badLineNumbers.join(', ')}）；`
+        + '本报告只统计了可解析行\n',
+      );
+      return 1;
+    }
     return 0;
   }
 

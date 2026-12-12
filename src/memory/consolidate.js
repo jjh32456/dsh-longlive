@@ -25,7 +25,10 @@ import { writeCard } from './cards.js';
 // 2.2.0 lane A：自动建卡前做隐私/凭证扫描（复用召回面的隐私门，异常 fail-closed）。
 import { privacyScan } from '../recall/privacy.mjs';
 
-const RESOLVED_STATUS = new Set(['accepted', 'rejected', 'superseded']);
+// 2.3.4 D7：`expired` 是 consolidate-lite 的 pending TTL 产物（30 天未决自动
+// 过期）。它是终态但不算 accepted/rejected：不写卡、不进入人的决定，只让
+// lastConsolidated 可以跨过该天（否则过期提案会把指针永久钉死）。
+const RESOLVED_STATUS = new Set(['accepted', 'rejected', 'superseded', 'expired']);
 const AFFECT_KEYWORD = /^affect\b/i;
 
 // ---- 2.2.0 lane A: automatic distillation policy --------------------------
@@ -73,6 +76,35 @@ function autoUnitLimits(config = {}) {
     maxSpan: boundedInt(row.maxSpan, AUTO_SAFE_SPAN_MAX, 1, 200),
     maxText: boundedInt(row.maxText, AUTO_SAFE_TEXT_MAX, AUTO_SAFE_TEXT_MIN, 8000),
   };
+}
+
+// 2.3.4 D7：报告上限 / 扫描窗口 / pending TTL 与上限。这些数值是工程上限，
+// 不是从资料统计切出来的阈值（AGENTS.md 第 21 条）：报告太大、重扫太旧、
+// pending 无限增长都是可观测的机械问题，不是音乐/语义判断。
+const LITE_REPORT_MAX_ENTRIES = 256;
+const LITE_REPORT_MAX_BYTES = 512 * 1024;
+const LITE_WINDOW_DAYS = 7;
+const LITE_PENDING_TTL_DAYS = 30;
+const LITE_PENDING_CAP = 5000;
+
+/**
+ * consolidate-lite 的可配置上限。只读 `config.lite`（maintenance 侧显式传入），
+ * 缺省时仍施加报告条数/字节上限（保证任何调用都不会再写出 2.4MB 报告），但
+ * 扫描窗口只在 lite 模式生效（人工 `memory_consolidate` 的显式 since 语义不变）。
+ */
+function liteLimits(config = {}) {
+  const row = config?.lite && typeof config.lite === 'object' && !Array.isArray(config.lite) ? config.lite : null;
+  return {
+    active: row !== null,
+    windowDays: boundedInt(row?.windowDays, LITE_WINDOW_DAYS, 1, 60),
+    maxEntries: boundedInt(row?.maxEntries, LITE_REPORT_MAX_ENTRIES, 1, 2000),
+    maxReportBytes: boundedInt(row?.maxReportBytes, LITE_REPORT_MAX_BYTES, 1024, 4 * 1024 * 1024),
+  };
+}
+
+function dayFloor(now, days) {
+  const floorMs = (now instanceof Date ? now.getTime() : Date.now()) - days * 24 * 60 * 60 * 1000;
+  return dayString(new Date(floorMs));
 }
 
 function collapse(text) {
@@ -523,8 +555,10 @@ function bestTarget(paragraph, index) {
 
 function reportText({
   root, sinceDay, files, proposals, undated, badAffect, duplicates,
-  stateUpdated, lastConsolidated,
+  stateUpdated, lastConsolidated, totalProposals = proposals.length,
+  truncated = false, limits = liteLimits({}),
 }) {
+  const listed = proposals.length;
   const lines = [
     '# 巩固提案',
     '',
@@ -532,12 +566,19 @@ function reportText({
     `- 记忆根：${root}`,
     `- 增量起点：${sinceDay ?? '（无，读全部 journal）'}`,
     `- journal 文件：${files.length}`,
-    `- 提案：${proposals.length}`,
+    `- 提案：${totalProposals}（本次新增；报告列出 ${listed} 条）`,
     `- 去重跳过（seenProposals 已见）：${duplicates}`,
     `- 状态：${stateUpdated ? `lastConsolidated → ${lastConsolidated}` : '未推进（仍有未决提案）'}`,
     `- badAffect：${badAffect.length}`,
+    `- 上限：${limits.maxEntries} 条 / ${limits.maxReportBytes} 字节${truncated ? '（truncated=true，仅列本次新增的前段）' : ''}`,
     '',
   ];
+  if (truncated) {
+    lines.push(
+      `- 截断：本次新增 ${totalProposals} 条，已按上限只列前 ${listed} 条；完整提案 id 已记录在 memory-state.json，逐条状态用 memory_consolidate action="status"。`,
+      '',
+    );
+  }
   if (proposals.length === 0) {
     lines.push('本次没有需要归档的新增段落（已见提案不会重复列出）。', '');
   }
@@ -692,9 +733,36 @@ function writeAcceptedCard(root, entry, { now, rel, title, body, extras }) {
   }, { now });
 }
 
+/**
+ * F-W5-22: accept used to write the card first and the state last. A crash (or
+ * an `updateState` throw) between the two leaves the card on disk while the
+ * proposal is still pending. On retry, recognize that card as *this* proposal's
+ * accepted card so the account can be repaired instead of rejecting it as a
+ * duplicate (auto) or dying with E_CARD_EXISTS (manual).
+ *
+ * Reads only the first 4 KiB (frontmatter + the `- proposal:` body line), and
+ * matches the proposal id exactly — never a similarity score.
+ */
+function cardBelongsToProposal(root, rel, proposalId) {
+  try {
+    const abs = resolveInside(root, rel);
+    if (!fs.existsSync(abs)) return false;
+    const head = fs.readFileSync(abs, 'utf8').slice(0, 4000);
+    const pattern = /^(?:proposal_legacy_id|consolidation_proposal|proposal):\s*["']?([0-9a-f]{12})["']?\s*$/gim;
+    const wanted = String(proposalId).toLowerCase();
+    let match;
+    while ((match = pattern.exec(head)) !== null) {
+      if (match[1].toLowerCase() === wanted) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function proposalBacklog(entries) {
   const list = Array.isArray(entries) ? entries.filter((entry) => entry && typeof entry.id === 'string') : [];
-  const counts = { proposed: 0, accepted: 0, rejected: 0, superseded: 0 };
+  const counts = { proposed: 0, accepted: 0, rejected: 0, superseded: 0, expired: 0 };
   for (const entry of list) {
     const status = RESOLVED_STATUS.has(entry.status) ? entry.status : 'proposed';
     counts[status] += 1;
@@ -710,7 +778,7 @@ function proposalBacklog(entries) {
   return {
     total: list.length,
     pending: counts.proposed,
-    resolved: counts.accepted + counts.rejected + counts.superseded,
+    resolved: counts.accepted + counts.rejected + counts.superseded + counts.expired,
     ...counts,
     byDay: [...days.entries()].filter(([day]) => typeof day === 'string').sort(([a], [b]) => a.localeCompare(b))
       .map(([day, countsDay]) => ({ day, ...countsDay })),
@@ -783,18 +851,24 @@ export function resolveConsolidationProposal(args = {}, config = {}) {
       `- accepted_at: ${now.toISOString()}`,
     ].join('\n');
     // 2.2.0 lane A: one card-writing path for manual accept AND auto-accept.
-    card = writeAcceptedCard(root, entry, {
-      now,
-      rel,
-      title,
-      body,
-      extras: {
-        consolidation_proposal: proposalIdValue,
-        source_journal: entry.source ?? '',
-        source_lines: entry.lineStart ? `${entry.lineStart}-${entry.lineEnd}` : '',
-      },
-    });
-    entries[index] = { ...entry, status: 'accepted', resolvedAt: now.toISOString(), card: rel };
+    // F-W5-22: if that card is already on disk and belongs to this proposal,
+    // a previous accept crashed before updateState — reuse it instead of
+    // failing with E_CARD_EXISTS and leaving the proposal pending forever.
+    const recovered = cardBelongsToProposal(root, rel, proposalIdValue);
+    card = recovered
+      ? { rel, recovered: true }
+      : writeAcceptedCard(root, entry, {
+        now,
+        rel,
+        title,
+        body,
+        extras: {
+          consolidation_proposal: proposalIdValue,
+          source_journal: entry.source ?? '',
+          source_lines: entry.lineStart ? `${entry.lineStart}-${entry.lineEnd}` : '',
+        },
+      });
+    entries[index] = { ...entry, status: 'accepted', resolvedAt: now.toISOString(), card: rel, ...(recovered ? { recovered: true } : {}) };
   } else {
     const reason = collapse(args.reason ?? '').slice(0, 300);
     if (reason === '') throw memoryError('E_BAD_ARGUMENT', 'reject 需要 reason');
@@ -810,7 +884,7 @@ export function resolveConsolidationProposal(args = {}, config = {}) {
     action: actionName,
     object: proposalIdValue,
     result: action === 'accept'
-      ? `card=${card.rel}`
+      ? `card=${card.rel}${card.recovered ? ' (recovered: card already on disk)' : ''}`
       : `reason=${collapse(args.reason ?? '').slice(0, 200)}`,
     now,
   });
@@ -858,11 +932,21 @@ function memoryConsolidateLegacy(args = {}, config = {}) {
   const now = config.now instanceof Date ? config.now : new Date();
   const day = config.today ?? dayString(now);
   const state = readState(root);
+  const limits = liteLimits(config);
   const requestedSince = typeof args.since === 'string' && args.since.trim() ? args.since.trim() : null;
   const rawSince = requestedSince ?? state.lastConsolidated;
-  const sinceDay = isDayString(rawSince)
+  let sinceDay = isDayString(rawSince)
     ? rawSince.slice(0, 10)
     : (typeof rawSince === 'string' && /^\d{4}-\d{2}-\d{2}/.test(rawSince) ? rawSince.slice(0, 10) : null);
+  // 2.3.4 D7（只对常驻 lite 模式）：扫描窗口 ≤7 天，且不得早于
+  // max(lastConsolidated, now-7d)。人工 memory_consolidate 的显式 since 语义
+  // 保持不变（否则 memory.test.mjs 的 since 契约会被破坏）。
+  if (limits.active) {
+    const lastDay = lastDayOf(state.lastConsolidated);
+    const windowFloor = dayFloor(now, limits.windowDays);
+    const floor = lastDay && lastDay > windowFloor ? lastDay : windowFloor;
+    if (sinceDay === null || sinceDay < floor) sinceDay = floor;
+  }
 
   const seenProposals = (Array.isArray(state.seenProposals) ? state.seenProposals : [])
     .filter((entry) => entry && typeof entry.id === 'string');
@@ -983,10 +1067,35 @@ function memoryConsolidateLegacy(args = {}, config = {}) {
   const dir = reportsDir(root);
   ensureDir(root, dir);
   const reportPath = resolveInside(root, path.join('.longlive', 'reports', `consolidate-${day}.md`));
-  const content = `${reportText({
-    root, sinceDay, files, proposals, undated, badAffect, duplicates,
-    stateUpdated, lastConsolidated: lastDayOf(lastConsolidated) ?? lastConsolidated,
-  })}\n- 提案积压：${backlog.pending} 待决 / ${backlog.total} 总数（accepted ${backlog.accepted}, rejected ${backlog.rejected}）\n`;
+  const reportedLastDay = lastDayOf(lastConsolidated) ?? lastConsolidated;
+  const totalNew = proposals.length;
+  const listedAll = proposals.slice(0, limits.maxEntries);
+  const backlogLine =
+    `- 提案积压：${backlog.pending} 待决 / ${backlog.total} 总数` +
+    `（accepted ${backlog.accepted}, rejected ${backlog.rejected}, expired ${backlog.expired}）\n`;
+  const buildContent = (list, truncated) => `${reportText({
+    root, sinceDay, files, proposals: list, undated, badAffect, duplicates,
+    stateUpdated, lastConsolidated: reportedLastDay, totalProposals: totalNew,
+    truncated, limits,
+  })}${backlogLine}`;
+  let listedCount = listedAll.length;
+  let truncated = totalNew > listedAll.length;
+  let content = buildContent(listedAll, truncated);
+  // 字节上限从尾部丢提案块，二分找最大可放条数；头部截断标记始终保留。
+  if (Buffer.byteLength(content, 'utf8') > limits.maxReportBytes) {
+    let lo = 0;
+    let hi = listedAll.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      const candidate = buildContent(listedAll.slice(0, mid), true);
+      if (Buffer.byteLength(candidate, 'utf8') <= limits.maxReportBytes) lo = mid;
+      else hi = mid - 1;
+    }
+    listedCount = lo;
+    truncated = true;
+    content = buildContent(listedAll.slice(0, lo), true);
+  }
+  const reportBytes = Buffer.byteLength(content, 'utf8');
   if (fs.existsSync(reportPath)) {
     const backupDir = resolveInside(root, path.join('.longlive', 'reports', '.backups'));
     ensureDir(root, backupDir);
@@ -1023,8 +1132,13 @@ function memoryConsolidateLegacy(args = {}, config = {}) {
     reportPath,
     reportRel: relativePath(root, reportPath),
     sha256: write.sha256,
+    reportBytes,
+    reportedProposals: listedCount,
+    reportTruncated: truncated,
+    lite: limits,
     message:
-      `只读提案：${entries} 段增量 → ${proposals.length} 个新提案（已见跳过 ${duplicates} 段），` +
+      `只读提案：${entries} 段增量 → ${totalNew} 个新提案（已见跳过 ${duplicates} 段），` +
+      `报告列出 ${listedCount} 条${truncated ? '（已截断 truncated=true）' : ''}；` +
       `badAffect ${badAffect.length} 条；locked 目标跳过 ${lockedSkipped} 张；报告 ${relativePath(root, reportPath)}；` +
       `${stateUpdated ? `lastConsolidated 推进到 ${lastConsolidated}` : 'lastConsolidated 未推进'}；卡未改动`,
   };
@@ -1139,7 +1253,14 @@ export function autoResolveProposals(options = {}) {
       const cardByContent = cardIndex.contentKeys.get(contentKey) ?? null;
       const cardBySource = anchor ? (cardIndex.sourceKeys.get(anchor) ?? null) : null;
       const claimCard = claimNorm ? (cardIndex.claims.get(claimNorm) ?? null) : null;
-      if (cardByContent || cardBySource || claimCard || claimedContentKeys.has(contentKey)) {
+      // F-W5-22: a crash after the card write but before updateState leaves an
+      // existing card for *this* proposal. Recover it instead of rejecting the
+      // proposal as a duplicate of its own card.
+      const cardCandidates = [cardByContent, cardBySource, claimCard].filter((rel) => typeof rel === 'string' && rel !== '');
+      const recoveredRel = cardCandidates.find((rel) => cardBelongsToProposal(root, rel, entry.id)) ?? null;
+      if (recoveredRel) {
+        verdict = { action: 'accept', rule: 'already-accepted', recovered: true, cardRel: recoveredRel, contentKey, anchor };
+      } else if (cardByContent || cardBySource || claimCard || claimedContentKeys.has(contentKey)) {
         const skip = cardByContent ? `card:${cardByContent}`
           : cardBySource ? `card:${cardBySource}`
             : claimCard ? `claim:${claimCard}` : 'same-run-content';
@@ -1178,7 +1299,11 @@ export function autoResolveProposals(options = {}) {
         // similarity score.
         verdict = { action: 'review', rule: 'source_mismatch', reason: 'source_mismatch: 重读段落与提案摘录不一致（源可能已变更）' };
       } else if (fs.existsSync(resolveInside(root, cardRel))) {
-        verdict = { action: 'reject', rule: 'duplicate', reason: `auto: duplicate skip=card-file:${cardRel}`, contentKey, anchor };
+        if (cardBelongsToProposal(root, cardRel, entry.id)) {
+          verdict = { action: 'accept', rule: 'already-accepted', recovered: true, cardRel, contentKey, anchor };
+        } else {
+          verdict = { action: 'reject', rule: 'duplicate', reason: `auto: duplicate skip=card-file:${cardRel}`, contentKey, anchor };
+        }
       } else if (privacyScan(text).verdict !== 'none') {
         verdict = { action: 'review', rule: 'privacy', reason: 'privacy: privacyScan 命中 local_only，不自动入卡' };
       } else if (!allowAccept || accepted >= maxNewCards) {
@@ -1196,6 +1321,30 @@ export function autoResolveProposals(options = {}) {
 
     const entryIndex = indexOf.get(entry);
     if (verdict.action === 'accept') {
+      if (verdict.recovered) {
+        // F-W5-22: the card already exists; only the account has to catch up.
+        entries[entryIndex] = {
+          ...entry,
+          status: 'accepted',
+          resolvedAt: now.toISOString(),
+          card: verdict.cardRel,
+          auto: true,
+          autoRule: 'already-accepted',
+          recovered: true,
+          contentKey: verdict.contentKey,
+        };
+        accepted += 1;
+        claimedContentKeys.add(verdict.contentKey);
+        const recoveredAnchor = verdict.anchor || sourceAnchorOf(entry);
+        if (recoveredAnchor) claimedAnchors.add(recoveredAnchor);
+        mutations.push(entry.id);
+        appendAudit(root, {
+          action: 'memory_consolidate_accept',
+          object: entry.id,
+          result: `card=${verdict.cardRel} auto: already-accepted (recovered)`,
+          now,
+        });
+      } else {
       const text = verdict.src.text;
       const stop = Math.max(verdict.src.start, Number(entry.lineEnd) || verdict.src.start);
       const sourceLines = `${verdict.src.start}-${stop}`;
@@ -1249,6 +1398,7 @@ export function autoResolveProposals(options = {}) {
         result: `card=${card.rel} auto: ${verdict.rule}`,
         now,
       });
+      }
     } else {
       const reason = verdict.reason.slice(0, 300);
       entries[entryIndex] = {
@@ -1314,7 +1464,7 @@ export function autoResolveProposals(options = {}) {
 
 export {
   contentTokens, buildCardIndex, cosineScore, coverageScore, pickQuote, pickClaim, paragraphUnits,
-  proposalBacklog,
+  proposalBacklog, liteLimits,
 };
 
 /**

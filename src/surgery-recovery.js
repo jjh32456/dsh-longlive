@@ -161,6 +161,59 @@ export function recoveryReportPath(memoryRoot, now = new Date()) {
   return file;
 }
 
+// F-w4r-30: the startup check used to mint a fresh report file and a fresh
+// audit line on every start while the surgery state stayed unfinished, so one
+// stuck cut produced unbounded evidence and the newest file was not "the"
+// report. Remember the last report together with a key derived from the state
+// bytes: an unchanged state is reported once, a changed state is reported
+// again (new evidence for new facts), and a deleted report file re-reports.
+export const RECOVERY_LAST_FILENAME = 'surgery-recovery-last.json';
+
+function recoveryLastPath(memoryRoot) {
+  return path.join(longliveDir(memoryRoot), RECOVERY_LAST_FILENAME);
+}
+
+function readRecoveryLast(memoryRoot) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(recoveryLastPath(memoryRoot), 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeRecoveryLast(memoryRoot, payload) {
+  try {
+    const file = recoveryLastPath(memoryRoot);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const text = `${JSON.stringify(payload, null, 2)}\n`;
+    const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmp, text, 'utf8');
+    fs.renameSync(tmp, file);
+    return file;
+  } catch {
+    // Dedupe is an optimisation: a read-only .longlive must never turn a real
+    // recovery into a crash. Falling back to a duplicate report is honest.
+    return null;
+  }
+}
+
+function stateFileSha(memoryRoot) {
+  try {
+    return sha256File(surgeryStatePath(memoryRoot));
+  } catch {
+    return null;
+  }
+}
+
+function recoveryDedupeKey(state, stateSha) {
+  return [
+    asText(state?.surgeryId) ?? '-',
+    asText(state?.phase) ?? '-',
+    stateSha ?? '-',
+  ].join('|');
+}
+
 function asText(value) {
   return typeof value === 'string' && value.trim() !== '' ? value : null;
 }
@@ -852,6 +905,20 @@ export function checkSurgeryOnStart(options = {}) {
     loadedHostVersion,
     stateRead,
   });
+  // F-w4r-30: one unfinished surgery -> one report, until the state changes.
+  const dedupeKey = recoveryDedupeKey(state, stateFileSha(memoryRoot));
+  const last = readRecoveryLast(memoryRoot);
+  if (last && last.key === dedupeKey && asText(last.reportPath) && fs.existsSync(last.reportPath)) {
+    return {
+      checked: false,
+      reason: 'already-reported',
+      statePath: stateRead.path,
+      surgeryId: asText(state.surgeryId),
+      reportPath: last.reportPath,
+      reportSha256: asText(last.reportSha256),
+      dedupeKey,
+    };
+  }
   let written = null;
   let writeError = null;
   try {
@@ -859,6 +926,15 @@ export function checkSurgeryOnStart(options = {}) {
     report.reportPath = written.path;
     report.reportSha256 = written.sha256;
     report.auditLine = written.auditLine;
+    report.dedupeKey = dedupeKey;
+    writeRecoveryLast(memoryRoot, {
+      kind: 'longlive-surgery-recovery-last',
+      version: 1,
+      at: new Date(now).toISOString(),
+      key: dedupeKey,
+      reportPath: written.path,
+      reportSha256: written.sha256,
+    });
   } catch (error) {
     writeError = { code: error?.code ?? 'REPORT_WRITE_FAILED', message: error?.message ?? String(error) };
     report.reportWriteError = writeError;
@@ -1376,7 +1452,16 @@ export function readReceiptPendingMarkers({ memoryRoot } = {}) {
     if (!payload || seen.has(payload.eventId)) continue;
     // A temp marker belongs to exactly one memory root; never let another
     // profile's leftover marker repair this one.
-    if (memoryRoot && asText(payload.memoryRoot) && !sameFilePath(payload.memoryRoot, memoryRoot)) continue;
+    // F-w4r-26: a marker written by a profile without a memory root carries
+    // memoryRoot: null, so there is no owner to compare against. It may only be
+    // claimed by a rootless reader; every profile-bound reader must ignore it
+    // (fail closed: an unowned receipt is not evidence for this profile).
+    const markerRoot = asText(payload.memoryRoot);
+    if (!memoryRoot) {
+      if (markerRoot) continue;
+    } else if (!markerRoot || !sameFilePath(markerRoot, memoryRoot)) {
+      continue;
+    }
     seen.add(payload.eventId);
     markers.push({ ...payload, path: file });
   }
@@ -1661,6 +1746,33 @@ function dryRunReceiptRefusal(memoryRoot) {
 }
 
 /**
+ * F-w4r-28：回执备份只保留最近一份。每写一次回执都会生成
+ * `<session>.bak-receipt-<stamp>`，如果永不清理，会话目录会随每次手术增长。
+ * 清理是 best-effort：删不掉不影响已经写成功的回执，也不能误删其它会话的备份。
+ */
+function pruneReceiptBackups(sessionFile, keepPath) {
+  const dir = path.dirname(sessionFile);
+  const prefix = `${path.basename(sessionFile)}.bak-receipt-`;
+  const keep = path.basename(keepPath);
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!name.startsWith(prefix) || name === keep) continue;
+    const full = path.join(dir, name);
+    try {
+      if (!fs.lstatSync(full).isFile()) continue;
+      fs.unlinkSync(full);
+    } catch {
+      /* best effort: a locked or racing backup must not fail the receipt */
+    }
+  }
+}
+
+/**
  * Append the visible receipt to the session and record it in the stage file.
  *
  * R2-04 single writer: a short-lived lock next to the state file serialises
@@ -1854,16 +1966,57 @@ function writeSurgeryReceiptLocked({ sessionPath, memoryRoot, now, via }) {
   } catch (error) {
     return { ok: false, code: 'RECEIPT_BACKUP_FAILED', message: `${backupPath}: ${error?.message ?? error}` };
   }
+  let backupSha;
+  try {
+    backupSha = sha256File(backupPath);
+  } catch (error) {
+    return { ok: false, code: 'RECEIPT_BACKUP_FAILED', message: `${backupPath}: ${error?.message ?? error}` };
+  }
   try {
     writeSessionAtomic(file, next);
   } catch (error) {
+    // F-w4r-27: only roll back when the session still holds exactly the bytes
+    // that were backed up. The host can append events while the rename is
+    // blocked by an open handle; copying the backup back then silently drops
+    // those bytes. A byte-identical rollback is safe, anything else is left
+    // untouched and reported for manual recovery from backupPath.
+    let currentSha = null;
     try {
-      fs.copyFileSync(backupPath, file);
+      currentSha = sha256File(file);
     } catch {
-      /* the backup path is reported below either way */
+      currentSha = null;
     }
-    return { ok: false, code: 'RECEIPT_WRITE_FAILED', message: `${file}: ${error?.message ?? error}`, backupPath };
+    let restored = false;
+    if (currentSha !== null && currentSha === backupSha) {
+      try {
+        fs.copyFileSync(backupPath, file);
+        restored = sha256File(file) === backupSha;
+      } catch {
+        restored = false;
+      }
+    }
+    let restoreSkipped;
+    if (!restored) {
+      if (currentSha === null) {
+        restoreSkipped = '无法读取当前会话 sha，未用旧备份覆盖';
+      } else if (currentSha !== backupSha) {
+        restoreSkipped =
+          '会话在回执写入失败点之后出现了新字节，未用旧备份覆盖；若需还原请人工比对 backupPath 后处理';
+      } else {
+        restoreSkipped = '会话仍等于备份但还原拷贝失败，请人工用 backupPath 恢复';
+      }
+    }
+    return {
+      ok: false,
+      code: 'RECEIPT_WRITE_FAILED',
+      message: `${file}: ${error?.message ?? error}`,
+      backupPath,
+      backupSha,
+      restored,
+      ...(restoreSkipped ? { restoreSkipped } : {}),
+    };
   }
+  pruneReceiptBackups(file, backupPath);
 
   const receipt = {
     written: true,

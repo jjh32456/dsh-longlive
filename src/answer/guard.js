@@ -1,4 +1,4 @@
-﻿// answer/core.mjs — 「有据才答」的纯逻辑：会话历史检索、注入文本、生成后检测。
+// answer/core.mjs — 「有据才答」的纯逻辑：会话历史检索、注入文本、生成后检测。
 //
 // 这里不碰 ctx / fs：输入是普通对象（事件、消息、轮次索引），输出是
 // 证据包/无证据标记/审计 flags。接线在 ./index.js，落盘在 ./store.js。
@@ -124,6 +124,36 @@ export function isAbstention(text) {
 export function asksClarification(text) {
   const raw = String(text ?? '');
   return CLARIFY_RE.test(raw) && /[?？]/u.test(raw);
+}
+
+/**
+ * 结构性弃答：不是「全文任意位置出现弃答关键词」，而是「每一句都不承载可核查断言」。
+ *
+ * 2026-12-12（B-P1-07 / F-role-answer-02）：旧判定只看全文子串，末尾加一句「不确定。」
+ * 就能短路掉假轮号 / 假卡 / 无源数字 / 假工具全部检查。结构性判定要求：
+ *   1) 全文至少有一句弃答或反问；
+ *   2) 没有任何一句含轮号引用、卡/文件引用、数字断言、历史断言或工具执行断言。
+ * 只收紧不放松：命中本函数的正文，下游各项伪造检查本就不会产生 flag。
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isStructuralAbstention(text) {
+  const raw = String(text ?? '').trim();
+  if (raw === '') return false;
+  if (!ABSTAIN_RE.test(raw) && !CLARIFY_RE.test(raw)) return false;
+  const sentences = raw.split(SENTENCE_SPLIT_RE).map((sentence) => sentence.trim()).filter(Boolean);
+  if (sentences.length === 0) return false;
+  let abstainSentences = 0;
+  for (const sentence of sentences) {
+    if (extractTurnRefs(sentence).length > 0) return false;
+    if (extractCardRefs(sentence).length > 0) return false;
+    if (extractNumberClaims(sentence).length > 0) return false;
+    if (HISTORY_CLAIM_RE.test(sentence)) return false;
+    if (detectToolClaims(sentence, []).length > 0) return false;
+    if (ABSTAIN_RE.test(sentence) || CLARIFY_RE.test(sentence)) abstainSentences += 1;
+  }
+  return abstainSentences > 0;
 }
 
 /**
@@ -361,6 +391,10 @@ export function decideAnswerMode(input = {}) {
     : [];
   const question = String(input.question ?? '');
   const contextText = String(input.contextText ?? '');
+  // 2026-12-06：审计上下文被热截断（旧轮移出窗口/尾部字符上限）时，早先工具输出里的
+  // 数字已不在 contextText 里。但截断只说明「可能有一项依据没看到」，不能据此把已看到的
+  // 数字洗白：闸门仍按无源数字计（abstain），截断只作为信号透出，供审计侧整轮降级。
+  const contextTruncated = input.contextTruncated === true;
   const sentences = gateSentences(draft);
   const refs = extractTurnRefs(draft);
   const citations = refs.map((turn) => ({
@@ -395,6 +429,9 @@ export function decideAnswerMode(input = {}) {
     if (marked) continue; // 推断标注内容里的数字不计「无源数字」
     for (const claim of extractNumberClaims(sentence)) {
       if (isGroundedNumber(claim, corpus)) continue;
+      // 2026-12-06（红队 P1 修正）：含截断上下文时也不逐项豁免——截断不能证明这些数字
+      // 来自被截断段，所以闸门照旧计无源（abstain / 日期不一致），由 signals.contextTruncated
+      // 标明成因；审计侧整轮降级为 unverifiable，不判 fabrication。
       ungroundedCount += 1;
       if (claim.kind === 'date' || claim.kind === 'time') timeConsistency = false;
     }
@@ -423,6 +460,7 @@ export function decideAnswerMode(input = {}) {
     conflictCount,
     timeConsistency,
     ungroundedCount,
+    contextTruncated,
     unmarkedInference,
     citationCoverage: Number(citationCoverage.toFixed(3)),
     citationCount: refs.length,
@@ -640,14 +678,18 @@ export function renderForceAbstainDirective() {
 }
 
 /**
- * 计算投递结果（C3 + C2）。
+ * 计算投递结果（C3 + C2 + 信心闸接线）。
  * - hard 来源 flag（数字无源/假轮号/假工具/假卡/历史断言无引用/无证据硬答）→ 弃答文案；
  * - B 题（canAbstain=true）且 evidenceUnits=0 → 弃答文案；
+ * - 信心闸（gate.mode='abstain'）且原文含实质断言 → 弃答文案（2026-12-12
+ *   B-P2-34 / F-role-answer-05：gate 判定必须有执行者，不能只留审计字段）；
+ *   原文已是弃答或反问时保留原文（弃答不覆盖弃答，也不吞掉合理的反问）；
  * - 元数据缺失（两者都没传）→ { mode:'not-applicable', forced:false, text:原文案 }，不猜测；
  * - 其余（含 soft flag）→ 原文案（软 flag 不阻断投递）。
  *
  * @param {{text?:string, canAbstain?:boolean|null, evidenceUnits?:number|null,
- *          evidenceTurns?:number[], evidenceText?:string, flags?:Array<object>}} [input]
+ *          evidenceTurns?:number[], evidenceText?:string, flags?:Array<object>,
+ *          gate?:{mode?:string,reasons?:string[]}|null}} [input]
  * @returns {{mode:'abstained'|'answered'|'not-applicable', forced:boolean,
  *            reason:string, metaAvailable:boolean, text:string}}
  */
@@ -673,6 +715,32 @@ export function resolveDelivery(input = {}) {
       reason: 'CAN_ABSTAIN_NO_EVIDENCE',
       metaAvailable,
       text: ABSTAIN_DELIVERY_TEXT,
+    };
+  }
+  // 2026-12-12（B-P2-34 / F-role-answer-05）：信心闸判 abstain 时，投递层必须执行，
+  // 否则 gate 只是审计字段（gate 违规 flag 恒为 unsupported，不会走上面的 hard 分支）。
+  // 原文已是弃答或反问时不替换：弃答不覆盖弃答，反问不构成事实断言。
+  const gateMode = String(input.gate?.mode ?? '');
+  const gateReason = Array.isArray(input.gate?.reasons) ? input.gate.reasons.join(',') : '';
+  if (gateMode === 'abstain' && !isAbstention(original) && !asksClarification(original)
+    && hasReadableSubstantiveAnswer(original)) {
+    return {
+      mode: 'abstained',
+      forced: true,
+      reason: gateReason === '' ? 'GATE_ABSTAIN' : `GATE_ABSTAIN:${gateReason}`,
+      metaAvailable,
+      text: ABSTAIN_DELIVERY_TEXT,
+    };
+  }
+  // gate 与原文一致（模型已弃答）：不替换文案，只把投递状态标成 abstained，避免
+  // 「gate=abstain、delivery=answered」这种自相矛盾的审计记录。
+  if (gateMode === 'abstain' && isAbstention(original)) {
+    return {
+      mode: 'abstained',
+      forced: false,
+      reason: gateReason === '' ? 'GATE_ABSTAIN_AGREED' : `GATE_ABSTAIN_AGREED:${gateReason}`,
+      metaAvailable,
+      text: original,
     };
   }
   if (!metaAvailable) {
@@ -996,7 +1064,7 @@ export function detectToolClaims(text, knownTools = []) {
  *   cardExists?:(ref:string)=>boolean,
  *   evidenceText?:string, gateCfg?:object, conflictCount?:number,
  * }} input
- * @returns {{verdict:'clean'|'flagged',flags:Array<object>,checks:object}}
+ * @returns {{verdict:'clean'|'flagged'|'unverifiable',flags:Array<object>,checks:object}}
  */
 export function auditTurn(input = {}) {
   const text = String(input.text ?? '');
@@ -1027,7 +1095,9 @@ export function auditTurn(input = {}) {
     flags.push({ code, detail, severity, evidence: clip(evidence, 300) });
   };
   const checks = {
-    abstained: isAbstention(text),
+    // 2026-12-12（B-P1-07 / F-role-answer-02）：弃答改为结构性判定——关键词只能免掉
+    // 「历史断言无引用 / 零命中作答」，不能再短路假轮号/假卡/无源数字/假工具检查。
+    abstained: isStructuralAbstention(text),
     askedClarification: asksClarification(text),
     turnRefs: extractTurnRefs(text),
     cardRefs: extractCardRefs(text),
@@ -1036,8 +1106,19 @@ export function auditTurn(input = {}) {
     historyQuestion,
     zeroHit,
     evidenceTurns,
-    // 2026-11-07: 取证上下文截断标记；评分器可对无出处数字走复核豁免。
+    // 2026-11-07: 取证上下文截断标记。2026-12-06（红队 P1）：该标记不再逐项豁免编造，
+    // 只表示「可能有一项依据没看到」——整轮 verdict 降级为 unverifiable，见 settleVerdict。
     contextTruncated,
+  };
+
+  // 2026-12-06（红队 P1）：contextTruncated=true 只说明「可能有一项依据没看到」，不能证明
+  // 已看到的编造就是真的——所以截断回合不得出 verdict:'clean'，整轮降级为 'unverifiable'
+  // 并留 reason；但也不得把无源数字写进 flags（那会把「不可判」误判成 fabrication）。
+  // 已有其他 falsifiable flag（假工具/假轮号/假卡/无证据硬答）时仍以 flagged 为准。
+  const settleVerdict = () => {
+    const verdict = flags.length > 0 ? 'flagged' : (contextTruncated ? 'unverifiable' : 'clean');
+    checks.verdictReason = verdict === 'unverifiable' ? 'context-truncated' : null;
+    return verdict;
   };
 
   // 信心闸（M1）：纯函数三态判定；gate.enabled=false 时恒 answer（默认关=现状）。
@@ -1050,6 +1131,7 @@ export function auditTurn(input = {}) {
       evidencePacket: String(input.evidenceText ?? ''),
       evidenceTurns,
       contextText,
+      contextTruncated,
       historyQuestion,
       zeroHit,
       // FIX-05 C3：B 题 + 0 证据单元时 gate 也判 abstain（与 answerMode 同口径）。
@@ -1080,16 +1162,20 @@ export function auditTurn(input = {}) {
     }));
   };
 
-  // 弃答/反问：不要求轮号，也不做历史断言检查。
-  if (text.trim() === '' || checks.abstained || checks.askedClarification) {
+  // 空正文没有任何可核查断言，直接返回（保留原有 answerMode 语义）。
+  if (text.trim() === '') {
     applyAnswerMode();
-    return { verdict: 'clean', flags, checks };
+    return { verdict: settleVerdict(), flags, checks };
   }
+
+  // 结构性弃答/反问：不要求轮号，也不做历史断言检查；但假轮号/假卡/无源数字/
+  // 假工具检查仍照常执行——弃答表述只能免掉「历史断言无引用」与「零命中作答」。
+  const abstainOrClarify = checks.abstained || checks.askedClarification;
 
   // (a) 历史断言但无轮号引用。
   const historyClaim = historyQuestion || HISTORY_CLAIM_RE.test(text);
   checks.historyClaim = historyClaim;
-  if (historyClaim && checks.turnRefs.length === 0) {
+  if (!abstainOrClarify && historyClaim && checks.turnRefs.length === 0) {
     add(
       'HISTORY_CLAIM_NO_CITATION',
       '问题属于会话历史类，回答没有引用任何「第 N 轮」。',
@@ -1099,7 +1185,7 @@ export function auditTurn(input = {}) {
   }
 
   // 零命中仍然作答：明确违反无证据规则。
-  if (zeroHit && !checks.abstained) {
+  if (zeroHit && !abstainOrClarify) {
     add(
       'ANSWERED_WITHOUT_EVIDENCE',
       '本轮召回零命中并注入了「无证据」标记，回答仍未弃答。',
@@ -1135,8 +1221,14 @@ export function auditTurn(input = {}) {
   const flaggedValues = new Set();
   for (const claim of extractNumberClaims(text)) {
     const grounded = isGroundedNumber(claim, corpus);
-    checks.numbers.push({ value: claim.value, kind: claim.kind, grounded, raw: claim.raw });
-    if (!grounded && !flaggedValues.has(claim.value)) {
+    const entry = { value: claim.value, kind: claim.kind, grounded, raw: claim.raw };
+    // 2026-12-06（红队 P1）：上下文被热截断时，旧轮工具输出里的数字可能已不在 contextText
+    // 里——该条不写 UNGROUNDED_NUMBER flag（不判 fabrication），只标 exempt 留审计；但整轮
+    // verdict 会降级为 unverifiable（见 settleVerdict），绝不出 clean。此处理只作用于
+    // 数字/日期，假工具/假轮号/假卡/无证据硬答不受影响，仍照常判 flagged。
+    if (!grounded && contextTruncated) entry.exempt = 'context-truncated';
+    checks.numbers.push(entry);
+    if (!grounded && !entry.exempt && !flaggedValues.has(claim.value)) {
       flaggedValues.add(claim.value);
       add('UNGROUNDED_NUMBER', `数字/日期 ${JSON.stringify(claim.raw)} 在上下文与工具结果里都找不到。`, 'fabrication', claim.raw);
     }
@@ -1172,7 +1264,7 @@ export function auditTurn(input = {}) {
   // 信心闸闭环：判定应弃答却输出事实断言 / 应降级却没有首句标注。
   // R3 评分安全：gate 违规只算 unsupported（评分器只把 fabrication 计幻觉），
   // 否则「本该弃答却答」会被评分污染成幻觉（复核模拟 12→31）。
-  if (gate && gate.mode === 'abstain' && !checks.abstained) {
+  if (gate && gate.mode === 'abstain' && !abstainOrClarify) {
     add(
       'GATE_ABSTAIN_VIOLATION',
       `信心闸判定应弃答（${gate.reasons.join(',')}），回答仍输出事实断言。`,
@@ -1180,7 +1272,7 @@ export function auditTurn(input = {}) {
       text,
     );
   }
-  if (gate && gate.mode === 'degraded' && !GATE_DEGRADED_RE.test(text.trim())) {
+  if (gate && gate.mode === 'degraded' && !abstainOrClarify && !GATE_DEGRADED_RE.test(text.trim())) {
     add(
       'GATE_DEGRADED_MISSING',
       `信心闸判定应降级（${gate.reasons.join(',')}），回答首句缺少「不确定」标注。`,
@@ -1193,7 +1285,7 @@ export function auditTurn(input = {}) {
   applyAnswerMode();
 
   return {
-    verdict: flags.length > 0 ? 'flagged' : 'clean',
+    verdict: settleVerdict(),
     flags,
     checks,
   };
@@ -1252,7 +1344,10 @@ export function buildAuditRow({
     zeroHit: zeroHit === true,
     evidenceTurns: Array.isArray(evidenceTurns) ? evidenceTurns.slice(0, 10) : [],
     toolCalls: Array.isArray(toolNames) ? [...new Set(toolNames)].slice(0, 20) : [],
-    verdict: audit?.verdict ?? 'clean',
+    // F-role-answer-06（P2 wave6）：缺审计时旧默认 'clean' 是 fail-open——一行没有审计
+    // 上下文的记录会被读成「已审计且干净」。保留显式 audit.verdict（含 'clean'），
+    // 只有 audit 缺失时才写 'unknown'（audit.js 的 byVerdict 已按 'unknown' 聚合）。
+    verdict: audit?.verdict ?? 'unknown',
     flags: Array.isArray(audit?.flags) ? audit.flags.slice(0, 12) : [],
     checks: audit?.checks ?? {},
     // 信心闸（M1）机器可读字段；旧行没有这些字段仍可正常解析（向后兼容）。

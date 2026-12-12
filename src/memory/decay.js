@@ -17,6 +17,7 @@ import path from 'node:path';
 
 import { appendAuditRecord } from './audit-records.js';
 import { appendRecordLine } from './capture.js';
+import { withSyncLease } from './lock.js';
 import { memoryError, relativePath, resolveInside } from './paths.js';
 import { isProtectedPath } from './retention.js';
 import { appendAudit, backupInto, ensureDir, sha256Text, writeFileAtomic } from './state.js';
@@ -359,17 +360,51 @@ function promoteDirOf(root, id) {
   return path.join(path.resolve(String(root)), VERSIONS_DIR, 'records', `${sha256Text(String(id)).slice(0, 12)}.jsonl`);
 }
 
+/**
+ * 读 promote 链：逐行解析，坏行不拖垮整条链 —— 好行照常返回，坏行记进
+ * `corrupt[{line,reason,sha256}]` 并原样追加到 `<file>.corrupt-<ts>`（quarantine），
+ * 保证「读得到 + 不丢证据」。写路径（promoteRecord/promoteRollback）见 corrupt 即
+ * E_CHAIN_CORRUPT，避免在链有洞时铸出重复 claimVersion。
+ */
 export function promoteHistory({ root, id } = {}) {
   const file = promoteDirOf(root, id);
   let raw;
   try {
     raw = fs.readFileSync(file, 'utf8');
   } catch (error) {
-    if (error?.code === 'ENOENT') return { id, file, version: null, versions: [] };
+    if (error?.code === 'ENOENT') return { id, file, version: null, versions: [], corrupt: [], quarantine: null };
     throw error;
   }
-  const versions = raw.split(/\r?\n/).filter((line) => line.trim() !== '').map((line) => JSON.parse(line));
-  return { id, file, version: versions.at(-1)?.claimVersion ?? null, versions };
+  const versions = [];
+  const corrupt = [];
+  const badLines = [];
+  raw.split(/\r?\n/).forEach((line, index) => {
+    if (line.trim() === '') return;
+    try {
+      const row = JSON.parse(line);
+      if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error('row is not an object');
+      versions.push(row);
+    } catch (error) {
+      corrupt.push({
+        line: index + 1,
+        reason: String(error?.message ?? error).slice(0, 200),
+        sha256: sha256Text(line),
+      });
+      badLines.push(line);
+    }
+  });
+  let quarantine = null;
+  if (badLines.length > 0) {
+    quarantine = `${file}.corrupt-${Date.now()}`;
+    const fd = fs.openSync(quarantine, 'a');
+    try {
+      fs.writeSync(fd, `${badLines.join('\n')}\n`);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  return { id, file, version: versions.at(-1)?.claimVersion ?? null, versions, corrupt, quarantine };
 }
 
 /**
@@ -380,35 +415,50 @@ export function promoteRecord({ root, record, supersedes = null, expectedVersion
   const memoryRoot = String(root ?? '');
   if (memoryRoot === '') throw memoryError('E_MEMORY_ROOT', 'promoteRecord requires root');
   if (!record || typeof record.id !== 'string' || record.id === '') throw memoryError('E_PROMOTE_RECORD', 'promote 需要 record.id');
-  const history = promoteHistory({ root: memoryRoot, id: record.id });
-  const applied = history.versions.at(-1) ?? null;
-  const currentVersion = applied?.claimVersion ?? 0;
-  if (expectedVersion !== null && expectedVersion !== currentVersion) {
-    throw memoryError('E_CAS_VERSION', `promote CAS 失败：期望 v${expectedVersion}，当前 v${currentVersion}`);
-  }
-  const version = currentVersion + 1;
-  const row = {
-    ...record,
-    schema: PROMOTE_SCHEMA,
-    id: record.id,
-    claimVersion: version,
-    prevVersion: applied ? `${record.id}@v${currentVersion}` : null,
-    supersedes: supersedes ? [supersedes] : (record.supersedes ?? []),
-    state: record.state ?? 'active',
-    audit: { by, reason, createdAt: now.toISOString() },
-    updatedAt: now.toISOString(),
-  };
-  const file = promoteDirOf(memoryRoot, record.id);
-  ensureDir(memoryRoot, path.dirname(file));
-  fs.appendFileSync(file, `${JSON.stringify(row)}\n`, 'utf8');
-  appendAudit(memoryRoot, { action: 'memory_promote', object: `${record.id}@v${version}`, result: `supersedes=${row.supersedes.join(',') || '-'} by=${by}`, now });
-  auditRow({ root: memoryRoot, action: 'promote', recordId: record.id, extra: { claimVersion: version, supersedes: row.supersedes, prevVersion: row.prevVersion }, now });
-  return { ok: true, schema: PROMOTE_SCHEMA, id: record.id, claimVersion: version, prevVersion: row.prevVersion, supersedes: row.supersedes, file, record: row };
+  const lockFile = path.join(
+    path.resolve(memoryRoot),
+    '.longlive',
+    'locks',
+    `promote-${sha256Text(String(record.id)).slice(0, 12)}.lock`,
+  );
+  // 读历史→CAS→append 必须串行，否则两个写者会各自通过 CAS 并追加同一 claimVersion。
+  return withSyncLease(lockFile, {}, () => {
+    const history = promoteHistory({ root: memoryRoot, id: record.id });
+    if (history.corrupt.length > 0) {
+      throw memoryError('E_CHAIN_CORRUPT', `promote 链 ${record.id} 含 ${history.corrupt.length} 条坏行，拒绝写入（已隔离到 ${history.quarantine}）`);
+    }
+    const applied = history.versions.at(-1) ?? null;
+    const currentVersion = applied?.claimVersion ?? 0;
+    if (expectedVersion !== null && expectedVersion !== currentVersion) {
+      throw memoryError('E_CAS_VERSION', `promote CAS 失败：期望 v${expectedVersion}，当前 v${currentVersion}`);
+    }
+    const version = currentVersion + 1;
+    const row = {
+      ...record,
+      schema: PROMOTE_SCHEMA,
+      id: record.id,
+      claimVersion: version,
+      prevVersion: applied ? `${record.id}@v${currentVersion}` : null,
+      supersedes: supersedes ? [supersedes] : (record.supersedes ?? []),
+      state: record.state ?? 'active',
+      audit: { by, reason, createdAt: now.toISOString() },
+      updatedAt: now.toISOString(),
+    };
+    const file = promoteDirOf(memoryRoot, record.id);
+    ensureDir(memoryRoot, path.dirname(file));
+    fs.appendFileSync(file, `${JSON.stringify(row)}\n`, 'utf8');
+    appendAudit(memoryRoot, { action: 'memory_promote', object: `${record.id}@v${version}`, result: `supersedes=${row.supersedes.join(',') || '-'} by=${by}`, now });
+    auditRow({ root: memoryRoot, action: 'promote', recordId: record.id, extra: { claimVersion: version, supersedes: row.supersedes, prevVersion: row.prevVersion }, now });
+    return { ok: true, schema: PROMOTE_SCHEMA, id: record.id, claimVersion: version, prevVersion: row.prevVersion, supersedes: row.supersedes, file, record: row };
+  });
 }
 
 export function promoteRollback({ root, id, toVersion, by = 'admin', reason = '', now = new Date() } = {}) {
   const memoryRoot = String(root ?? '');
   const history = promoteHistory({ root: memoryRoot, id });
+  if (history.corrupt.length > 0) {
+    throw memoryError('E_CHAIN_CORRUPT', `promote 链 ${id} 含 ${history.corrupt.length} 条坏行，拒绝回滚（已隔离到 ${history.quarantine}）`);
+  }
   const target = history.versions.find((row) => row.claimVersion === toVersion);
   if (!target) throw memoryError('E_CHAIN_NO_VERSION', `promote 链 ${id} 没有 v${toVersion}`);
   const file = history.file;

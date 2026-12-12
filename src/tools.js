@@ -60,6 +60,7 @@ import { sessionIdOfLogFile } from './live-target.js';
 import { privacyScan } from './recall/privacy.mjs';
 import { appendGateLog } from './recall/gate-log.mjs';
 import { ACTION_KEYWORDS, actionKindsForText } from './gate/action-gate.js';
+import { recordActionReceipt } from './gate/receipt-store.mjs';
 import { searchEventsFts, searchEventsReadOnly } from './memory/event-index.js';
 import {
   buildTurnItems,
@@ -514,7 +515,49 @@ function lastTruncation(sessionPath) {
   }
 }
 
+// Loop breaker: a token-level repetition trap can make the model call
+// session_health {"session":"current"} forever after it has decided to give a
+// final answer. Warn on the 3rd identical call inside 60s and hard-stop on the
+// 4th, so the tool result itself changes and the host can end the turn.
+const HEALTH_LOOP_WINDOW_MS = 60_000;
+const HEALTH_LOOP_WARN_AT = 3;
+const HEALTH_LOOP_STOP_AT = 4;
+const healthLoopState = new Map();
+
+function healthLoopTick(args = {}, config = {}) {
+  const now = Date.now();
+  const target = String(args.sessionPath || args.sessionId || args.session || 'current');
+  const key = `${config.memoryRoot || ''}|${target}|${JSON.stringify(args)}`;
+  let st = healthLoopState.get(key);
+  if (!st || now - st.last > HEALTH_LOOP_WINDOW_MS) st = { n: 0, last: now };
+  st.n += 1;
+  st.last = now;
+  healthLoopState.set(key, st);
+  return { n: st.n, key };
+}
+
+function healthLoopLog(config = {}, n = 0, key = '') {
+  try {
+    const root = config.memoryRoot || process.env.DSH_LONGLIVE_MEMORY_ROOT || process.env.DSH_MEM || dshHome();
+    const dir = path.join(root, '.longlive');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, 'loop-breaker.log'), `${new Date().toISOString()} session_health repeated=${n} key=${key}\n`);
+  } catch { /* best effort */ }
+}
+
 export function sessionHealth(args = {}, config = {}) {
+  const loop = healthLoopTick(args, config);
+  if (loop.n >= HEALTH_LOOP_STOP_AT) {
+    healthLoopLog(config, loop.n, loop.key);
+    return {
+      status: 'error',
+      code: 'E_REPEATED_CALL',
+      repeatedCalls: loop.n,
+      sessionPath: args.sessionPath || null,
+      message: `STOP: session_health has been called ${loop.n} times in a row with identical arguments. ` +
+        'Do not call it again — produce the final text answer now, without tools.',
+    };
+  }
   const resolved = resolveSessionPath(args, config);
   if (!resolved.ok) return { status: 'error', ...resolved.error, error: resolved.error };
   const abs = resolved.sessionPath;
@@ -566,6 +609,11 @@ export function sessionHealth(args = {}, config = {}) {
   } catch (error) {
     base.status = 'corrupt';
     base.message = fsUnavailable('无法解析会话日志', error).message;
+  }
+  if (loop.n >= HEALTH_LOOP_WARN_AT) {
+    healthLoopLog(config, loop.n, loop.key);
+    base.loopWarning = `REPEATED_CALL(${loop.n}): identical session_health call; answer in text and stop calling tools.`;
+    base.message = `${base.loopWarning} ${base.message}`;
   }
   return base;
 }
@@ -1708,13 +1756,31 @@ function workerIdArg(args = {}) {
  * child id and report progress by session id.
  */
 function chooseWorkerProvider(subagents) {
-  let names = [];
-  try {
-    names = typeof subagents.list === 'function' ? subagents.list() : [];
-  } catch {
-    names = [];
+  // 2.4.2: the host's subagents service exposes getProvider() but NOT list().
+  // Probe the two continuable names by name first; only legacy hosts get the
+  // list() fallback. Using list() alone made every real host look empty and
+  // reported "no provider registered" even though spawn/fork were registered.
+  const names = [];
+  const add = (name) => {
+    if (typeof name === 'string' && name.length > 0 && !names.includes(name)) names.push(name);
+  };
+  if (typeof subagents.getProvider === 'function') {
+    for (const preferred of ['spawn', 'fork']) {
+      try {
+        if (subagents.getProvider(preferred)) add(preferred);
+      } catch {
+        // An absent provider is expected; try the next name.
+      }
+    }
   }
-  if (!Array.isArray(names) || names.length === 0) return null;
+  if (typeof subagents.list === 'function') {
+    try {
+      for (const name of subagents.list() ?? []) add(name);
+    } catch {
+      // list() is optional; getProvider() remains the authoritative path.
+    }
+  }
+  if (names.length === 0) return null;
   const continuable = [];
   for (const name of names) {
     try {
@@ -1760,7 +1826,7 @@ export async function workerSpawn(args = {}, config = {}) {
   }
   const provider = chooseWorkerProvider(subagents);
   if (!provider) {
-    return workerUnavailable('unavailable: 开子会话失败（subagents 服务没有注册任何 provider）');
+    return workerUnavailable('unavailable: 开子会话失败（宿主没有可用的 spawn/fork provider；provider 名可能不同或未注册）');
   }
   const label = (labelArg || prompt).slice(0, 120);
   const controller = new AbortController();
@@ -1783,12 +1849,12 @@ export async function workerSpawn(args = {}, config = {}) {
     const started = await subagents.startActivation({
       provider,
       label,
-      request: {
-        // Confirmed shape (dsh-tool-subagent/lib/index.js:464): content parts,
-        // not a bare string.
-        prompt: [{ type: 'text', text: prompt }],
-        parent,
-      },
+      // Host contract confirmed against dsh-tool-subagent: startActivation
+      // reads prompt/parent from the TOP-LEVEL spec, not from spec.request.
+      // Nesting them under `request` made spec.parent undefined on 0.2.3 and
+      // failed with "Cannot read properties of undefined (reading 'id')".
+      prompt: [{ type: 'text', text: prompt }],
+      parent,
       signal,
       delivery: 'parent',
     });
@@ -1867,10 +1933,25 @@ export async function workerStatus(args = {}, config = {}) {
   const subagents = probeService(host, 'subagents');
   const parent = workerParent(config);
   let catalogRow = null;
-  if (subagents && typeof subagents.listChildren === 'function' && parent && typeof parent.id === 'string') {
+  if (subagents && parent && typeof parent.id === 'string') {
     try {
-      const rows = await subagents.listChildren(parent.id, undefined);
-      catalogRow = Array.isArray(rows) ? rows.find((row) => row && row.id === workerId) ?? null : null;
+      // 2.4.2: host contract is listDescendants(rootSessionId), not the
+      // non-existent listChildren(parentId). Keep listChildren only as a
+      // legacy-host fallback and restrict the descendant result to the
+      // direct child (parentId === parent.id) so nested workers cannot be
+      // mistaken for this parent's worker.
+      if (typeof subagents.listDescendants === 'function') {
+        const rows = await subagents.listDescendants(parent.id, undefined);
+        catalogRow = Array.isArray(rows)
+          ? rows.find((row) => row
+            && row.kind === 'child'
+            && row.id === workerId
+            && row.parentId === parent.id) ?? null
+          : null;
+      } else if (typeof subagents.listChildren === 'function') {
+        const rows = await subagents.listChildren(parent.id, undefined);
+        catalogRow = Array.isArray(rows) ? rows.find((row) => row && row.id === workerId) ?? null : null;
+      }
     } catch {
       catalogRow = null;
     }
@@ -2109,9 +2190,24 @@ function writeActionGateReceipt(name, args, result, config) {
   const kinds = actionKindsForText(query);
   if (kinds.length === 0) return;
   if (!isPlainObject(config)) return;
+  const caller = resolveCallerSessionId(config);
+  const at = Date.now();
+  const resultCount = result.results.length;
+  // 2.3.2 B2：放行依据 = 进程内单点回执。先记内存（不依赖 memoryRoot，审计写失败也不影响放行），
+  // 磁盘行降级为事后审计；进程重启后内存为空 → 动作按「无回执」处理，绝不读盘放行。
+  recordActionReceipt({
+    sessionId: caller.id,
+    kinds,
+    kindSource: 'action',
+    decision: resultCount > 0 ? 'ok' : 'zero-hit',
+    resultCount,
+    source: 'memory_recall_tool',
+    tool: name,
+    turn: turnOfConfig(config),
+    at,
+  });
   const memoryRoot = memRoot(config, process.env);
   if (typeof memoryRoot !== 'string' || memoryRoot === '') return;
-  const caller = resolveCallerSessionId(config);
   const matchedKeywords = ACTION_KEYWORDS.filter((keyword) => query.toLowerCase().includes(keyword.toLowerCase()));
   const procedures = result.results
     .filter((row) => row && typeof row.path === 'string' && row.path.startsWith('procedures/'))
@@ -2127,7 +2223,7 @@ function writeActionGateReceipt(name, args, result, config) {
       `actionKind=${kinds.join(',')}`,
       `actionWords=${matchedKeywords.join('|')}`,
       `queryChars=${query.length}`,
-      `resultCount=${result.results.length}`,
+      `resultCount=${resultCount}`,
       ...(procedures.length > 0 ? [`procedureNames=${procedures.slice(0, 2).join('|')}`] : []),
     ],
   });
@@ -3318,9 +3414,15 @@ export async function registerTools(ctx, config = {}) {
   // 1.8.0 answer-guard: read-only answer_audit tool appended when enabled.
   const answerTools = Array.isArray(bound.answerTools) ? bound.answerTools : [];
   const extraTools = [...routerTools, ...d6Tools, ...answerTools];
-  const allTools = extraTools.length > 0
+  // 2.4.6: profile-level kill switch for individual tools. Unknown config keys
+  // are preserved by the non-strict schema, so this needs no schema leaf.
+  const disabledToolNames = new Set(
+    (Array.isArray(bound.disabledTools) ? bound.disabledTools : [])
+      .filter((name) => typeof name === 'string' && name.length > 0),
+  );
+  const allTools = (extraTools.length > 0
     ? [...TOOLS, ...extraTools]
-    : TOOLS;
+    : TOOLS).filter((tool) => !disabledToolNames.has(tool.name));
   const ownNames = new Set(allTools.map((tool) => tool.name));
   for (const tool of allTools) {
     ctx.tools.register(defineTool({

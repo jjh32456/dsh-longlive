@@ -200,7 +200,7 @@ export function createPanelAuth(options = {}) {
    * `source` only changes the audit label — the checks are identical by design.
    * The request body is never consulted for identity.
    */
-  function actionGate({ source = 'http', headers = {}, actorKind = 'host' } = {}) {
+  function actionGate({ source = 'http', headers = {}, actorKind } = {}) {
     if (!hostCapable) {
       stats.rejected += 1;
       throw new PanelAuthError('E_PANEL_HOST_ONLY', '权限门只允许宿主进程（host-injected secret 缺失）。', 403);
@@ -208,9 +208,19 @@ export function createPanelAuth(options = {}) {
     if (source !== 'http' && source !== 'tool' && source !== 'cli') {
       throw new PanelAuthError('E_SOURCE_INVALID', `未知入口：${source}`, 400);
     }
-    if (actorKind === 'subagent') {
+    // F-W6R-15：actorKind 必须由调用方显式给出，缺省不再当 host（fail-open）。
+    const kind = typeof actorKind === 'string' ? actorKind.trim() : '';
+    if (kind === '') {
+      stats.rejected += 1;
+      throw new PanelAuthError('E_ACTOR_REQUIRED', 'actorKind 必须显式传入（缺省拒绝：不得把未知调用方当宿主）。', 401);
+    }
+    if (kind === 'subagent') {
       stats.rejected += 1;
       throw new PanelAuthError('E_SUBAGENT_FORBIDDEN', 'subagent 不具有面板动作权限（一律 403）。', 403);
+    }
+    if (kind !== 'host' && kind !== 'panel') {
+      stats.rejected += 1;
+      throw new PanelAuthError('E_ACTOR_KIND_INVALID', `未知 actorKind：${kind}`, 403);
     }
     const verdict = verifyToken(headers);
     // P1-2: actor is injected by the host (token-bound); request bodies are never

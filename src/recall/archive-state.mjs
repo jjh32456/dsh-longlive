@@ -22,7 +22,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 
 import { appendGateLog } from './gate-log.mjs';
 
@@ -231,7 +231,7 @@ export function writeArchiveState(statePath, state, { memoryRoot = null, now = n
     appendArchiveStateFailure(memoryRoot, error.code, error.message);
     return { ok: false, error };
   }
-  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`;
   let backup = null;
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });

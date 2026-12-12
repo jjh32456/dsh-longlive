@@ -243,12 +243,18 @@ export function writeHealthDoc(memoryRoot, doc, options = {}) {
   assertNotSymlink(tmp);
   const fd = fs.openSync(tmp, 'wx');
   try {
-    fs.writeFileSync(fd, body, 'utf8');
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+    try {
+      fs.writeFileSync(fd, body, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    // F-W6-24: a failed write/rename must not leave the tmp file behind.
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try { fs.unlinkSync(tmp); } catch { /* best effort cleanup */ }
+    throw error;
   }
-  fs.renameSync(tmp, file);
   if (options.prune !== false) pruneHealthFiles(memoryRoot);
   return { file, bytes };
 }

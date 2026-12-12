@@ -176,7 +176,9 @@ export function readProcedureCandidates({ memoryRoot, now = new Date() } = {}) {
   for (const row of byKind.values()) {
     if (row.state !== 'pending') continue;
     const atMs = new Date(String(row.at ?? '')).getTime();
-    if (!Number.isFinite(atMs) || nowMs - atMs <= retentionMs) pending.push(row);
+    // F-W7B-058: an unparseable `at` is not evidence of freshness; drop it.
+    if (!Number.isFinite(atMs) || nowMs - atMs > retentionMs) continue;
+    pending.push(row);
   }
   return { ok: true, file, rows, bad, missing: store.missing, byKind, pending, pendingCount: pending.length, cap: MAX_PENDING };
 }

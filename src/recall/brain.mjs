@@ -5,6 +5,7 @@
 //   1. 判本轮属于哪种情形（子代理 / 非用户轮 / 同轮多 user / killswitch / 正常）；
 //   2. 正常时打分选卡 + 选程序卡，交给 recall-core 渲染成注入块；
 //   3. 每种情形恰好写一行 gate-log（d1 要求命中场景 1 行/轮）；
+//      口径（PLAN-MEMORY-FIRST §3）：召回轮每轮一行；skip 轮由 receipt 记录，不写 gate-log 行。
 //   4. 用宿主工厂造注入消息（模式 A）或仅记 fail（模式 B）。
 //
 // 失败一律显式：没有工厂 → 记 fail 且不注入；工厂造消息失败 → 记 fail 且不注入；
@@ -203,10 +204,16 @@ export function selectProcedures(memoryRoot, queryText, maxItems = 2) {
  * 情形判定 + 每轮一行 gate-log
  * ------------------------------------------------------------------ */
 function subagentOf(payload) {
-  const agent = payload?.agent;
-  return agent?.session?.header?.origin === 'subagent'
-    || agent?.origin === 'subagent'
-    || payload?.origin === 'subagent';
+  // A-3：payload.agent 若是 getter 会抛；判不出子代理就当非子代理（返回 false），
+  // 由调用方继续走正常注入，不让判定本身拖断 pre-step。
+  try {
+    const agent = payload?.agent;
+    return agent?.session?.header?.origin === 'subagent'
+      || agent?.origin === 'subagent'
+      || payload?.origin === 'subagent';
+  } catch {
+    return false;
+  }
 }
 
 function userMessagesOf(messages) {
@@ -220,7 +227,7 @@ function textOf(message) {
 
 /**
  * 当前步最后一条真实用户消息的首段文本。与 recall/index.js 里 firstTextOf(lastUserMessage)
- * 同源口径（取首个 content text 块，回退 data.text），供 continuity-volatile 匹配动作动词
+ * 同源口径（取首个 content text 块，回退 data.text），供程序卡匹配动作动词
  * 选程序卡；注入消息 / 子代理消息不算用户消息（isRealUserMessage 过滤）。
  */
 export function lastUserTextFromMessages(messages) {
@@ -282,7 +289,15 @@ export async function runHardGate({
 } = {}) {
   if (Number(payload?.step) !== 1) return { handled: false, decision };
   const messages = Array.isArray(decision?.messages) ? decision.messages : [];
-  const sessionId = String(payload?.agent?.session?.id ?? payload?.agent?.id ?? 'unknown');
+  // A-3：取 session id 可能抛（payload.agent 为 getter / 第三方会话对象）。抛错退回 'unknown'，
+  // 与「拿不到 id」同一路径，绝不让它把整条硬门连注入一起带走。
+  let sessionId;
+  try {
+    sessionId = String(payload?.agent?.session?.id ?? payload?.agent?.id ?? 'unknown');
+  } catch (error) {
+    warn?.('RECALL_SESSION_KEY_FAILED', error?.code ?? error?.message ?? error);
+    sessionId = 'unknown';
+  }
   const turn = normalizeTurn(payload);
   const memoryRoot = typeof cfg.memoryRoot === 'string' ? cfg.memoryRoot.trim() : '';
   const switchReason = cfg.autoRecall === false
@@ -374,6 +389,7 @@ export async function runHardGate({
         budget,
         memoryRoot: typeof memoryRoot === 'string' && memoryRoot !== '' ? memoryRoot : null,
         noChannel: true,
+        brainFit: cfg.brainFit && typeof cfg.brainFit === 'object' ? cfg.brainFit : null,
       },
     };
   }
@@ -390,6 +406,8 @@ export async function runHardGate({
       turn,
       budget,
       memoryRoot: typeof memoryRoot === 'string' && memoryRoot !== '' ? memoryRoot : null,
+      // BRAIN-FIT L1 输入：只传判断结果（mode/threat/modulators），明细留在 L0 状态里。
+      brainFit: cfg.brainFit && typeof cfg.brainFit === 'object' ? cfg.brainFit : null,
     },
   };
 }

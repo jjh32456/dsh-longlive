@@ -26,6 +26,15 @@ export const RECONCILE_FILE_PREFIX = 'reconcile-';
 const HIGH_VALUE_KIND = new Set(['conclusion', 'decision', 'incident']);
 const HIGH_VALUE_RE = /五问|智能体工程师|决定|结论|不能忘|重要|规则|承诺|教训|根因|必须|以后/iu;
 
+// F-W7B-070（P2 wave6）：path.resolve('') 返回进程 CWD，不是 ''。旧实现先 resolve 再
+// 判 root === ''，空 memoryRoot 永远绕过守卫，reconcile/promote 会读写 CWD 而不是记忆根。
+// 现在先验原始字符串非空，再 resolve。
+function resolveMemoryRoot(memoryRoot, op) {
+  const raw = typeof memoryRoot === 'string' ? memoryRoot.trim() : '';
+  if (raw === '') throw new Error(`E_MEMORY_ROOT: ${op} requires memoryRoot`);
+  return path.resolve(raw);
+}
+
 function sha1(text) {
   return crypto.createHash('sha1').update(String(text)).digest('hex');
 }
@@ -95,8 +104,7 @@ function highValue(card, event) {
  * (`write:true`, default false). Never promotes anything here.
  */
 export function reconcileIndex({ memoryRoot = '', now = new Date(), write = false } = {}) {
-  const root = path.resolve(String(memoryRoot ?? ''));
-  if (root === '') throw new Error('E_MEMORY_ROOT: reconcile requires memoryRoot');
+  const root = resolveMemoryRoot(memoryRoot, 'reconcile');
   const nowDate = now instanceof Date ? now : new Date(now);
   const events = readEvents(root);
   // legacy cold-archive diagnostic only; not used by recall/INDEX/panel stats.
@@ -204,8 +212,7 @@ export function reconcileIndex({ memoryRoot = '', now = new Date(), write = fals
  * written; the source auto card is never edited. Default dryRun=true.
  */
 export function promoteAutoCard({ memoryRoot = '', cardId = '', eventId = '', now = new Date(), dryRun = true } = {}) {
-  const root = path.resolve(String(memoryRoot ?? ''));
-  if (root === '') throw new Error('E_MEMORY_ROOT: promote requires memoryRoot');
+  const root = resolveMemoryRoot(memoryRoot, 'promote');
   const nowDate = now instanceof Date ? now : new Date(now);
   // legacy cold-archive diagnostic only; not used by recall/INDEX/panel stats.
   const card = readAutoCards(root).find((item) => (cardId && item.cardId === cardId) || (eventId && item.eventId === eventId));
@@ -222,7 +229,7 @@ export function promoteAutoCard({ memoryRoot = '', cardId = '', eventId = '', no
   const terms = Array.isArray(card.terms) ? card.terms.filter((term) => typeof term === 'string') : [];
   const body = [
     '---',
-    `title: ${title}`,
+    `title: ${JSON.stringify(title)}`,
     `date: ${nowDate.toISOString().slice(0, 10)}`,
     'tags: [promoted, auto-card]',
     `salience: ${priority.salience}`,

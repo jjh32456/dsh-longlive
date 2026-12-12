@@ -370,7 +370,10 @@ export async function runCatchUp(options = {}) {
       schedule = readSchedule() ?? schedule;
       lastRun = normalizeLastRun(readLast());
       const locked = decideCatchUp({ now: at, lastRun, schedule });
-      if (locked.action === 'skip' && locked.reason === 'already-ran-today') {
+      // F-W6-09 / F-W7A-CU1: the post-lock state may now say retry-backoff,
+      // not-due or clock-rollback; every skip must return, not just the
+      // already-ran-today branch (otherwise the backoff is bypassed).
+      if (locked.action === 'skip') {
         return {
           ...base,
           outcome: 'skip',
@@ -409,11 +412,17 @@ export async function runCatchUp(options = {}) {
         error = thrown;
       }
 
-      const distillOk = !(result && result.conclusionDistill && result.conclusionDistill.ok === false);
+      // F-W7A-CU2: 成功必须是蒸馏槽真的跑成功。维护摘要的失败形状是
+      // {status:'failed', code}（没有 ok 键，见 maintenance.js:977-1005），旧判定只看
+      // `.ok === false` 会把它当成功并推进 lastConclusionDistillDate，真实缺口被
+      // 「今日已跑」掩盖。already-ran-today 是维护侧确认今日所有槽（含蒸馏）已完成，
+      // 可以记成功；其余 ran=false（disabled/nothing-to-do）不是蒸馏成功。
+      const distill = result && result.conclusionDistill;
+      const distillRan = Boolean(distill) && distill.ok !== false && distill.status === 'ran';
+      const alreadyRanToday = Boolean(result) && result.ran === false && result.reason === 'already-ran-today';
       const ok = !error
         && result && result.ok !== false
-        && distillOk
-        && (result.ran !== false || result.reason === 'already-ran-today');
+        && (distillRan || alreadyRanToday);
 
       if (ok) {
         const day = dayString(at);
@@ -422,7 +431,12 @@ export async function runCatchUp(options = {}) {
         freshSchedule.lastConclusionDistillDate = day;
         freshSchedule.lastConclusionDistillAt = iso;
         freshSchedule.updatedAt = iso;
-        try { writeScheduleState(root, freshSchedule, { now: at }); } catch { /* state 写失败不改变补跑结论 */ }
+        const writeErrors = [];
+        // F-W6-10: a swallowed persistence failure used to leave outcome=success
+        // and a false-green D.catchup.done. Collect it and fail the round instead.
+        try { writeScheduleState(root, freshSchedule, { now: at }); } catch (error) {
+          writeErrors.push({ target: 'schedule', code: String(error?.code ?? error?.message ?? error) });
+        }
         const doc = normalizeLastRun({
           schema: CATCHUP_SCHEMA,
           updatedAt: iso,
@@ -444,7 +458,29 @@ export async function runCatchUp(options = {}) {
             lastDecision: 'run',
           },
         });
-        try { writeLast(doc); } catch { /* 同上 */ }
+        try { writeLast(doc); } catch (error) {
+          writeErrors.push({ target: 'last-run', code: String(error?.code ?? error?.message ?? error) });
+        }
+        if (writeErrors.length > 0) {
+          gate({
+            reason: 'D.catchup.fail',
+            decision: 'fail',
+            evidence: ['E_CATCHUP_PERSIST_FAILED', trigger, ...writeErrors.map((row) => `${row.target}:${row.code}`)],
+          });
+          return {
+            ...base,
+            outcome: 'failure',
+            action: 'run',
+            reason: 'persist-failed',
+            error: 'E_CATCHUP_PERSIST_FAILED',
+            writeErrors,
+            ran: true,
+            missedDays: decision.missedDays,
+            gapMs: decision.gapMs,
+            decision,
+            result,
+          };
+        }
         gate({
           reason: 'D.catchup.done',
           decision: 'ok',
@@ -491,11 +527,14 @@ export async function runCatchUp(options = {}) {
           lastDecision: 'run',
         },
       });
-      try { writeLast(doc); } catch { /* 同上 */ }
+      const writeErrors = [];
+      try { writeLast(doc); } catch (error) {
+        writeErrors.push({ target: 'last-run', code: String(error?.code ?? error?.message ?? error) });
+      }
       gate({
         reason: terminal ? 'D.catchup.terminal' : 'D.catchup.fail',
         decision: 'fail',
-        evidence: [code, trigger, `attempts:${attempts}`],
+        evidence: [code, trigger, `attempts:${attempts}`, ...writeErrors.map((row) => `persist:${row.target}:${row.code}`)],
       });
       return {
         outcome: 'failure',
@@ -508,6 +547,8 @@ export async function runCatchUp(options = {}) {
         missedDays: decision.missedDays,
         gapMs: decision.gapMs,
         error: code,
+        writeErrors,
+        persistFailed: writeErrors.length > 0,
         decision,
         result,
       };

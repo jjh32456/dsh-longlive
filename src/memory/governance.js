@@ -23,6 +23,7 @@
 import crypto from 'node:crypto';
 
 import { appendAuditRecord } from './audit-records.js';
+import { withSyncLease } from './lock.js';
 import { trustScoreAt } from './trust.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -321,28 +322,38 @@ export function readClaims({ memoryRoot, actor = null, now = () => new Date() })
 /** Append a claim (idempotent by id: same id+content returns existing). */
 export function appendClaim({ memoryRoot, claim, now = () => new Date() }) {
   const normalized = normalizeClaim({ ...claim, createdAt: claim?.createdAt ?? nowIso(now), updatedAt: nowIso(now) });
-  const existing = readClaimsForHost({ memoryRoot }).items.find((item) => item.id === normalized.id);
-  let next = normalized;
-  if (existing) {
-    const sameContent = existing.content === normalized.content
-      && JSON.stringify(existing.evidence?.items ?? []) === JSON.stringify(normalized.evidence?.items ?? []);
-    if (sameContent) {
-      return { ok: true, appended: false, claim: existing, file: claimsPathOf(memoryRoot) };
+  const lockFile = path.join(path.resolve(String(memoryRoot ?? '')), '.longlive', 'locks', 'claims.lock');
+  // 读最新版→算 claimVersion→append 是临界区；无锁并发会把同一 id 写成两条同版本行。
+  return withSyncLease(lockFile, {}, () => {
+    // append-only 文件里同一 id 会保留多版本行；必须取版本最大的那行，
+    // 取第一条（v1）会把后续版本又写一遍（F-W5-30 复现出两条同版本 v2）。
+    const rows = readClaimsForHost({ memoryRoot }).items.filter((item) => item.id === normalized.id);
+    const existing = rows.length === 0 ? null : rows.reduce(
+      (best, item) => ((Number.isInteger(item.claimVersion) ? item.claimVersion : 1) > (Number.isInteger(best.claimVersion) ? best.claimVersion : 1) ? item : best),
+      rows[0],
+    );
+    let next = normalized;
+    if (existing) {
+      const sameContent = existing.content === normalized.content
+        && JSON.stringify(existing.evidence?.items ?? []) === JSON.stringify(normalized.evidence?.items ?? []);
+      if (sameContent) {
+        return { ok: true, appended: false, claim: existing, file: claimsPathOf(memoryRoot) };
+      }
+      // GOV-05: append-only version chain — v1 stays on disk, new row is claimVersion+1.
+      const prevVersion = Number.isInteger(existing.claimVersion) ? existing.claimVersion : 1;
+      next = normalizeClaim({
+        ...normalized,
+        claimVersion: prevVersion + 1,
+        supersedes: [...new Set([...(existing.supersedes ?? []), prevVersion])],
+        createdAt: existing.createdAt ?? normalized.createdAt,
+        updatedAt: nowIso(now),
+      });
     }
-    // GOV-05: append-only version chain — v1 stays on disk, new row is claimVersion+1.
-    const prevVersion = Number.isInteger(existing.claimVersion) ? existing.claimVersion : 1;
-    next = normalizeClaim({
-      ...normalized,
-      claimVersion: prevVersion + 1,
-      supersedes: [...new Set([...(existing.supersedes ?? []), prevVersion])],
-      createdAt: existing.createdAt ?? normalized.createdAt,
-      updatedAt: nowIso(now),
-    });
-  }
-  const file = claimsPathOf(memoryRoot);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.appendFileSync(file, `${JSON.stringify(next)}\n`, 'utf8');
-  return { ok: true, appended: true, claim: next, file };
+    const file = claimsPathOf(memoryRoot);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${JSON.stringify(next)}\n`, 'utf8');
+    return { ok: true, appended: true, claim: next, file };
+  });
 }
 
 /**
@@ -359,29 +370,32 @@ export function claimVerify({ memoryRoot, claimId, expectedVersion, verifier = '
   }
   const id = String(claimId ?? '');
   if (id === '') throw new GovernanceError('E_CLAIM_ID', 'claim.verify 需要 claimId。', undefined, 400);
-  const all = readClaimsForHost({ memoryRoot }).items.filter((item) => item.id === id);
-  if (all.length === 0) throw new GovernanceError('E_CLAIM_NOT_FOUND', `claim 不存在：${id}`, undefined, 404);
-  const latest = all.reduce((best, item) => ((item.claimVersion ?? 1) > (best.claimVersion ?? 1) ? item : best), all[0]);
-  const currentVersion = Number.isInteger(latest.claimVersion) ? latest.claimVersion : 1;
-  if (currentVersion !== expectedVersion) {
-    throw new GovernanceError('E_CAS_CONFLICT', `claim 版本冲突：expected=${expectedVersion} current=${currentVersion}`, { expectedVersion, currentVersion }, 409);
-  }
-  const verifyCount = (Number.isInteger(latest.verifyCount) ? latest.verifyCount : 0) + 1;
-  const score = trustScoreAt({ sourceTier: latest.sourceTier, verifyCount, createdAt: latest.createdAt, now });
-  const next = normalizeClaim({
-    ...latest,
-    claimVersion: currentVersion + 1,
-    verifyCount,
-    trustScore: score.trustScore,
-    supersedes: [...new Set([...(latest.supersedes ?? []), currentVersion])],
-    updatedAt: nowIso(now),
-    audit: { ...(latest.audit ?? {}), lastVerifiedBy: String(verifier), lastVerifiedAt: nowIso(now) },
+  const lockFile = path.join(path.resolve(String(memoryRoot ?? '')), '.longlive', 'locks', 'claims.lock');
+  return withSyncLease(lockFile, {}, () => {
+    const all = readClaimsForHost({ memoryRoot }).items.filter((item) => item.id === id);
+    if (all.length === 0) throw new GovernanceError('E_CLAIM_NOT_FOUND', `claim 不存在：${id}`, undefined, 404);
+    const latest = all.reduce((best, item) => ((item.claimVersion ?? 1) > (best.claimVersion ?? 1) ? item : best), all[0]);
+    const currentVersion = Number.isInteger(latest.claimVersion) ? latest.claimVersion : 1;
+    if (currentVersion !== expectedVersion) {
+      throw new GovernanceError('E_CAS_CONFLICT', `claim 版本冲突：expected=${expectedVersion} current=${currentVersion}`, { expectedVersion, currentVersion }, 409);
+    }
+    const verifyCount = (Number.isInteger(latest.verifyCount) ? latest.verifyCount : 0) + 1;
+    const score = trustScoreAt({ sourceTier: latest.sourceTier, verifyCount, createdAt: latest.createdAt, now });
+    const next = normalizeClaim({
+      ...latest,
+      claimVersion: currentVersion + 1,
+      verifyCount,
+      trustScore: score.trustScore,
+      supersedes: [...new Set([...(latest.supersedes ?? []), currentVersion])],
+      updatedAt: nowIso(now),
+      audit: { ...(latest.audit ?? {}), lastVerifiedBy: String(verifier), lastVerifiedAt: nowIso(now) },
+    });
+    const file = claimsPathOf(memoryRoot);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${JSON.stringify(next)}\n`, 'utf8');
+    auditRow(memoryRoot, { action: 'verify', recordId: id, readerTier: role, now, extra: { claimVersion: next.claimVersion, verifyCount, verifier: String(verifier) } });
+    return { ok: true, claim: next, claimVersion: next.claimVersion, verifyCount, trustScore: next.trustScore, file };
   });
-  const file = claimsPathOf(memoryRoot);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.appendFileSync(file, `${JSON.stringify(next)}\n`, 'utf8');
-  auditRow(memoryRoot, { action: 'verify', recordId: id, readerTier: role, now, extra: { claimVersion: next.claimVersion, verifyCount, verifier: String(verifier) } });
-  return { ok: true, claim: next, claimVersion: next.claimVersion, verifyCount, trustScore: next.trustScore, file };
 }
 
 /** Queue a claim awaiting human review (EA-09: never land it as active first). */

@@ -72,7 +72,11 @@ export function rolePaths(memoryRoot) {
     personality: path.join(dir, 'personality.json'),
     channels: path.join(dir, 'channels.json'),
     audit: path.join(dir, 'audit.jsonl'),
-    hostKey: path.join(path.dirname(path.dirname(dir)), '.hostkey'),
+    // F-role-answer-12：宿主 key 文件在 <root>/.longlive/.hostkey（writeprotect.js
+    // hostKeyPath 的口径）。dir 已是 <root>/.longlive/role，再 dirname 两次会落到
+    // <root>/.hostkey——rolePaths().hostKey 与实际读取路径不一致，调用方按它读写
+    // 会找不到/写错 key。只 dirname 一次到 .longlive。
+    hostKey: path.join(path.dirname(dir), '.hostkey'),
   };
 }
 

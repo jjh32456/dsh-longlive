@@ -1,6 +1,12 @@
-# 2.3.1 可选能力与开关
+# 2.5.0 可选能力与开关
 
-> 本页按版本倒序排列：2.3.1 为「记忆 / 回忆 / 遗忘」修复版（不新增配置键；修复清单与验收证据待回填，见 `CHANGELOG.md` 2.3.1 段与 `docs/CLAIMS-EVIDENCE.md` §H）；其下先列 2.3.0 新增/变化的能力与开关，再列 2.2.0 及更早的既有能力（默认值未变）。「默认开启」指未显式写 `false` 就生效；写入范围仍只在 `memoryRoot` 内，不联网、不调 LLM（除非某项显式写明）。
+> 本页按版本倒序排列：2.3.2 对「召回 / 热截断」的修订（`use_count` 参与打分、注入判据改为窗口判据、热截断新增一个默认关闭的开关（`cutAllHistory`），见下）；2.3.1 为「记忆 / 回忆 / 遗忘」修复版（不新增配置键；修复清单与验收证据待回填，见 `CHANGELOG.md` 2.3.1 段与 `docs/CLAIMS-EVIDENCE.md` §H）；其下先列 2.3.0 新增/变化的能力与开关，再列 2.2.0 及更早的既有能力（默认值未变）。「默认开启」指未显式写 `false` 就生效；写入范围仍只在 `memoryRoot` 内，不联网、不调 LLM（除非某项显式写明）。
+
+## 2.3.2 召回打分与热截断（可选开关默认关闭）
+
+- **`use_count` 分档决胜**：卡片累计命中次数只在**同一相关度档内**决定先后。相关度主体（关键词/融合分 × trust + 0.1 实体上下文加成）先按 **0.01 一档**取整，`use_count` 只加 0.001 × min(9, 次数)（1 次 +0.001、5 次 +0.005、9 次及以上 +0.009 封顶），最大 0.009 严格小于一档，所以任何使用次数都跨不过一个相关度档——「低相关高使用」压不过「高相关低使用」，只有同档时才由使用次数决定谁先（`src/recall/recall-core.mjs` 的 `usageBonus`，`:601-603` / `:621-622`）。**为什么这样**：这条曲线是红队复攻后改成分档决胜的；草稿期按 +0.02/+0.06/+0.10（上限 0.10）叠在一档分数上会跨过 0.01 档，把「用得多」直接变成「更相关」，已作废。
+- **会话内注入判据 = 窗口判据**：不再「给过就永久屏蔽」，改成「上次注入的那段文字还在不在本轮上下文里」——还在的不重复注入，被压缩/截断/挤掉的重给。
+- **热截断可选开关（默认关）**：`hotTruncate.cutAllHistory`（切掉当前轮以外的全部历史；开启后 `retainTurns` / `retainTokens` 被忽略）。2.3.2 评估后不提供保留上限旋钮。
 
 ## 2.3.0 并发安全与备份保留（默认开启）
 
@@ -23,12 +29,10 @@
 - **D20 召回反馈**（`memory_feedback`）：`status` / `up` / `down` / `rollback` 均已落地。`up` = 一次真实使用（salience +0.5，封顶 9，`last_used` 当天，revisions+1）；`down` 降排序但**不降低 salience**；`rollback` 按 entryId 撤回一条反馈。账本 `.longlive/hardgate/feedback.jsonl`（≤2,000 行 / 180 天 / 每轮 ≤2 条）；召回行写 `used` 标记，下一轮排序按 `applyFeedbackRanking` 生效；缺卡/越界 fail-closed（`E_HG_D20_CARD` / `E_HG_D20_NO_ROOT` / `E_HG_D20_VERIFY`）。
 - 开关：无需配置，默认生效；反馈只影响排序，不改卡正文。
 
-## 2.3.0 工作帧任务状态（默认开启；跨 compaction 有边界）
+## 2.3.0 工作帧任务状态（2.3.3 已移除）
 
-- 新增 `src/memory/task-state.mjs`：把「在做什么 / 等什么 / 下一步」写进 `.longlive/workframe/current.json`（幂等、原子写、字段级脱敏、注入单行 ≤220 字）。
-- 注入时机：`continuity-volatile` 只在**新进程/新会话首步**且状态新鲜相关时补注；同会话重复首步不重复注入（记 `E_TASK_STATE_SAME_SESSION`）；子代理跳过；既有注入预算 990/400/250/990 不变。
-- 面板只读路由 **#28 `/api/longlive/workframe`**：复用 task-state 的 scrub/render，缺文件回 `E_WORKFRAME_ABSENT`，超过 24h 标 stale；不伪造 0。
-- **边界**：同进程同会话的 mid-session compaction 没有 payload 信号，工作帧只在**新进程/新会话**首步 rehydrate；这是已知限制，不是漏配。
+- 2.3.3 起移除工作帧（`task-state` / 每步 working-frame 注入 / 面板 #28 workframe 路由）：与召回重叠、判定不启用；身份由开机卡承接，该想起什么由 autoRecall 承接，话题焦点由会话上下文自带。
+- 面板侧 #23 `/api/longlive/frames` 只读帧路由保留（面板 2.2.0 帧页使用），不再有写入方；缺帧回空态。
 
 ## 2.3.0 自动冲突检测 + 再巩固（默认开启）
 
@@ -73,7 +77,6 @@
 ## 2.3.0 已知限制（与 CHANGELOG 同口径）
 
 - autoProcedure 默认关（候选质量/引用原话；B 模式真实计费未测）。
-- 工作帧跨 mid-session compaction 不补注（只在新进程/新会话首步）。
 - state WAL / 崩溃恢复默认关。
 - B2 既有 forget-pending 报告仍渲染 tags（副本 3/56 条），卡正文不入报告。
 - conflict 的 procedure 卡 `supersededBy` 与 merge 直写绕过（见上节）。
@@ -158,11 +161,12 @@
 - 你常用的词/项目词通过种子映射与学习链路**直接指向**相关老记忆卡（不走"模糊搜一下"），
   命中即直连（日志 `source:"link"`）：默认只用 MemoryReader 读命中卡正文，本轮不再整树扫卡、
   不跑 embedding / 关键词补漏；0 命中才回落原召回。
-- 每轮注入上限：≤5 张卡 / ≤2000 tokens；已注入过的卡去重；纯应答（「好」「继续」「谢谢」
+- 每轮注入上限：≤5 张卡 / ≤2000 tokens；2.3.2 起「已经给过」不再按字面去重丢卡，判据是上次
+  注入的那段文字还在不在本轮上下文里（还在才跳过，挤出窗口可再注入）；纯应答（「好」「继续」「谢谢」
   「收到」等去空白后 ≤6 字符且无任务动词）不刷屏，走原来的按轮次/话题切换路径。
 - 隐私命中卡（`local_only` / `privacyScan`）整卡不注入；召回失败 fail-open，不挡你这一轮。
-- 开关：`autoRecall.forceOnUserMessage`（默认 `true`；`false` = 完全回落 1.8.7 行为）、
-  `recall.links.enabled`（默认 `true`；`false` = 只保留关键词/语义召回）。
+- 开关：`recall.links.enabled`（默认 `true`；`false` = 只保留关键词/语义召回）。
+  `autoRecall.forceOnUserMessage` 自 2.4.1 起废弃并忽略（谓词是唯一触发规则）。
 - 详细行为与配置见 [AUTO-RECALL.md](AUTO-RECALL.md)，接线形状见
   [AUTO-RECALL-WIRING.md](AUTO-RECALL-WIRING.md)。
 
@@ -283,7 +287,7 @@ fail-closed 到「不重复注入」并只 warn 一次；30 天以上的 marker 
 | 配置键 | 默认值 | 打开后注册 | 作用 |
 | --- | --- | --- | --- |
 | `autoRecall.enabled` | `true` | `agent/pre-step` + `session/event` + `session/disposed` | 从 memoryRoot 的卡片里挑相关段落，作为一条不可见上下文注入本轮 |
-| `autoRecall.forceOnUserMessage` | `true` | 无（复用 `autoRecall` 的 `agent/pre-step`） | 1.8.8：真实用户任务消息当轮强制召回一次，不看 everyNTurns/quiet 门控；纯应答不强制；`false` = 完全回落 1.8.7 |
+| `autoRecall.forceOnUserMessage` | `true` | 无（复用 `autoRecall` 的 `agent/pre-step`） | 1.8.8–2.4.5：真实用户任务消息当轮强制召回一次；**2.4.1 起废弃并忽略**，触发由 memory-first 谓词唯一判决 |
 | `recall.links.enabled` | `true` | 无（复用 `autoRecall` 的 `agent/pre-step`） | 1.8.8：从 `.longlive/recall/links.jsonl` 的「词 → 卡」边直连老记忆，命中即注入（`source:"link"`）；`false` = 只保留关键词/语义召回 |
 | `identityCard.enabled` | `true` | `agent/pre-step` | 把 `<memoryRoot>/STATE.md` 的开机卡插到第一条真人消息之后 |
 | `presenceBus.enabled` | `true` | `session/event` | 在 turn/end（completed）时消费本会话的 bus 收件箱并落 spool |
@@ -323,7 +327,7 @@ config:
     topK: 3
     budgetTokens: 2000
     everyNTurns: 6
-    forceOnUserMessage: true   # 1.8.8：false = 回落 1.8.7 门控
+    # forceOnUserMessage: 2.4.1 起废弃并忽略（保留键位，避免旧 profile 报错）
   recall:
     links:
       enabled: true            # 1.8.8：词 → 卡 直连
@@ -404,9 +408,8 @@ config:
 - `budgetTokens`：注入正文的估算 token 上限，最小 200。
 - `everyNTurns`：兼容配置键，最小 1、默认 6。**1.8.2 起 `decideTrigger` 不再用它做取模
   心跳**（真实触发 = turn 1 新会话 / 压缩后 / 话题切换），1.8.8 强制路径也不看它。
-- `forceOnUserMessage`（1.8.8）：默认 `true`。真实用户任务消息在 step 1 强制召回一次，
-  忽略 everyNTurns/quiet；纯应答（去空白 ≤6 字符且无任务动词）不强制；同一轮最多一次；
-  `false` 时完全回落 1.8.7 的触发行为。
+- `forceOnUserMessage`：1.8.8–2.4.5 的强制触发开关；**2.4.1 起废弃并忽略**。
+  触发改由 `decideTrigger` 内的 memory-first 谓词唯一判决；保留键位只为兼容旧 profile。
 - 只有 `enabled: true` 才会调用 auto-recall 的 `apply()`；`false` 时连 import
   期之外的文件系统访问都没有。
 - 隐私过滤使用 `DSH_PRIVACY_GATE` 指定的 gate；没有配置时退回本地 PII 规则。
@@ -621,13 +624,15 @@ Router 的 50 个配置键见 [CONFIG.md](CONFIG.md)；契约测试在 `test/rou
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
 | `hotTruncate.mode` | `cut` | `off` 让位 stock；`cut` 在宿主每步按阈值检查并响应压缩调用；`auto` 再加空闲时自动切 |
-| `hotTruncate.retainTurns` | `4` | 切完保留最近 4 轮完成对话 |
-| `hotTruncate.retainTokens` | `8000` | 保留窗口的估算 token 下限（与轮数同时满足才切） |
+| `hotTruncate.retainTurns` | `1` | 切完只保留最近 1 个已完成轮（默认 1），其余由每轮召回补足 |
+| `hotTruncate.retainTokens` | `0` | 保留窗口的估算 token 下限；`0` = 不设下限、只按轮数保留（与轮数同时满足才切，设正数会为凑够 token 多留几轮） |
 | `hotTruncate.autoMinTokens` | `300000` | 自动切（`cut` 的每步检查、`auto` 的空闲切）达到该估算 token 数才剪；手动 `/compact` 与溢出恢复不受限 |
+| `hotTruncate.cutAllHistory` | `false` | 2.3.2 新增、默认关闭；`true` 时切掉所有早于当前轮的已完成轮，`retainTurns` / `retainTokens` 被忽略（`engine-core.js` 的 cutAll 分支直接取当前轮边界，不再做保留窗口计算） |
 
 **成本理由**：每次切刀都会改写上下文前缀，让模型的前缀缓存失效，下一轮剩余上下文按全价
 重算。默认阈值从 1.6.3 的 30k 提到 300k、保留从 6 轮收到 4 轮后，切刀间隔从「每轮一刀」
-拉长到「十几轮一刀」，缓存命中率上去、账单下来。
+拉长到「十几轮一刀」，缓存命中率上去、账单下来；当前默认再收到**只保留 1 个已完成轮**
+（`retainTurns: 1` / `retainTokens: 0`），更早的轮由每轮召回补足。
 
 ### 身份默认中性（1.8.0）
 

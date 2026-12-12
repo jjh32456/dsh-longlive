@@ -96,7 +96,7 @@ function countStillOnDisk(filePath, seqs) {
  * @returns structurally stable facts, no policy and no thresholds.
  */
 export function analyzeCompaction(parsed, options = {}) {
-  const events = parsed.events ?? [];
+  const events = parsed?.events ?? [];
   // Address events by seq, never by array index: a decoded log is contiguous,
   // but an edited or partially filtered one is not.
   const bySeq = new Map(events.map((event) => [event.seq, event]));

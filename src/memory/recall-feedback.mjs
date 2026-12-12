@@ -175,6 +175,25 @@ function writeLedger(file, rows) {
   fs.renameSync(tmp, file);
 }
 
+/**
+ * F-W6-90: compensating restore of the authoritative ledger after a later step
+ * (the card last_used write) failed. `bytes === null` means the ledger did not
+ * exist before the append.
+ */
+function restoreLedger(file, bytes) {
+  if (bytes === null) {
+    fs.rmSync(file, { force: true });
+    return;
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-restore-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmp, bytes);
+  fs.renameSync(tmp, file);
+  if (!fs.readFileSync(file).equals(Buffer.from(bytes))) {
+    throw new Error(`ledger restore read-back mismatch: ${file}`);
+  }
+}
+
 function cardAbsolute(root, rel) {
   const text = String(rel ?? '').trim();
   if (text === '') return null;
@@ -233,7 +252,10 @@ function effectiveValues(rows, card) {
     const before = Number(row.before?.[field]);
     const after = Number(row.after?.[field]);
     if (!Number.isFinite(before) || !Number.isFinite(after)) continue;
-    if (field === 'salience') salience = clamp(round(salience + (after - before), 2), 0, SALIENCE_MAX);
+    // F-W6-89：写入上限是 SALIENCE_MAX=5，但历史卡面允许 0..9。累加时若一律 clamp 到 5，
+    // 越界卡面在第一条反馈落账后就会被压到 5（等于一次「up」把卡降权）。这里把上限抬到
+    // max(卡面 base, SALIENCE_MAX)：越界卡面保持自身高度，正常卡仍按 0..5 增长。
+    if (field === 'salience') salience = clamp(round(salience + (after - before), 2), 0, Math.max(card.salience, SALIENCE_MAX));
     else strength = clamp(round(strength + (after - before), 2), STRENGTH_MIN, STRENGTH_MAX);
   }
   return { card: card.rel, base: { salience: card.salience, strength: card.strength }, salience, strength };
@@ -354,7 +376,9 @@ export function memoryFeedback(input = {}, config = {}) {
       const beforeValue = field === 'strength' ? eff.strength : eff.salience;
       const min = field === 'strength' ? STRENGTH_MIN : 0;
       const max = field === 'strength' ? STRENGTH_MAX : SALIENCE_MAX;
-      const restored = clamp(round(beforeValue - delta, 2), min, max);
+      // F-W6-89：历史卡面的 salience 可以是 6..9（frontmatter 允许 0..9，高于写入上限
+      // SALIENCE_MAX=5）。回滚只该抵消本条反馈的增量，不许因为上限把越界卡面压回 5。
+      const restored = Math.max(min, Math.min(round(beforeValue - delta, 2), Math.max(beforeValue, max)));
       const row = {
         schema: FEEDBACK_SCHEMA,
         entryId: `fb-rb-${sha1Short(`${entryId}|${atMs}`)}`,
@@ -387,12 +411,35 @@ export function memoryFeedback(input = {}, config = {}) {
     const eff = effectiveValues(rows, card);
     const before = field === 'salience' ? eff.salience : eff.strength;
     let after;
-    if (field === 'salience') after = clamp(round(before + SALIENCE_UP, 2), 0, SALIENCE_MAX);
+    // F-W6-89：up 的契约是「salience +0.5，clamp 0..5，只升不降」。卡面 salience 允许 0..9，
+    // 历史卡已是 6..9 时原来算出 after=5（< before），delta 变负，effectiveValues 按增量累加
+    // 反而把卡降权。这里对越界卡面保持原值（delta=0），绝不因上限而下降。
+    if (field === 'salience') after = Math.max(before, clamp(round(before + SALIENCE_UP, 2), 0, SALIENCE_MAX));
     else after = clamp(round(before + SALIENCE_DOWN, 2), STRENGTH_MIN, STRENGTH_MAX);
     // 卡面不写半分值：仅 down 按 Q4 更新 last_used（合法日期列），salience/strength 保持整数。
-    if (action === 'down') writeCard(root, card, { last_used: dayString(atMs) });
+    // F-W6-90: feedback.jsonl 是有效值的权威账本，所以先落账本、再改卡面；卡面写失败时
+    // 把账本回滚到追加前的字节，绝不出现「卡面日期已改、反馈行没落」的半更新状态。
     const row = buildRow(root, roundInput, card, action, field, before, after, atMs);
+    const ledgerFile = ledgerPath(root);
+    const ledgerBefore = fs.existsSync(ledgerFile) ? fs.readFileSync(ledgerFile) : null;
     const kept = appendRow(root, rows, row, atMs);
+    if (action === 'down') {
+      try {
+        writeCard(root, card, { last_used: dayString(atMs) });
+      } catch (error) {
+        try {
+          restoreLedger(ledgerFile, ledgerBefore);
+        } catch (restoreError) {
+          const failure = new Error(
+            `card write failed (${error?.code ?? 'E_IO'}: ${error?.message ?? error}); ` +
+            `ledger rollback ALSO failed (${restoreError?.message ?? restoreError})`,
+          );
+          failure.code = 'E_HG_D20_ROLLBACK';
+          throw failure;
+        }
+        throw error;
+      }
+    }
     auditFeedback(root, {
       sessionId: row.sessionId, turn: row.turn, action, row,
       extra: [`reasonSha=${sha1Short(row.reason)}`],

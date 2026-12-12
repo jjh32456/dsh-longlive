@@ -38,12 +38,22 @@ export const DEFAULT_OPTIONS = Object.freeze({
   // Every cut rewrites the context prefix, which invalidates the model's
   // prefix cache: the next turn re-bills the remaining context at full price.
   // A 30k trigger cut once per turn; 300k keeps the cut about every dozen
-  // turns, which is the point of this default. Keep 4 completed turns so the
-  // model still has the immediately preceding conversation.
-  retainTurns: 4,
-  retainTokens: 8000,
+  // turns, which is the point of this default. Keep only the single completed
+  // turn that just ended: the recall layer re-injects the memory cards every
+  // turn, so the window itself does not have to carry older turns.
+  // retainTokens must stay 0: the stop condition is
+  // `keptTurns >= retainTurns && keptTokens >= retainTokens`, so any positive
+  // token floor would keep extra turns just to reach it.
+  retainTurns: 1,
+  retainTokens: 0,
   minCutTokens: 0,
   autoMinTokens: 350000,
+  // 2.3.2 cut-all: when true, every completed turn older than the current one
+  // is cut, regardless of retainTurns / retainTokens. The pointer message plus
+  // whatever the memory plugin re-injects is then the whole context, which is
+  // the point of a shared brain: history lives on disk, not in the window.
+  // `retainTurns`/`retainTokens` still keep their meaning when this is false.
+  cutAllHistory: false,
   archiveDir: '',
   memoryRoot: '',
   memRoot: '',
@@ -85,6 +95,7 @@ export function normalizeOptions(raw = {}) {
     retainTokens: positiveInteger(source.retainTokens ?? DEFAULT_OPTIONS.retainTokens, 'retainTokens', 0),
     minCutTokens: positiveInteger(source.minCutTokens ?? DEFAULT_OPTIONS.minCutTokens, 'minCutTokens', 0),
     autoMinTokens: positiveInteger(source.autoMinTokens ?? DEFAULT_OPTIONS.autoMinTokens, 'autoMinTokens', 0),
+    cutAllHistory: source.cutAllHistory === true,
     archiveDir: textOrEmpty(source.archiveDir),
     memoryRoot: textOrEmpty(source.memoryRoot),
     memRoot: textOrEmpty(source.memRoot),
@@ -384,6 +395,35 @@ export function selectCutPlan(session, options, measurement, helpers = {}) {
   // that is not completed counts toward the token budget but never toward the
   // completed-turn floor, so the retained suffix may temporarily hold a few
   // extra turns while a closed aborted turn sits inside the window.
+  //
+  // 2.3.2 cutAllHistory: skip the backward walk entirely and put the boundary
+  // right before the current (last started) turn. Every completed turn is then
+  // cuttable; the per-group checks below still refuse to split a turn, to touch
+  // the current turn, or to move the protected system head.
+  const cutAll = options.cutAllHistory === true;
+  // The turn predicates below are used by the cutAll branch (and the span
+  // selection), so they must exist before either loop: declaring them further
+  // down threw "Cannot access 'isCurrentTurnGroup' before initialization"
+  // whenever cutAllHistory was enabled. They only read `table`, set at the top.
+  const lastStarted = table.turns.length > 0 ? table.turns[table.turns.length - 1] : null;
+  const turnInfoOf = (group) => (group.kind === 'turn' && group.turn !== 0 ? table.byNumber.get(group.turn) : undefined);
+  const isCurrentTurnGroup = (group) => {
+    if (group.kind !== 'turn' || group.turn === 0) return false;
+    const info = table.byNumber.get(group.turn);
+    if (info === undefined) return true;
+    return info.endSeq === null && lastStarted !== null && info.turn === lastStarted.turn;
+  };
+  const isCuttableGroup = (group) => {
+    if (group === undefined) return false;
+    if (group.kind === 'checkpoint') return true;
+    if (group.kind !== 'turn') return false;
+    // A turn===0 group is either an orphan head zone (contains instructions) or
+    // a stray message block between turns; only the latter may be archived.
+    if (group.turn === 0) return !group.seqs.some((seq) => isInstructionSeq(seq));
+    const info = table.byNumber.get(group.turn);
+    if (info === undefined) return false;
+    return !isCurrentTurnGroup(group);
+  };
   let keptTurns = 0;
   let keptTokens = 0;
   let boundary = -1;
@@ -397,7 +437,19 @@ export function selectCutPlan(session, options, measurement, helpers = {}) {
       break;
     }
   }
-  if (boundary <= 0) return noPlan('not-enough-turns', { groups: groups.length });
+  if (cutAll) {
+    // Keep exactly the first group at/after the current turn.
+    boundary = groups.length;
+    for (let index = groups.length - 1; index >= 0; index -= 1) {
+      if (isCurrentTurnGroup(groups[index])) {
+        boundary = index;
+        break;
+      }
+    }
+    if (boundary <= 0) return noPlan('no-cuttable-turn', { groups: groups.length, cutAll: true });
+  } else if (boundary <= 0) {
+    return noPlan('not-enough-turns', { groups: groups.length });
+  }
 
   const surfaceNodes = session?.surface?.nodes ?? [];
   if (surfaceNodes.length === 0) return noPlan('no-surface');
@@ -449,25 +501,6 @@ export function selectCutPlan(session, options, measurement, helpers = {}) {
       position += 1;
     }
   }
-  const lastStarted = table.turns.length > 0 ? table.turns[table.turns.length - 1] : null;
-  const turnInfoOf = (group) => (group.kind === 'turn' && group.turn !== 0 ? table.byNumber.get(group.turn) : undefined);
-  const isCurrentTurnGroup = (group) => {
-    if (group.kind !== 'turn' || group.turn === 0) return false;
-    const info = table.byNumber.get(group.turn);
-    if (info === undefined) return true;
-    return info.endSeq === null && lastStarted !== null && info.turn === lastStarted.turn;
-  };
-  const isCuttableGroup = (group) => {
-    if (group === undefined) return false;
-    if (group.kind === 'checkpoint') return true;
-    if (group.kind !== 'turn') return false;
-    // A turn===0 group is either an orphan head zone (contains instructions) or
-    // a stray message block between turns; only the latter may be archived.
-    if (group.turn === 0) return !group.seqs.some((seq) => isInstructionSeq(seq));
-    const info = table.byNumber.get(group.turn);
-    if (info === undefined) return false;
-    return !isCurrentTurnGroup(group);
-  };
   // An abandoned turn (no turn/end, but a later turn/start exists) never got a
   // closing event; the archive range is inferred up to the next turn/start so
   // every one of its original events stays recoverable.
@@ -497,6 +530,7 @@ export function selectCutPlan(session, options, measurement, helpers = {}) {
   // Earliest run of consecutive cuttable groups that lies entirely before the
   // retention boundary and holds at least one real closed turn. Runs made only
   // of orphan messages/pointers are not worth a surface rewrite: skip them.
+  const tokensOf = (index) => groupTokens(groups[index], prices);
   let chosenStart = -1;
   let chosenEnd = -1;
   for (let index = firstGroup; index < boundary; index += 1) {
@@ -510,6 +544,7 @@ export function selectCutPlan(session, options, measurement, helpers = {}) {
     if (realTurns > 0) { chosenStart = index; chosenEnd = runEnd; break; }
     index = runEnd;
   }
+
   if (chosenStart < 0) {
     return noPlan('blocked-prefix', {
       firstGroup,
@@ -605,6 +640,7 @@ export function selectCutPlan(session, options, measurement, helpers = {}) {
     retainTurns: options.retainTurns,
     retainTokens: options.retainTokens,
     retainedTurns,
+    cutAll: options.cutAllHistory === true,
   });
   const pointerTokens = roughPointerTokens(previewText);
   if (shadowedTokenCount < pointerTokens + options.minCutTokens) {
@@ -747,14 +783,24 @@ export function buildPointerText(facts) {
   const {
     totalTurns, archivedTurns, firstTurn, lastTurn, cutTurnCount,
     shadowedTokenCount, surfaceEventCount, eventCount, archivePath, sha256,
-    retainTurns, retainTokens, retainedTurns,
+    retainTurns, retainTokens, retainedTurns, cutAll = false,
   } = facts;
   const range = firstTurn === lastTurn ? `第 ${firstTurn} 轮` : `第 ${firstTurn}–${lastTurn} 轮`;
+  const retainLine = cutAll
+    // cutAllHistory mode ignores retainTurns/retainTokens entirely; saying
+    // "retained last N turns" here would be false and would tell the model
+    // there is still a window it can look at.
+    ? '保留窗口：**本次切掉全部已完成历史**（`cutAllHistory` 模式；`retainTurns`/`retainTokens` 不参与决策），只保留当前轮与这行指针。'
+    // retainTokens === 0 is the "turn count only" default: a "、至少 0 tokens"
+    // clause would be noise and would imply a token floor that does not exist.
+    : (retainTokens > 0
+      ? `保留窗口：最近 ${retainTurns} 个已完成轮、至少 ${retainTokens} tokens（本次保留 ${retainedTurns} 轮）。`
+      : `保留窗口：最近 ${retainTurns} 个已完成轮（本次保留 ${retainedTurns} 轮）。`);
   const lines = [
     `本会话共 ${totalTurns} 轮，其中 ${archivedTurns} 轮已压缩归档；需要原文用 session_original(turn=…) 或读归档路径：${archivePath}`,
     `本次热截断切掉${range}（${cutTurnCount} 轮 / ${shadowedTokenCount} tokens / ${surfaceEventCount} 个表面事件）；只切已结束且早于保留窗口的轮（含被中止/中断的旧轮），当前未完成的轮不切，切点之后的原文未动。`,
     `归档：${eventCount} 条原始事件（JSONL，每行含 seq/turn/原始消息）` + (sha256 ? `，sha256=${sha256.slice(0, 16)}…` : '') + '。',
-    `保留窗口：最近 ${retainTurns} 个已完成轮、至少 ${retainTokens} tokens（本次保留 ${retainedTurns} 轮）。`,
+    retainLine,
   ];
   return lines.join('\n');
 }
@@ -1124,6 +1170,11 @@ export function createCutEngine(deps) {
         });
         if (!archive || typeof archive.path !== 'string') throw new Error('hot-truncate: archive writer returned no path');
         archiveWritten = true;
+        // The autoCut signal carries a 30s timeout. Archive writing can consume
+        // most of it, so re-check before (and between) the surface appends: a
+        // timed-out cut must not keep mutating the log.
+        const checkAbort = () => signal?.throwIfAborted?.();
+        checkAbort();
         const facts = {
           totalTurns: plan.totalTurns,
           archivedTurns: plan.archivedTurns,
@@ -1138,6 +1189,7 @@ export function createCutEngine(deps) {
           retainTurns: this.options.retainTurns,
           retainTokens: this.options.retainTokens,
           retainedTurns: plan.retainedTurns,
+          cutAll: this.options.cutAllHistory === true,
         };
         const text = buildPointerText(facts);
         const summary = [{ type: 'text', text }];
@@ -1163,8 +1215,10 @@ export function createCutEngine(deps) {
           throw new Error(`hot-truncate: pointer (${pointerTokens}) is not smaller than the cut (${plan.shadowedTokenCount}); leaving the surface alone`);
         }
 
+        checkAbort();
         const startEvent = session.append('compaction/start', lifecycle);
         started = true;
+        checkAbort();
         const summaryEvent = session.append('compaction/summary', {
           compactionId,
           ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
@@ -1177,10 +1231,12 @@ export function createCutEngine(deps) {
         });
         // The host's exact replace shape is `{op, startSeq, endSeq}` (three
         // own keys; `start`/`end` are rejected as `invalid replace surfaceOp`).
+        checkAbort();
         session.append('user/message', pointerMessage, {
           surfaceOp: { op: 'replace', startSeq: plan.start, endSeq: plan.end },
           sourceEventSeqs: [startEvent.seq, summaryEvent.seq, ...plan.shadowedSeqs],
         });
+        checkAbort();
         const endEvent = session.append('compaction/end', lifecycle);
         closed = true;
         if (openTurn === null && typeof this.ctx?.sessions?.flush === 'function') {

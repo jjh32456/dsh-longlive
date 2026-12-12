@@ -19,6 +19,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { hmacHexFor, sha256Hex, stableStringify, writeJsonAtomic } from '../actions/fs.js';
+import { withSyncLease } from './lock.js';
 
 export const EVIDENCE_CHAIN_SCHEMA = 'evidence-chain/v1';
 export const EVIDENCE_CHAIN_DIR = 'evidence/chain';
@@ -81,9 +82,17 @@ export function readEvidenceChain({ memoryRoot, claimId }) {
   const lines = [];
   const bad = [];
   let text = '';
+  // F-W6-17: a missing chain file is a normal empty chain; a chain file that
+  // exists but cannot be read (EACCES/EPERM/EBUSY) is NOT an empty chain —
+  // treating it as one would call genesis "no history" and drop the CAS anchor.
+  let readError = null;
   try {
     text = fs.readFileSync(file, 'utf8');
-  } catch {
+  } catch (error) {
+    const code = error?.code ?? null;
+    if (code !== 'ENOENT') {
+      readError = { code: code ?? 'E_CHAIN_UNREADABLE', message: `${file}: ${error?.message ?? error}` };
+    }
     text = '';
   }
   let previousHash = 'genesis';
@@ -115,7 +124,8 @@ export function readEvidenceChain({ memoryRoot, claimId }) {
     version: head?.version ?? 0,
     headHash: head?.hash ?? null,
     count: lines.length,
-    integrityOk: bad.length === 0 && lines.every((line) => line.integrityOk === true),
+    readError,
+    integrityOk: readError === null && bad.length === 0 && lines.every((line) => line.integrityOk === true),
   };
 }
 
@@ -202,33 +212,45 @@ export function appendEvidenceVersion({
   }
   if (!EVIDENCE_OPS.includes(op)) throw new EvidenceChainError('E_EVIDENCE_OP', `非法 op：${String(op)}`, undefined, 400);
   const id = safeClaimId(claimId);
-  const chain = readEvidenceChain({ memoryRoot, claimId: id });
-  if (chain.badLines.length > 0) {
-    throw new EvidenceChainError('E_CHAIN_TAMPERED', '证据链已被篡改（坏行），拒绝继续写。', undefined, 409);
-  }
-  if (expectedVersion !== null && expectedVersion !== chain.version) {
-    throw new EvidenceChainError('E_EVIDENCE_VERSION_CONFLICT', `expectedVersion=${expectedVersion} but head=${chain.version}`, undefined, 409);
-  }
-  const nextVersion = chain.version + 1;
-  const version = {
-    schema: EVIDENCE_CHAIN_SCHEMA,
-    claimId: id,
-    op,
-    version: nextVersion,
-    evidence: makeEvidence({ ...evidence, supersedes: evidence?.supersedes ?? chain.head?.evidence?.id ?? null }, id),
-    prevLineHash: chain.headHash ?? 'genesis',
-    at: at !== undefined ? at : nowIso(now),
-    by: String(by).slice(0, 80),
-  };
-  version.hash = lineHash(version);
-  version.sig = signLine(auditKey, version.hash);
-  // GOV-06 compatibility aliases (probe expects seq/prevHash/rowHmac).
-  version.seq = nextVersion;
-  version.prevHash = version.prevLineHash;
-  version.rowHmac = version.sig;
-  appendLine({ memoryRoot, claimId: id, line: version });
-  writeHead(memoryRoot, id, version);
-  return { ok: true, claimId: id, op, version: nextVersion, line: version, chainVersion: nextVersion };
+  const lockFile = path.join(path.resolve(String(memoryRoot ?? '')), '.longlive', 'locks', `evidence-${id}.lock`);
+  // 读链→CAS→append 必须串行，否则两个写者能同时通过 expectedVersion 检查并追加同一版本。
+  return withSyncLease(lockFile, {}, () => {
+    const chain = readEvidenceChain({ memoryRoot, claimId: id });
+    // F-W6-17: never turn an unreadable chain (permission/IO error) into
+    // "genesis": that silently discards the existing history and CAS anchor.
+    if (chain.readError) {
+      throw new EvidenceChainError('E_CHAIN_UNREADABLE', `证据链无法读取（${chain.readError.code}）：拒绝写入以免覆盖已有历史。`, undefined, 503);
+    }
+    // F-W7A-EC2: parsed-but-inconsistent lines keep badLines empty, so integrityOk
+    // (not just badLines) is the fail-closed gate; appending over a broken chain
+    // would re-sign the tampered history.
+    if (chain.badLines.length > 0 || chain.integrityOk !== true) {
+      throw new EvidenceChainError('E_CHAIN_TAMPERED', '证据链已被篡改（坏行/哈希链断裂），拒绝继续写。', undefined, 409);
+    }
+    if (expectedVersion !== null && expectedVersion !== chain.version) {
+      throw new EvidenceChainError('E_EVIDENCE_VERSION_CONFLICT', `expectedVersion=${expectedVersion} but head=${chain.version}`, undefined, 409);
+    }
+    const nextVersion = chain.version + 1;
+    const version = {
+      schema: EVIDENCE_CHAIN_SCHEMA,
+      claimId: id,
+      op,
+      version: nextVersion,
+      evidence: makeEvidence({ ...evidence, supersedes: evidence?.supersedes ?? chain.head?.evidence?.id ?? null }, id),
+      prevLineHash: chain.headHash ?? 'genesis',
+      at: at !== undefined ? at : nowIso(now),
+      by: String(by).slice(0, 80),
+    };
+    version.hash = lineHash(version);
+    version.sig = signLine(auditKey, version.hash);
+    // GOV-06 compatibility aliases (probe expects seq/prevHash/rowHmac).
+    version.seq = nextVersion;
+    version.prevHash = version.prevLineHash;
+    version.rowHmac = version.sig;
+    appendLine({ memoryRoot, claimId: id, line: version });
+    writeHead(memoryRoot, id, version);
+    return { ok: true, claimId: id, op, version: nextVersion, line: version, chainVersion: nextVersion };
+  });
 }
 
 /** Host-side writer factory (module-private key: model/subagent has no key). */
@@ -247,8 +269,21 @@ export function createEvidenceChain({ memoryRoot, auditKey, now = () => new Date
     /** Rollback = read old version + append it as a NEW version (never deletes). */
     rollback({ claimId, targetVersion, by = 'host' } = {}) {
       const chain = readEvidenceChain({ memoryRoot, claimId });
+      // F-W6-17: an unreadable chain must not look like an empty one.
+      if (chain.readError) {
+        throw new EvidenceChainError('E_CHAIN_UNREADABLE', `证据链无法读取（${chain.readError.code}）：拒绝回滚。`, undefined, 503);
+      }
+      // F-W7A-EC2: rollback re-signs target.evidence into a new version, so a
+      // tampered target/chain must be refused — otherwise tampered content is
+      // laundered into a freshly signed line.
+      if (chain.badLines.length > 0 || chain.integrityOk !== true) {
+        throw new EvidenceChainError('E_CHAIN_TAMPERED', '证据链已被篡改（坏行/哈希链断裂），拒绝回滚。', undefined, 409);
+      }
       const target = chain.lines.find((line) => line.version === targetVersion);
       if (!target) throw new EvidenceChainError('E_EVIDENCE_VERSION_MISSING', `版本 ${targetVersion} 不存在`, undefined, 404);
+      if (target.integrityOk !== true) {
+        throw new EvidenceChainError('E_CHAIN_TAMPERED', `目标版本 ${targetVersion} 未通过链完整性校验，拒绝回滚。`, undefined, 409);
+      }
       const next = appendEvidenceVersion({
         memoryRoot,
         claimId,

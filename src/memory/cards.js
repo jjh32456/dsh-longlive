@@ -47,6 +47,7 @@ import { CARD_DIRS, manifestPath, refreshManifest } from './manifest.js';
 // 2.3.0 W2.2：写卡后的自动冲突扫描（候选落盘 / conflicts_with 边 / 再巩固收口）。
 // 运行时才调用，模块环（conflict-scan → conflicts → records → cards）不会在求值期取到未初始化绑定。
 import { applyWriteConflictScan } from './conflict-scan.mjs';
+import { reflectCardAsClaim } from './claim-sink.mjs';
 
 const REL_PATTERN = /^(topics|journal|procedures)\/[^\r\n]+\.md$/i;
 // The conflict marker is a single-line list. A comma or bracket inside a path
@@ -448,6 +449,18 @@ export function writeCard(rootOrSpec, specOrOptions = {}, maybeOptions = {}) {
     manifestWarning = error?.message ?? String(error);
   }
 
+  // 2026-12-12：新卡落盘后自动进断言-证据链（best-effort，失败不影响写卡语义）。
+  try {
+    reflectCardAsClaim({
+      memoryRoot: root,
+      rel,
+      title: fields.title,
+      body,
+      salience: fields.salience,
+      state: extras.status,
+      createdAt: stamp.written_at,
+    });
+  } catch { /* best-effort */ }
   return {
     ok: true,
     status: 'created',

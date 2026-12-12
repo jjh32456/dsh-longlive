@@ -263,14 +263,37 @@ function argsObject(args) {
   return {};
 }
 
-/** 从参数里取 shell 命令文本（只取标量字符串，不递归）。 */
-function shellTextOf(name, args) {
-  const keys = EXEC_TEXT_KEYS[name] || ['command', 'cmd'];
-  for (const key of keys) {
-    const value = args[key];
-    if (nonEmptyString(value)) return value;
+/**
+ * 还原一个参数值为命令文本（递归；数组/对象里的字符串都要收）。
+ *
+ * F-W7A-TS2：以前只取标量字符串，宿主把命令放在数组（argv）或 `script`
+ * 键里时得到 ''，于是整类调用被无条件判 WRITE（安全侧但误拦）。
+ * 纯 argv 数组（每项都是不含空白的简单词）按空格拼回一条命令；其余数组
+ * 按行拼接，交给 classifier 按多条命令逐段判定。
+ */
+function commandTextOf(value) {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    if (value.length > 0 && value.every((item) => typeof item === 'string' && item.trim() !== '' && !/\s/.test(item))) {
+      return value.join(' ');
+    }
+    return value.map((item) => commandTextOf(item)).filter((item) => item !== '').join('\n');
+  }
+  if (isObject(value)) {
+    return Object.values(value).map((item) => commandTextOf(item)).filter((item) => item !== '').join('\n');
   }
   return '';
+}
+
+/** 从参数里取 shell 命令文本（递归；兼容 argv 数组与 `script`/`code` 键）。 */
+function shellTextOf(name, args) {
+  const keys = [...(EXEC_TEXT_KEYS[name] || ['command', 'cmd']), 'script', 'code'];
+  const parts = [];
+  for (const key of keys) {
+    const text = commandTextOf(args[key]);
+    if (text.trim() !== '') parts.push(text);
+  }
+  return parts.join('\n');
 }
 
 /** shell 工具：委托 classifier.mjs；无命令文本或分类器异常一律按写（fail-closed）。 */

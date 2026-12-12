@@ -29,6 +29,7 @@ import {
   StoreError,
 } from './store.mjs';import { ensureDir } from './paths.mjs';
 import { sortQueueEntries } from './queue.mjs';
+import { isQueueStarved } from './config.mjs';
 import { isSubagentCaller } from './caller.mjs';
 import { detectConflicts } from '../../memory/cards.js';
 import { applyWriteConflictScan } from '../../memory/conflict-scan.mjs';
@@ -1296,13 +1297,15 @@ export class Applier {
       if (proposal.status === 'done' && String(proposal.result?.appliedAt ?? '').startsWith(today)) doneToday += 1;
     }
     const view = this.queue?.view?.() ?? { entries: [], blocked: [], seqCounter: 1, etaMs: 0, writer: null };
+    // C-02：view.entries 已带 waitMs，按 starvationAlertMs 折算，不再恒 false。
+    const waitsMs = (view.entries ?? []).map((entry) => Number(entry.waitMs) || 0);
     return {
       proposals: { doneToday, conflicts, superseded, counts },
       queue: {
         seqCounter: view.seqCounter ?? 1,
         depth: view.entries?.length ?? 0,
         etaMs: view.etaMs ?? 0,
-        starvation: false,
+        starvation: isQueueStarved(waitsMs, this.config),
         writer: view.writer ?? null,
         blocked: (view.blocked ?? []).slice(0, 8),
       },

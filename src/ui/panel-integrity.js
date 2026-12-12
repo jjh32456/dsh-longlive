@@ -70,25 +70,38 @@ export function parseManifest(text) {
   return { entries, bad, hmac };
 }
 
+function normalizeRel(rel) {
+  return String(rel ?? '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+}
+
+/**
+ * F-W6R-13：列出面板根下所有“可被宿主读到”的文件（相对 POSIX 路径，已排序）。
+ * 跳过 guard 自己写的 `.integrity/`；symlink 按文件计入（不跟随目录 symlink，避免环）。
+ * computeManifest 与 verifyNow 共用同一枚举，保证“清单 = 实际目录”比较口径一致。
+ */
+function listPanelFiles(panelRoot) {
+  const root = path.resolve(String(panelRoot));
+  const rels = [];
+  const walk = (dir) => {
+    for (const name of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, name.name);
+      if (name.isDirectory()) {
+        if (name.name === INTEGRITY_DIR) continue;
+        walk(full);
+      } else if (name.isFile() || name.isSymbolicLink()) {
+        rels.push(path.relative(root, full).split(path.sep).join('/'));
+      }
+    }
+  };
+  walk(root);
+  rels.sort();
+  return rels;
+}
+
 /** The unsigned body (what the HMAC covers). */
 function manifestBodyOf(panelRoot, files = undefined) {
   const root = path.resolve(String(panelRoot));
-  let rels = files;
-  if (!Array.isArray(rels)) {
-    rels = [];
-    const walk = (dir) => {
-      for (const name of fs.readdirSync(dir, { withFileTypes: true })) {
-        const full = path.join(dir, name.name);
-        if (name.isDirectory()) {
-          if (name.name === INTEGRITY_DIR) continue;
-          walk(full);
-        } else if (name.isFile()) {
-          rels.push(path.relative(root, full).split(path.sep).join('/'));
-        }
-      }
-    };
-    walk(root);
-  }
+  const rels = Array.isArray(files) ? [...files] : listPanelFiles(root);
   rels.sort();
   return `${rels.map((rel) => `${sha256OfFile(path.join(root, rel))}  ${rel}`).join('\n')}\n`;
 }
@@ -118,6 +131,11 @@ export function computeManifest(panelRoot, options = {}) {
  * @param {string} options.panelRoot installed panel package root (outside memoryRoot).
  * @param {Buffer|string} options.signKey host-memory panelIntegrityKey (required).
  * @param {() => Date} [options.now]
+ * @param {'reject'|'warn'} [options.extraFilesPolicy='reject'] F-W6R-13：清单外新增
+ *       文件的处置；默认拒绝（动作 401）。宿主确有运行期产物时可显式改 'warn'，
+ *       此时 status.ok 保持 true，但 extraFiles 与 warnings 照实上报。
+ * @param {string[]} [options.allowExtraFiles=[]] 清单外但仍放行的相对路径/目录前缀
+ *       （目录前缀以 `/` 结尾），用于宿主已知的运行期文件。
  * @returns guard with `status()`, `loadedStatus`, `checkBeforeAction()`,
  *          `writeSignedManifest()` (host install/update helper).
  */
@@ -127,9 +145,24 @@ export function createIntegrityGuard(options = {}) {
     : null;
   const now = typeof options.now === 'function' ? options.now : () => new Date();
   const signKey = options.signKey;
+  const extraFilesPolicy = options.extraFilesPolicy === 'warn' ? 'warn' : 'reject';
+  const allowExtraFiles = (Array.isArray(options.allowExtraFiles) ? options.allowExtraFiles : [])
+    .map((entry) => {
+      const raw = String(entry ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+      const isDirPrefix = raw.endsWith('/');
+      const core = raw.replace(/\/+$/, '');
+      return isDirPrefix && core !== '' ? `${core}/` : core;
+    })
+    .filter((rel) => rel !== '');
+
+  function isAllowedExtra(rel) {
+    return allowExtraFiles.some((entry) => (entry.endsWith('/')
+      ? rel === entry.slice(0, -1) || rel.startsWith(entry)
+      : rel === entry));
+  }
 
   function fail(code, checkedAt, extra = {}) {
-    return { ok: false, manifestVersion: null, checkedAt, files: [], lastError: code, ...extra };
+    return { ok: false, manifestVersion: null, checkedAt, files: [], extraFiles: [], lastError: code, ...extra };
   }
 
   function verifyNow() {
@@ -192,11 +225,33 @@ export function createIntegrityGuard(options = {}) {
       }
       files.push({ path: entry.path, ok: match, sha256: actual });
     }
+
+    // F-W6R-13：清单只能证明“列出的文件没被改”，不能证明“目录里没有多出文件”。
+    // 逐条校验后再枚举实际目录，凡不在清单内（且未被 allowExtraFiles 豁免）的文件
+    // 都记为 extraFiles；默认 reject（动作禁用），宿主可显式选 warn 只上报。
+    const declared = new Set(parsed.entries.map((entry) => normalizeRel(entry.path)));
+    let extraFiles = [];
+    try {
+      extraFiles = listPanelFiles(panelRoot)
+        .filter((rel) => !declared.has(rel) && !isAllowedExtra(rel));
+    } catch {
+      extraFiles = [];
+    }
+    const warnings = [];
+    if (extraFiles.length > 0) {
+      warnings.push({ code: 'E_MANIFEST_EXTRA_FILES', files: extraFiles, policy: extraFilesPolicy });
+      if (extraFilesPolicy === 'reject') {
+        ok = false;
+        lastError = lastError ?? 'E_MANIFEST_EXTRA_FILES';
+      }
+    }
     return {
       ok,
       manifestVersion: `panel+hmac:${parsed.hmac.slice(0, 16)}`,
       checkedAt,
       files,
+      extraFiles,
+      warnings,
       lastError,
     };
   }

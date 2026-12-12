@@ -51,13 +51,32 @@ export function isRecursiveTask(task) {
 
 /** 从文本末尾的 `ACTION: {...}` 行解析动作；解析失败返回 null。 */
 export function parseAction(text) {
-  if (typeof text !== 'string') return null;
+  return parseActionDetailed(text).action;
+}
+
+/**
+ * F-W5-16: 与 parseAction 同一正则，但区分三种情况：
+ * 没有 ACTION 行（sawAction=false）、有但 JSON 坏（malformed=true）、解析成功。
+ * 之前 malformed 与 noop 无法区分，tick() 把坏 JSON 当成 {type:'noop'} 计入 processed。
+ */
+export function parseActionDetailed(text) {
+  if (typeof text !== 'string') return { action: null, sawAction: false, malformed: false };
   const matches = [...text.matchAll(/ACTION:\s*(\{.*\})\s*$/gm)];
-  if (matches.length === 0) return null;
+  // F-W5-16 覆盖缺口：行首 ACTION 令牌在、正则却匹配不上（未闭合/截断/带尾巴）时，
+  // 不能当作「没有 ACTION」；这是坏 ACTION，走 tick 既有死信分支（E_ACTION_PARSE）。
+  const sawActionToken = /^[ \t]*ACTION:/m.test(text);
+  if (matches.length === 0) {
+    return { action: null, sawAction: sawActionToken, malformed: sawActionToken };
+  }
+  const candidate = matches[matches.length - 1][1];
   try {
-    return JSON.parse(matches[matches.length - 1][1]);
+    const action = JSON.parse(candidate);
+    if (!action || typeof action !== 'object' || Array.isArray(action)) {
+      return { action: null, sawAction: true, malformed: true };
+    }
+    return { action, sawAction: true, malformed: false };
   } catch {
-    return null;
+    return { action: null, sawAction: true, malformed: true };
   }
 }
 
@@ -73,35 +92,44 @@ function recursiveAction(type) {
  * 记录里带 reservation_id 时按 id 配对；旧审计退回 task_id。
  */
 export function foldAuditUsage(records) {
-  let settledUsed = 0;
-  const active = new Map();
-  const settled = new Set();
-  for (const rec of records) {
-    if (!rec || typeof rec !== 'object') continue;
-    const key = rec.reservation_id ?? (rec.task_id ? `task:${rec.task_id}` : null);
-    if (rec.kind === 'budget.reserve') {
-      const tokens = Number(rec.budgetReserved);
-      if (key && Number.isFinite(tokens) && tokens >= 0) active.set(key, tokens);
-    } else if (rec.kind === 'budget.settle') {
-      const tokens = Number(rec.actual_tokens);
-      if (key) {
-        if (settled.has(key)) continue;
-        settled.add(key);
-        active.delete(key);
-      }
-      if (Number.isFinite(tokens) && tokens >= 0) settledUsed += tokens;
-    } else if (rec.kind === 'budget.release' || rec.kind === 'stop.timeout') {
-      if (key) active.delete(key);
-    }
-  }
+  const state = { settledUsed: 0, active: new Map(), settled: new Set() };
+  for (const rec of records) applyAuditUsageRecord(state, rec);
+  return summarizeAuditUsage(state);
+}
+
+function summarizeAuditUsage(state) {
   let openTokens = 0;
-  for (const tokens of active.values()) openTokens += tokens;
+  for (const tokens of state.active.values()) openTokens += tokens;
   return {
-    used: settledUsed + openTokens,
-    settledUsed,
-    openReservations: active.size,
+    used: state.settledUsed + openTokens,
+    settledUsed: state.settledUsed,
+    openReservations: state.active.size,
     openTokens,
   };
+}
+
+/**
+ * F-router-15: incremental fold for the anchor checkpoint. `state` is exactly
+ * the accumulator foldAuditUsage() builds; appending one record at a time gives
+ * the same result as folding the whole retained audit window.
+ */
+function applyAuditUsageRecord(state, rec) {
+  if (!rec || typeof rec !== 'object') return;
+  const key = rec.reservation_id ?? (rec.task_id ? `task:${rec.task_id}` : null);
+  if (rec.kind === 'budget.reserve') {
+    const tokens = Number(rec.budgetReserved);
+    if (key && Number.isFinite(tokens) && tokens >= 0) state.active.set(key, tokens);
+  } else if (rec.kind === 'budget.settle') {
+    const tokens = Number(rec.actual_tokens);
+    if (key) {
+      if (state.settled.has(key)) return;
+      state.settled.add(key);
+      state.active.delete(key);
+    }
+    if (Number.isFinite(tokens) && tokens >= 0) state.settledUsed += tokens;
+  } else if (rec.kind === 'budget.release' || rec.kind === 'stop.timeout') {
+    if (key) state.active.delete(key);
+  }
 }
 
 export class Router {
@@ -229,6 +257,7 @@ export class Router {
     this.#auditBroken = false;
     this.#timerDispose = null;
     this.#disposed = false;
+    this.#auditView = null;
   }
 
   #controller;
@@ -239,6 +268,7 @@ export class Router {
   #auditBroken;
   #timerDispose;
   #disposed;
+  #auditView;
 
   get signal() {
     return this.#controller.signal;
@@ -473,7 +503,10 @@ export class Router {
         replayed: 0,
       };
     }
-    const hadRouterHistory = read.records.some((rec) => rec.kind === 'router.start');
+    const hadRouterHistory = read.records.some((rec) => rec.kind === 'router.start')
+      // F-W5-18: 审计被一起删掉时没有 router.start 可看；启动哨兵是 Router 自己留下的
+      // 独立本地证据，三件（账本/审计/锚）齐删也会命中。
+      || fs.existsSync(this.#startMarkerPath());
     if (!anchorCheck.anchored && !this.allowMissingAnchor && hadRouterHistory) {
       this.state = 'stopped';
       this.stopReason = 'anchor_missing';
@@ -556,6 +589,7 @@ export class Router {
       if (mismatch) this.#emit('audit.replay_mismatch', mismatch);
       // 启动即打一个 checkpoint：锚缺失时也能从第一次运行起留下外部证据。
       this.#sealAnchor();
+      this.#writeStartMarker();
     } catch (error) {
       return this.#failSafe(error);
     }
@@ -757,7 +791,14 @@ export class Router {
       }
 
       this.consecutiveErrors = 0;
-      const action = parseAction(call.text) ?? { type: 'noop' };
+      const parsedAction = parseActionDetailed(call.text);
+      if (parsedAction.malformed) {
+        // F-W5-16: 坏 ACTION 不是 noop。进死信并留证据，避免任务被静默吃掉。
+        this.#deadLetter(task, { reason: 'action_parse', code: 'E_ACTION_PARSE' });
+        res.errors += 1;
+        continue;
+      }
+      const action = parsedAction.action ?? { type: 'noop' };
       const type = action?.type;
 
       if (recursiveAction(type)) {
@@ -1020,25 +1061,48 @@ export class Router {
     });
   }
 
+  /** F-W5-18: 启动哨兵路径（审计链之外的本地证据，不随审计轮转丢失）。 */
+  #startMarkerPath() {
+    return `${this.auditPath}.router-started.json`;
+  }
+
+  /** F-W5-18: 每次成功启动写一次哨兵；写失败不阻塞启动（证据尽力而为）。 */
+  #writeStartMarker() {
+    const file = this.#startMarkerPath();
+    const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+    try {
+      fs.writeFileSync(tmp, `${JSON.stringify({
+        runId: this.runId,
+        startedAt: new Date(this.now()).toISOString(),
+        ledger: this.ledgerPath,
+      })}\n`, 'utf8');
+      fs.renameSync(tmp, file);
+    } catch {
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    }
+  }
+
   /** 把当前账本/审计位置钉进独立锚文件（D）。 */
   #sealAnchor() {
-    const snapshot = this.ledger.snapshot();
-    const auditRead = readAudit(this.auditPath, { maxRotations: this.audit.maxRotations });
-    const last = auditRead.records[auditRead.records.length - 1] ?? null;
-    const usage = foldAuditUsage(auditRead.records);
+    // F-router-15: no full readAudit / ledger.snapshot here. The audit view and
+    // ledger head are maintained incrementally; the anchor itself appends a
+    // checkpoint instead of re-verifying its whole chain.
+    const view = this.#resolveAuditView();
+    const usage = summarizeAuditUsage(view.usage);
+    const position = this.ledger.position();
     return this.anchor.seal({
       ledger: {
-        seq: snapshot.seq,
-        lastHash: snapshot.lastHash,
-        used: snapshot.used,
-        reserved: snapshot.reserved,
+        seq: position.seq,
+        lastHash: position.lastHash,
+        used: this.tokensUsed,
+        reserved: this.reservedTokens,
       },
       audit: {
         file: this.auditPath,
-        seq: last?.seq ?? 0,
-        lastHash: last?.hash ?? null,
+        seq: view.last?.seq ?? 0,
+        lastHash: view.last?.hash ?? null,
         settledUsed: usage.settledUsed,
-        records: auditRead.records.length,
+        records: view.count,
       },
     });
   }
@@ -1226,7 +1290,7 @@ export class Router {
       // 僵尸 tick 不再阻塞 busy，也不再占着 stop() 的返回值。
       this.busy = false;
       try {
-        this.audit.append('stop.timeout', { ms: this.stopTimeoutMs, released });
+        this.#auditAppend('stop.timeout', { ms: this.stopTimeoutMs, released });
       } catch {
         this.#auditBroken = true;
       }
@@ -1348,7 +1412,7 @@ export class Router {
     let code;
     if (this.started) {
       try {
-        this.audit.append('router.stop', {
+        this.#auditAppend('router.stop', {
           reason: this.stopReason,
           processed: this.processed,
           denied: this.denied,
@@ -1416,7 +1480,7 @@ export class Router {
       throw error;
     }
     try {
-      this.audit.append(kind, data);
+      this.#auditAppend(kind, data);
     } catch (cause) {
       this.#auditBroken = true;
       const error = new Error(`audit append failed: ${cause.message}`);
@@ -1426,10 +1490,54 @@ export class Router {
     }
   }
 
+  /** F-router-15: every audit append must feed the incremental anchor view. */
+  #auditAppend(kind, data = {}) {
+    const record = this.audit.append(kind, data);
+    this.#noteAuditRecord(record);
+    return record;
+  }
+
+  #noteAuditRecord(record) {
+    const view = this.#auditView;
+    if (!view) return;
+    // A rotation renames the retained window; the fold no longer describes it.
+    if (this.audit.rotations !== view.rotations) {
+      this.#auditView = null;
+      return;
+    }
+    view.count += 1;
+    view.last = record;
+    applyAuditUsageRecord(view.usage, record);
+  }
+
+  /**
+   * Anchor checkpoint view of the retained audit window. Built from one full
+   * read, then advanced record-by-record; rebuilt after a rotation. This is what
+   * removes the per-settle full readAudit() from #sealAnchor.
+   */
+  #resolveAuditView() {
+    if (this.#auditView) return this.#auditView;
+    const read = readAudit(this.auditPath, { maxRotations: this.audit.maxRotations });
+    const view = {
+      count: read.records.length,
+      last: read.records[read.records.length - 1] ?? null,
+      usage: { settledUsed: 0, active: new Map(), settled: new Set() },
+      rotations: this.audit.rotations,
+    };
+    for (const record of read.records) applyAuditUsageRecord(view.usage, record);
+    this.#auditView = view;
+    return view;
+  }
+
   #installTimer() {
     if (!Number.isFinite(this.heartbeatMs) || this.heartbeatMs <= 0) return;
-    let installed = null;
+    // ctx.effect 的契约在不同宿主里可能是「同步调用 fn 并返回 disposer」或
+    // 「异步调用 fn」；旧实现把两种情况混在一起，异步时先在 1503 行装一个
+    // 定时器、effect 稍后回调 install 又装第二个，disposer 只清掉一个。
+    // 现在 install 幂等：无论谁先调、调几次，整个 Router 只有这一个定时器。
+    let disposer = null;
     const install = () => {
+      if (disposer) return disposer;
       const timer = setInterval(() => {
         if (this.state !== 'running') return;
         try {
@@ -1439,20 +1547,33 @@ export class Router {
         }
       }, this.heartbeatMs);
       timer.unref?.();
-      installed = () => clearInterval(timer);
-      return installed;
+      disposer = () => clearInterval(timer);
+      return disposer;
     };
     try {
       if (typeof this.ctx?.effect === 'function') {
-        // 宿主 effect 契约在不同版本里可能是「返回 disposer」或「调用 fn 并用其
-        // 返回值做清理」；两条都接住，避免定时器泄漏。
         const ret = this.ctx.effect(install);
-        this.#timerDispose = typeof ret === 'function' ? ret : installed;
-        if (!this.#timerDispose) this.#timerDispose = install();
+        // effect 没同步调用 install 时（异步/延迟契约）由这里补装；幂等保证只一个。
+        if (!disposer) install();
+        const effectDispose = typeof ret === 'function' ? ret : null;
+        const timerDispose = disposer;
+        // 两条清理通道都保留：ret 可能是 effect 自己的 disposer，也可能是 install 的返回值。
+        this.#timerDispose = () => {
+          try {
+            effectDispose?.();
+          } finally {
+            timerDispose?.();
+          }
+        };
       } else {
         this.#timerDispose = install();
       }
     } catch (error) {
+      try {
+        disposer?.();
+      } catch {
+        // 清理失败不掩盖原始错误
+      }
       this.#failSafe(error);
     }
   }

@@ -20,6 +20,7 @@ import { normalizeForMatch } from './l2-gate.js';
 import { privacyScan } from '../recall/privacy.mjs';
 import { serializeFrontmatter, dayString } from './frontmatter.js';
 import { appendEdge, assertNoDirectTopicsWrite } from './archive.mjs';
+import { withSyncLease } from './lock.js';
 import {
   archiveExpiredDrafts, listDrafts, readDrafts, transitionDraft, DRAFT_DEFAULT_TTL_DAYS,
 } from './conclusion-drafts.js';
@@ -86,19 +87,48 @@ function userTextsInTurn(parsed, seqStart, seqEnd) {
 }
 
 /** Find a real L0 turn and recompute its digest. Returns null when unverifiable. */
+// F-W6-11: the cache is keyed by (sessionsRoot, sessionId) and must follow the
+// live log — a session that keeps appending turns would otherwise pin the first
+// parse forever and every later draft would be rejected as unverifiable.
+// Entries are LRU-bounded: each holds a whole parsed session.
+const L0_CACHE_LIMIT = 32;
 const l0Cache = new Map();
+
+function readSessionLog(logFile) {
+  const stat = fs.statSync(logFile);
+  const parsed = parseSession(fs.readFileSync(logFile));
+  const turns = extractTurns(parsed.header, parsed.events, parsed.frames, parsed.texts);
+  return { parsed, turns, file: logFile, size: stat.size, mtimeMs: stat.mtimeMs };
+}
+
+function rememberL0(key, entry) {
+  l0Cache.delete(key);
+  l0Cache.set(key, entry);
+  while (l0Cache.size > L0_CACHE_LIMIT) {
+    const oldest = l0Cache.keys().next().value;
+    l0Cache.delete(oldest);
+  }
+}
+
 export function verifyDraftAnchor(draft, { sessionsRoot = defaultSessionsRoot() } = {}) {
   try {
     const key = `${path.resolve(sessionsRoot)}|${draft.sessionId}`;
     let cached = l0Cache.get(key);
+    if (cached !== undefined && cached !== null) {
+      // A live session appends to the same file; size/mtime are the invalidation key.
+      let stat = null;
+      try { stat = fs.statSync(cached.file); } catch { stat = null; }
+      if (stat === null || stat.size !== cached.size || stat.mtimeMs !== cached.mtimeMs) cached = undefined;
+    }
     if (cached === undefined) {
       const logs = discoverSessionLogs([sessionsRoot]);
       const log = logs.find((item) => item.sessionId === draft.sessionId);
-      if (!log) { l0Cache.set(key, null); return null; }
-      const parsed = parseSession(fs.readFileSync(log.file));
-      const turns = extractTurns(parsed.header, parsed.events, parsed.frames, parsed.texts);
-      cached = { parsed, turns, file: log.file };
-      l0Cache.set(key, cached);
+      if (!log) { rememberL0(key, null); return null; }
+      cached = readSessionLog(log.file);
+      rememberL0(key, cached);
+    } else if (cached !== null) {
+      // Refresh LRU position for a hit.
+      rememberL0(key, cached);
     }
     if (cached === null) return null;
     const turn = cached.turns.find((row) => row.turn === draft.turn);
@@ -136,8 +166,13 @@ export function verifyDraftAnchor(draft, { sessionsRoot = defaultSessionsRoot() 
   }
 }
 
+// F-W6-10: the 20-bullet cap is read off a machine marker on each bullet, not
+// off the human-editable 「自动回流（已蒸馏）」 prose. A person rewording that
+// phrase used to reset the cap to zero (card grows without limit).
+export const DISTILL_AUTO_MARKER = '<!-- distill:auto -->';
+
 function bulletFor(draft, anchor, distilled) {
-  const parts = [`- 自动回流（已蒸馏）[draft:${draft.id}]`];
+  const parts = [`- 自动回流（已蒸馏）[draft:${draft.id}] ${DISTILL_AUTO_MARKER}`];
   if (anchor) parts.push(`[session_turn: ${anchor.sessionId}#${anchor.turn} @${anchor.digest.slice(0, 16)}]`);
   parts.push(`：${String(distilled.gist ?? draft.excerpt).replace(/[\r\n]+/g, ' ').slice(0, 300)}`);
   return parts.join(' ');
@@ -156,13 +191,38 @@ function alreadyHasDraft(text, draftId) {
   return String(text).includes(`[draft:${draftId}]`);
 }
 
-function appendBullet(file, bullet, draft) {  const text = fs.readFileSync(file, 'utf8');
-  if (alreadyHasDraft(text, draft.id)) return { written: false, duplicate: true, reason: 'already-in-card' };
-  const count = (text.match(/自动回流（已蒸馏）/g) ?? []).length;
-  if (count >= DISTILL_BULLET_LIMIT) return { written: false, reason: 'card-full' };
-  const next = `${text.replace(/\s*$/, '')}\n${bullet}\n`;
-  fs.writeFileSync(file, next, 'utf8');
-  return { written: true, duplicate: false };
+function countAutoBullets(text) {
+  // Marker first; legacy cards written before the marker existed still count by
+  // their bullet prefix (both are line-anchored, so prose mentions do not count).
+  const marker = new RegExp(`^[-*] .*${DISTILL_AUTO_MARKER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'm');
+  const legacy = /^[-*] 自动回流（已蒸馏）\[draft:/m;
+  return String(text).split(/\r?\n/).filter((line) => marker.test(line) || legacy.test(line)).length;
+}
+
+function writeFileAtomic(file, text) {
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  const fd = fs.openSync(tmp, 'w');
+  try {
+    fs.writeFileSync(fd, text, 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmp, file);
+}
+
+// F-W6-10: 读-判-写整段在跨进程锁内；两个蒸馏进程并发追加同一张卡时，后到者
+// 必须看见前者写入的 bullet（含计数），不能再整文件覆盖。
+export function appendBullet(file, bullet, draft) {
+  return withSyncLease(`${file}.lock`, {}, () => {
+    const text = fs.readFileSync(file, 'utf8');
+    if (alreadyHasDraft(text, draft.id)) return { written: false, duplicate: true, reason: 'already-in-card' };
+    const count = countAutoBullets(text);
+    if (count >= DISTILL_BULLET_LIMIT) return { written: false, reason: 'card-full' };
+    const next = `${text.replace(/\s*$/, '')}\n${bullet}\n`;
+    writeFileAtomic(file, next);
+    return { written: true, duplicate: false };
+  });
 }
 
 function createOrAppendCard(root, draft, distill, anchor) {

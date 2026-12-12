@@ -251,7 +251,7 @@ Copy-Item -LiteralPath $BAK -Destination $S -Force
 
 ### 6.1 升级
 
-1. 校验 tgz：大小、sha256、`package.json` 里的版本号（本版 = `2.3.1`）；也可用 `node scripts/assert-install.mjs --profile "<PROFILE>" --tgz "<TGZ>" --pack-receipt "<pack.json>" --mode all` 做装后核对。
+1. 校验 tgz：大小、sha256、`package.json` 里的版本号（本版 = `2.5.0`）；也可用 `node scripts/assert-install.mjs --profile "<PROFILE>" --tgz "<TGZ>" --pack-receipt "<pack.json>" --mode all` 做装后核对。
 2. 停应用（不是"关窗口"，确认进程没了）。
 3. `dsh plugin --profile desktop add "file:<tgz 绝对路径>"`；不要同时跑第二条安装命令。
 4. 启动**两次**；第二次仍无 `1 entry did not activate` 才算激活。
@@ -452,6 +452,8 @@ Copy-Item -LiteralPath $BAK -Destination $S -Force
 2.3.0 把几件原来靠人记得的维护动作接进 maintenance 批次，并让常用运维动作有随包命令。
 默认一律取安全侧：只报告的默认开，会改写记忆的默认要显式命令。
 
+> 2.3.2 对「召回 / 热截断」的修订（不新增维护槽与运维脚本；`use_count` 参与打分、注入判据改为窗口判据、热截断新增一个默认关闭的开关（`cutAllHistory`），见 `CHANGELOG.md` 2.3.2 段与 `docs/CONFIG.md` §1.4a）。
+>
 > 2.3.1 为「记忆 / 回忆 / 遗忘」修复版，不新增维护槽与运维脚本；修复清单与验收证据待回填（TBD，见 `CHANGELOG.md` 2.3.1 段与 `docs/CLAIMS-EVIDENCE.md` §H）。
 
 ### 11.1 自动维护槽
@@ -519,8 +521,8 @@ B1b 与 B6 都幂等：同一天重跑不会重复写。`state.forgetRuns` 记�
 默认关的原因：默认路径不能给从未开过索引的调用者造出索引目录（2.2.0 的兼容承诺）。
 打开后的崩溃恢复语义见 `SPEC.md` §9.4；没有显式开启时，断电恢复按 §8 检查单做。
 
-### 11.4 面板 #28 工作帧
+### 11.4 面板工作帧路由（2.3.3 已移除）
 
-`GET /api/longlive/workframe` 只读返回脱敏后的工作帧；无文件回 `E_WORKFRAME_ABSENT`，
-超过 24h 标 stale。该路由没有写入口，工作帧由 `src/memory/task-state.mjs` 在工具步骤中写入，
-跨 mid-session compaction 不会补注（只在新进程或新会话首步重新水合）。
+2.3.3 删除了 `#28 /api/longlive/workframe` 只读路由与 task-state 写入/水合；面板 2.2.0 的帧页改由
+`#23 /api/longlive/frames`（只读 `.longlive/working/*.json`，缺目录回 `200 {present:false}`）提供，
+插件侧不再有写入方。

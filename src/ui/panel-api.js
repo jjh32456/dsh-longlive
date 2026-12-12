@@ -15,8 +15,7 @@
 import os from 'node:os';
 import path from 'node:path';
 
-import { AuditError } from '../actions/audit.js';
-import { createAuditLog } from '../actions/audit.js';
+import { AuditError, createAuditLog, resolveAuditKey } from '../actions/audit.js';
 import { EvidenceError } from '../actions/evidence.js';
 import { createEvidenceWriter } from '../actions/evidence.js';
 import { createEventsIndexReader } from '../memory/event-index.js';
@@ -103,8 +102,34 @@ export function createPanelApi(options = {}) {
     panelRoot,
     now,
     signKey: auth.panelIntegrityKeyBytes(),
+    // F-W6R-13：默认 reject（清单外新增文件 → 动作 401）；宿主显式选择 warn/豁免。
+    extraFilesPolicy: options.panelIntegrityExtraFilesPolicy,
+    allowExtraFiles: options.panelIntegrityAllowExtraFiles,
   });
-  const auditKey = auth.auditKeyBytes();
+  // 2.5.0（R8 修复）：完整性清单用「宿主进程内存密钥」签（boot-scoped，进程退出即失）。
+  // 安装期写下的清单、或上一个 boot 签的清单，过了重启必然对不上；不重签的话面板
+  // 动作会永远停在 E_MANIFEST_UNSIGNED / E_MANIFEST_HMAC_INVALID。这里在装配时按
+  // 设计补一次「本 boot 签名」：只对「清单在、但没签名/签名属于旧 boot」重签；
+  // 清单缺失（E_MANIFEST_MISSING）仍 fail-closed（没基线可锚），文件 sha 不符
+  // （E_FILE_MISMATCH）仍按篡改拒绝，都不重签。
+  const bootIntegrity = integrity.status();
+  // 只修两种「本 boot 必然失效」的形状：干净但未签名（安装包自带的公开清单）、
+  // 或上一个 boot 的签名。乱码清单（INVALID/EMPTY）与缺失照旧 fail-closed。
+  const RESIGNABLE_INTEGRITY = new Set(['E_MANIFEST_UNSIGNED', 'E_MANIFEST_HMAC_INVALID']);
+  let integrityRebind = null;
+  if (!bootIntegrity.ok && RESIGNABLE_INTEGRITY.has(bootIntegrity.lastError)) {
+    try {
+      const written = integrity.writeSignedManifest();
+      integrityRebind = written?.ok === true ? 'signed' : (written?.code ?? 'failed');
+    } catch (error) {
+      integrityRebind = `error:${error?.code ?? error?.message ?? 'unknown'}`;
+    }
+  }
+  // Cross-restart: the HMAC key must outlive the process or every boot would
+  // mint a fresh key and append() would fail E_AUDIT_BROKEN on boot 2.
+  // resolveAuditKey() reads/seeds `<memoryRoot>/.longlive/actions/.audit-key`
+  // (0600) and throws visibly if it cannot be read/persisted.
+  const auditKey = resolveAuditKey(memoryRoot, auth.auditKeyBytes());
   const audit = createAuditLog({ memoryRoot, auditKey, now });
   const evidence = createEvidenceWriter({ memoryRoot, auditKey, now });
   const actions = createActionService({
@@ -301,7 +326,30 @@ function makeResponder(handler) {
           /* peer gone */
         }
       }
-    })().catch((error) => warnOnce('panel api responder failed', error));
+    })().catch((error) => {
+      warnOnce('panel api responder failed', error);
+      // W4U-F3: a throwing handler (bad %-escape → URIError before the verdict)
+      // must still answer — otherwise the connection hangs with no status at all.
+      if (res?.headersSent || res?.writableEnded) return;
+      const payload = JSON.stringify({
+        ok: false,
+        error: { code: 'E_PANEL_INTERNAL', message: '面板请求处理失败。' },
+      });
+      try {
+        res.writeHead(500, {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+          'content-length': Buffer.byteLength(payload),
+        });
+        res.end(payload);
+      } catch {
+        try {
+          res.destroy?.();
+        } catch {
+          /* peer gone */
+        }
+      }
+    });
   };
 }
 
@@ -365,7 +413,7 @@ export function registerPanelApiRoutes(ctx, options = {}) {
           /* fake context */
         }
       }
-      warnOnce('panel api registration summary', { registered });
+      console.info(`[longlive] panel api registration summary: registered=${registered}`);
     });
     return true;
   } catch (error) {

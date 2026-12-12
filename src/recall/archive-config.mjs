@@ -43,13 +43,43 @@ function boolOr(value, fallback) {
   return fallback;
 }
 
+function isInsideOrEqual(parent, child) {
+  const rel = path.relative(parent, child);
+  return rel === '' || (!(rel === '..' || rel.startsWith(`..${path.sep}`)) && !path.isAbsolute(rel));
+}
+
+/**
+ * W4G-P2-12：archiveRoot 与 memoryRoot 的嵌套关系（大小写按平台 path.relative 处理）。
+ * 返回 'same' | 'inside-memory' | 'contains-memory' | null（无重叠 / 有一侧缺省）。
+ *
+ * 两种重叠都拒绝：archiveRoot 落在记忆根内 → 冷拷贝写回被扫描的树，下一轮又把
+ * 副本当原件；archiveRoot 是记忆根的祖先 → 冷档扫描把整个记忆根包含进去。
+ * 这里只做字面路径归一化，不解析 symlink/junction（见 FIX.md 边界）。
+ */
+export function archiveRootOverlap(archiveRoot, memoryRoot) {
+  const archive = text(archiveRoot);
+  const memory = text(memoryRoot);
+  if (archive === null || memory === null) return null;
+  const resolvedArchive = path.resolve(archive);
+  const resolvedMemory = path.resolve(memory);
+  if (resolvedArchive === resolvedMemory) return 'same';
+  if (isInsideOrEqual(resolvedMemory, resolvedArchive)) return 'inside-memory';
+  if (isInsideOrEqual(resolvedArchive, resolvedMemory)) return 'contains-memory';
+  return null;
+}
+
 /**
  * 归一化冷档三键。输入可以是整个 config（含 recall 块）或只有 recall 块。
- * 返回 {schema, configured, archiveRoot, archiveStatePath, archiveFailOpen, warnings, sources}。
+ * 返回 {schema, configured, archiveRoot, archiveRootRejected, archiveRootOverlap,
+ *       archiveStatePath, archiveFailOpen, warnings, sources}。
  * 缺省：archiveRoot=null → configured=false（未配置冷档，按 2.0.0 旧行为处理，不静默造目录）。
  * archiveFailOpen 非布尔/非可识别字符串 → false + warning，绝不默认放行。
+ *
+ * memoryRoot 只在调用方明确传入时才做 W4G-P2-12 嵌套检查（旧调用形态行为不变）：
+ * archiveRoot 等于/落在 memoryRoot 内/包含 memoryRoot → 拒绝（archiveRoot=null、
+ * configured=false、archiveRootRejected 保留原值 + warning），由 retention 门禁 fail-closed。
  */
-export function normalizeArchiveConfig(raw = {}, { env = process.env } = {}) {
+export function normalizeArchiveConfig(raw = {}, { env = process.env, memoryRoot = null } = {}) {
   const warnings = [];
   let recall = {};
   if (raw && typeof raw === 'object') {
@@ -63,6 +93,23 @@ export function normalizeArchiveConfig(raw = {}, { env = process.env } = {}) {
     if (fromEnv !== null) {
       archiveRoot = fromEnv;
       sources.archiveRoot = 'env';
+    }
+  }
+
+  let archiveRootRejected = null;
+  let archiveRootOverlapKind = null;
+  if (archiveRoot !== null) {
+    archiveRootOverlapKind = archiveRootOverlap(archiveRoot, memoryRoot);
+    if (archiveRootOverlapKind !== null) {
+      archiveRootRejected = archiveRoot;
+      warnings.push({
+        code: 'archiveRoot-overlaps-memoryRoot',
+        overlap: archiveRootOverlapKind,
+        archiveRoot,
+        memoryRoot,
+      });
+      archiveRoot = null;
+      sources.archiveRoot = 'rejected';
     }
   }
 
@@ -102,6 +149,8 @@ export function normalizeArchiveConfig(raw = {}, { env = process.env } = {}) {
     schema: ARCHIVE_CONFIG_SCHEMA,
     configured: archiveRoot !== null,
     archiveRoot,
+    archiveRootRejected,
+    archiveRootOverlap: archiveRootOverlapKind,
     archiveStatePath,
     archiveFailOpen,
     warnings,
@@ -109,11 +158,24 @@ export function normalizeArchiveConfig(raw = {}, { env = process.env } = {}) {
   };
 }
 
-/** 状态文件绝对路径：显式 archiveStatePath 优先；否则 <memoryRoot>/.longlive/archive-state.json。 */
+/**
+ * 状态文件绝对路径：显式 archiveStatePath 优先；否则 <memoryRoot>/.longlive/archive-state.json。
+ * W4G-P2-11：给了 memoryRoot 时，显式路径（相对或绝对）必须落在记忆根内；
+ * `../../outside`、绝对外部路径一律 fail-closed 抛错，不再直接拼进记忆根。
+ */
 export function resolveArchiveStatePath(memoryRoot, cfg = {}) {
   const explicit = text(cfg.archiveStatePath);
-  if (explicit !== null) return path.isAbsolute(explicit) ? explicit : path.join(memoryRoot, explicit);
   const root = text(memoryRoot);
+  if (explicit !== null) {
+    if (root === null) return path.resolve(explicit);
+    const resolved = path.resolve(root, explicit);
+    if (!isInsideOrEqual(path.resolve(root), resolved)) {
+      const error = new Error(`resolveArchiveStatePath: archiveStatePath 越出记忆根：${explicit}`);
+      error.code = 'E_ARCHIVE_STATE_PATH_OUTSIDE';
+      throw error;
+    }
+    return resolved;
+  }
   if (root === null) return null;
   return path.join(root, ARCHIVE_STATE_REL);
 }

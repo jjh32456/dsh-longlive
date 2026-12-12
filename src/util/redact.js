@@ -22,12 +22,14 @@ export const REDACTION_PATTERNS = Object.freeze([
     re: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]{0,16384}?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/g,
   },
   {
-    type: 'openai-key',
-    re: /\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{16,}\b/g,
-  },
-  {
+    // F-W4U-F16：`sk-ant-*` 也是 `sk-...`，若 openai 模式排在前面会先吃掉并记错类型；
+    // 这里按「更长/更具体的前缀优先」排序，anthropic 必须早于 openai。
     type: 'anthropic-key',
     re: /\bsk-ant-[A-Za-z0-9_-]{16,}\b/g,
+  },
+  {
+    type: 'openai-key',
+    re: /\bsk-(?!ant-)(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{16,}\b/g,
   },
   {
     type: 'github-token',
@@ -169,9 +171,15 @@ export function scrubJsonValue(value, options = {}) {
   }
   const originalSha256 = sha256Hex(originalSerialized);
   const originalLength = originalSerialized.length;
+  // F-W4U-F17：深度超限的子树原样返回（不脱敏），必须显式标记，调用方才能知道这段没扫；
+  // 静默返回会让“已扫过”的假设掩盖深层凭据。
+  let depthExceeded = false;
 
   const walk = (input, depth) => {
-    if (depth > 32) return input;
+    if (depth > 32) {
+      depthExceeded = true;
+      return input;
+    }
     if (typeof input === 'string') {
       const result = scrubText(input, options);
       for (const hit of result.hits) { hits[hit.type] = (hits[hit.type] ?? 0) + hit.count; }
@@ -180,6 +188,10 @@ export function scrubJsonValue(value, options = {}) {
     }
     if (Array.isArray(input)) return input.map((entry) => walk(entry, depth + 1));
     if (input && typeof input === 'object') {
+      // F-W4U-F18：Date/Map/Set/类实例走 Object.entries 会被克隆成 {}，静默改坏数据；
+      // 只有 plain object 才递归重建，其余原样返回（其字符串内容由调用方按需序列化处理）。
+      const proto = Object.getPrototypeOf(input);
+      if (proto !== Object.prototype && proto !== null) return input;
       const out = {};
       for (const [key, entry] of Object.entries(input)) out[key] = walk(entry, depth + 1);
       return out;
@@ -199,6 +211,7 @@ export function scrubJsonValue(value, options = {}) {
     value: scrubbed,
     enabled,
     changed: hitCount > 0,
+    truncated: depthExceeded,
     hits: list,
     hitCount,
     originalSha256,

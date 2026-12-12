@@ -16,6 +16,7 @@ import { readCardLifecycle, readLifecycle } from './lifecycle.js';
 import { detectRecordConflicts, listRecords } from './records.js';
 import { appendGateLog } from '../recall/gate-log.mjs';
 import { loadEdges, normalizeEvidence } from '../recall/edges.js';
+import { withSyncLease } from './lock.js';
 
 export function conflictKeyOf(claimA, claimB) {
   return [String(claimA), String(claimB)].sort().join('|');
@@ -869,7 +870,7 @@ function writeConflictLastRun({ memoryRoot, now, summary }) {
   const body = { schema: CONFLICT_CANDIDATE_SCHEMA, at, day: at.slice(0, 10), ...summary };
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.tmp-${process.pid}`;
+    const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
     fs.writeFileSync(tmp, `${JSON.stringify(body)}\n`, 'utf8');
     fs.renameSync(tmp, file);
     return { ok: true, body };
@@ -935,28 +936,58 @@ function actorLabelOf(value) {
   return id ? `${kind}:${id}` : kind;
 }
 
+// F-W6-43：一行坏 JSON 曾让整个 auto-authz 永不清账（bad>0 → 直接 return），
+// 文件只增不减。现在逐行处理：坏行原样保留，只清过期合法行，写回 tmp+fsync+rename。
 function pruneAutoAuthz(file, now) {
-  const store = readJsonlRows(file);
-  if (store.missing || store.bad > 0) return { rows: store.rows.length, dropped: 0 };
+  let raw = '';
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { rows: 0, dropped: 0, badKept: 0 };
+    throw error;
+  }
   const cutoff = new Date(toIso(now)).getTime() - AUTO_AUTHZ_RETENTION_DAYS * 24 * 60 * 60 * 1000;
-  const keep = store.rows.filter((row) => {
-    const atMs = new Date(String(row.ts ?? row.at ?? '')).getTime();
-    return !Number.isFinite(atMs) || atMs >= cutoff;
-  });
-  const dropped = store.rows.length - keep.length;
+  const keep = [];
+  let rows = 0;
+  let dropped = 0;
+  let badKept = 0;
+  for (const line of raw.split(/\r?\n/)) {
+    if (line.trim() === '') continue;
+    let row = null;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      badKept += 1;
+      keep.push(line);
+      continue;
+    }
+    const atMs = new Date(String(row?.ts ?? row?.at ?? '')).getTime();
+    if (Number.isFinite(atMs) && atMs < cutoff) {
+      dropped += 1;
+      continue;
+    }
+    rows += 1;
+    keep.push(line);
+  }
   if (dropped > 0) {
-    const tmp = `${file}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, keep.map((row) => `${JSON.stringify(row)}\n`).join(''), 'utf8');
+    const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+    const fd = fs.openSync(tmp, 'w');
+    try {
+      fs.writeFileSync(fd, keep.length === 0 ? '' : `${keep.join('\n')}\n`, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tmp, file);
   }
-  return { rows: keep.length, dropped };
+  return { rows, dropped, badKept };
 }
 
 function rotateAutoAuthzIfNeeded(file, now) {
   const store = readJsonlRows(file);
   if (store.missing) return;
   const pruned = pruneAutoAuthz(file, now);
-  if (pruned.rows < AUTO_AUTHZ_MAX_ROWS) return;
+  if (pruned.rows + pruned.badKept < AUTO_AUTHZ_MAX_ROWS) return;
   const rotated = `${file}.1`;
   try {
     fs.rmSync(rotated, { force: true });
@@ -1011,70 +1042,106 @@ export function appendConflictEdge(memoryRoot, input = {}, options = {}) {
   const source = typeof input?.source === 'string' && input.source.trim() !== '' ? input.source.trim() : 'conflict-candidates';
   const evidence = input?.evidence === undefined || input?.evidence === null ? null : normalizeEvidence(input.evidence);
   const edgesFile = path.join(root, ...EDGES_REL.split('/'));
-  const existing = readJsonlRows(edgesFile);
-  const symmetric = SYMMETRIC_EDGE_TYPES.has(type);
-  const wantedKey = symmetric ? conflictPairKey(from, to) : `${from}\u0000${to}`;
-  const duplicate = existing.rows.find((row) => {
-    if (row?.type !== type) return false;
-    const a = conflictCardRel(row.from, root);
-    const b = conflictCardRel(row.to, root);
-    if (a === '' || b === '') return false;
-    return (symmetric ? conflictPairKey(a, b) : `${a}\u0000${b}`) === wantedKey;
-  });
-  if (duplicate) {
-    fail('E_HG_EDGE_DUP', `edge already exists: ${from} -> ${to} (${type})`);
-  }
   const now = options?.now ?? input?.now ?? new Date();
   const at = toIso(now);
-  const beforeSha = sha256OfFileIfPresent(edgesFile);
-  const edge = {
-    from,
-    to,
-    type,
-    evidence,
-    confidence,
-    source,
-    created_at: at,
-  };
-  try {
-    appendJsonlLines(edgesFile, [edge]);
-  } catch (error) {
-    fail('E_HG_EDGE_WRITE', String(error?.message ?? error));
-  }
-  const afterSha = sha256OfFileIfPresent(edgesFile);
-  let auditPath = null;
-  let auditRow = null;
-  if (options?.audit !== false) {
-    auditPath = path.join(root, ...AUTO_AUTHZ_REL.split('/'));
-    const actorLabel = actorLabelOf(options?.actor ?? input?.actor);
-    auditRow = {
-      schema: AUTO_AUTHZ_SCHEMA,
-      ts: at,
-      kind: CONFLICT_ACCEPT_KIND,
-      actor: actorLabel,
-      target: `${from} -> ${to}`,
+  // F-W5-32：去重读取、写边、写审计必须在同一把跨进程锁内。旧实现三件事各自独立：
+  //   ① 两个并发 accept 都读到「无重复」→ 各写一条边（重复边）；
+  //   ② 边先落盘、审计后写，审计失败只抛 E_HG_EDGE_AUDIT → 留下「有边无审计」半状态，
+  //      调用方重试必然撞 E_HG_EDGE_DUP，永远补不上审计行。
+  // 现在审计失败会把刚追加的边回滚掉（同一把锁内），失败后调用方可以干净重试。
+  return withSyncLease(`${edgesFile}.lock`, { holder: `conflict-accept-${process.pid}` }, () => {
+    const existing = readJsonlRows(edgesFile);
+    const symmetric = SYMMETRIC_EDGE_TYPES.has(type);
+    const wantedKey = symmetric ? conflictPairKey(from, to) : `${from}\u0000${to}`;
+    const duplicate = existing.rows.find((row) => {
+      if (row?.type !== type) return false;
+      const a = conflictCardRel(row.from, root);
+      const b = conflictCardRel(row.to, root);
+      if (a === '' || b === '') return false;
+      return (symmetric ? conflictPairKey(a, b) : `${a}\u0000${b}`) === wantedKey;
+    });
+    if (duplicate) {
+      fail('E_HG_EDGE_DUP', `edge already exists: ${from} -> ${to} (${type})`);
+    }
+    let priorBytes = null;
+    try {
+      priorBytes = fs.readFileSync(edgesFile);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') fail('E_HG_EDGE_READ', String(error?.message ?? error));
+    }
+    const beforeSha = sha256OfFileIfPresent(edgesFile);
+    const edge = {
       from,
       to,
       type,
+      evidence,
       confidence,
       source,
-      paramsSha: sha256OfText(JSON.stringify({ from, to, type, confidence, source, evidence })),
-      verdict: 'accepted',
-      ruleHits: [],
-      reason: 'memory_conflicts.accept',
-      beforeSha,
-      afterSha,
-      result: 'appended',
-      edgeId: conflictCandidateId(from, to),
+      created_at: at,
     };
     try {
-      rotateAutoAuthzIfNeeded(auditPath, at);
-      appendJsonlLines(auditPath, [auditRow]);
+      appendJsonlLines(edgesFile, [edge]);
     } catch (error) {
-      fail('E_HG_EDGE_AUDIT', `audit row not written (fail-closed): ${String(error?.message ?? error)}`);
+      fail('E_HG_EDGE_WRITE', String(error?.message ?? error));
     }
+    const afterSha = sha256OfFileIfPresent(edgesFile);
+    let auditPath = null;
+    let auditRow = null;
+    if (options?.audit !== false) {
+      auditPath = path.join(root, ...AUTO_AUTHZ_REL.split('/'));
+      const actorLabel = actorLabelOf(options?.actor ?? input?.actor);
+      auditRow = {
+        schema: AUTO_AUTHZ_SCHEMA,
+        ts: at,
+        kind: CONFLICT_ACCEPT_KIND,
+        actor: actorLabel,
+        target: `${from} -> ${to}`,
+        from,
+        to,
+        type,
+        confidence,
+        source,
+        paramsSha: sha256OfText(JSON.stringify({ from, to, type, confidence, source, evidence })),
+        verdict: 'accepted',
+        ruleHits: [],
+        reason: 'memory_conflicts.accept',
+        beforeSha,
+        afterSha,
+        result: 'appended',
+        edgeId: conflictCandidateId(from, to),
+      };
+      try {
+        // F-W6-43：轮转+追加必须在同一把跨进程锁内，否则两个 accept 并发时
+        // 后写者 rename 掉前者刚追加的行（审计行丢失）。
+        withSyncLease(`${auditPath}.lock`, { holder: `conflict-accept-${process.pid}` }, () => {
+          rotateAutoAuthzIfNeeded(auditPath, at);
+          appendJsonlLines(auditPath, [auditRow]);
+        });
+      } catch (error) {
+        const rollback = rollbackConflictEdgeAppend(edgesFile, priorBytes);
+        fail('E_HG_EDGE_AUDIT', `audit row not written (fail-closed): ${String(error?.message ?? error)}; edge append rollback: ${rollback}`);
+      }
+    }
+    return { ok: true, edge, edgePath: edgesFile, auditPath, auditRow, beforeSha, afterSha };
+  });
+}
+
+/** 审计写失败时把刚追加的边回滚掉（调用方仍收到 E_HG_EDGE_AUDIT）。返回 'ok' 或失败原因。 */
+function rollbackConflictEdgeAppend(edgesFile, priorBytes) {
+  try {
+    if (priorBytes === null) {
+      try {
+        fs.unlinkSync(edgesFile);
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+      }
+    } else {
+      fs.writeFileSync(edgesFile, priorBytes);
+    }
+    return 'ok';
+  } catch (error) {
+    return `failed: ${String(error?.message ?? error)}`;
   }
-  return { ok: true, edge, edgePath: edgesFile, auditPath, auditRow, beforeSha, afterSha };
 }
 
 /** d14 夹具/旧调用名：acceptConflict 与 appendConflictEdge 同实现。 */

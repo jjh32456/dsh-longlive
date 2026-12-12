@@ -3,22 +3,269 @@
 > 本文件只保留用户可读的功能与修复摘要；内部开发日志单独保存，不随发布包分发。
 
 
+## 2.5.0 — 2026-12-12
+
+### 审计收敛版
+- 本版为审计收敛版：门禁/锁/迁移/脱敏/证据链等修复；修复批次台账见 `w21-lane-inventory/LANE-INVENTORY.md`（内部台账，不随发布包分发）。
+- 2.4.6 为上一快照；安装包更名为 `jjh32456-longlive-2.5.0.tgz`。
+
+### 截断诊断修正（2026-12-12 晚）
+- 会话日志截断的独占句柄探测把「只读/无权限」（`UnauthorizedAccessException`）与「被另一进程占用」分开报；
+  此前被只读封存的日志会被误报成宿主正持有日志。
+- 0.8.0 套件 394 passed / 0 failed / 4 skipped；全量 `test/run-rc.mjs` 2746 passed / 0 failed / 17 skipped。
+
+### 面板完整性重签修复（2026-12-12 晚）
+- 面板完整性清单用「宿主进程内存密钥」签名（每个 boot 一把，进程退出即失）。此前装配时从不重签：
+  安装包自带的公开清单（无 HMAC）或上一个 boot 的签名，必然过不了校验，面板动作永远停在
+  `E_MANIFEST_UNSIGNED` / `E_MANIFEST_HMAC_INVALID`（只读保留）。
+- 现在 `createPanelApi` 装配时按设计补一次本 boot 签名：只重签「未签名 / 旧 boot 签名」两种形状；
+  清单缺失、乱码、路径逃逸、文件 sha 不符仍照旧 fail-closed。
+
+### 落记忆机制九条缺陷全部关闭（2026-12-12 晚）- Q4b 老卡（无来源戳）不再按 mtime 串账；Q6 `ok:false` 不再当成功；Q7 tags/slug 用户名已脱敏；
+  Q8 卡名取结论、不再取路径主干。
+- 门禁 `test/run-land-memory-case.mjs`：现状方向 Q1..Q9 全 PASS；`--representation` 真相方向旧写法全红。
+  `land-memory-m1.test.mjs` 10 pass / 0 skip。
+
+## 2.4.6 — 2026-12-08
+
+### 工具级禁用开关
+- `registerTools` 支持 profile 级 `disabledTools: [name...]`：命中项不注册，默认空数组，
+  行为与 2.4.5 字节一致。
+- 本机 desktop profile 设置 `disabledTools: [session_health]`，避免重复体检调用；
+  重启宿主后 `session_health` 不再出现在工具面。
+- 2.4.5 包归档；2.4.6 为当前快照。
+
+### 落记忆收尾（2026-12-09）
+- 结论门槛：正文没有独立一行「结论：/判定：/裁定：/总结：」的轮次不落卡，只写 journal 流水；
+  开关 `requireExplicitConclusion` 由 capture-host 透传到 landTurn。
+- 卡名取整句结论：`titleFromConclusion` 默认 40 字，优先在「，；、空格」处分句截断；
+  括号按**顺序栈**校验（交叉嵌套、多余右括号都会截掉），不留半个括号。
+- 结论行扫描逐行化：跳过围栏代码块、拒收「旧报告原文如下：」这类转述、多条结论取最后一条。
+- 脱敏注释清理：源码注释不再含本机用户名/家目录字面量，`check-no-personal-strings` 0 命中。
+## 2.4.5 — 2026-12-08
+
+### 测试清理 + retention A6 保护层
+- A6：`.longlive/working` / `.longlive/working/*`（活工作帧）在无保护名单时也永远受保护，
+  不会被 forget 路径删除；普通 L2/L3 卡保持“无名单可遗忘”的旧行为。
+- identity-router 的 STATE 夹具补上当前 `found.persona` 字段（实现早已返回，夹具落后）。
+- `test/run-rc.mjs` 2700/0/19；2.4.4（worker startActivation 修复）保留在档案中。
+
+## 2.4.4 — 2026-12-08
+
+### worker startActivation 参数形状修复（真机）
+- `worker_spawn` 改为把 `prompt` / `parent` 放在 `startActivation` 的**顶层 spec**，
+  不再包在 `request` 里；2.4.3 真机因 `spec.parent` 为 undefined 报
+  `Cannot read properties of undefined (reading 'id')`，现已对齐宿主
+  `dsh-tool-subagent` 的调用形状。
+- 回归夹具 C9 断言 `startActivation` 收到顶层 `parent.id` 与 prompt 内容块，
+  且没有嵌套 `request`。
+- 2.4.3 是未发布的候选快照；2.4.4 为唯一发布快照。
+
+## 2.4.3 — 2026-12-08
+
+### 发布快照固定 + 隐私清理
+- 2.4.2 是**未发布的内部构建**（同号曾被重打，不能作为发布版本）；本版是唯一发布快照。
+- 删除 4 个误入 `src/recall/` 的本机调试脚本 `peek7/8/10/12.mjs`；发布面 364 文件，
+  `scan-privacy`/`scan-abs-portable` 均 0 命中；worker 契约修复内容与 2.4.2 相同。
+- provider 缺失时的文案改为明确“没有可用的 spawn/fork provider（名字可能不同或未注册）”，
+  不再误报“subagents 服务没有注册任何 provider”。
+- 当前版本/安装命令/文档头统一到 2.4.3；旧 2.4.2 包只留作内部记录，不再发布。
+
+## 2.4.2 — 2026-12-08（未发布内部构建）
+
+### worker 契约修复（真机 bug）
+- `worker_spawn` 不再用宿主 `subagents.list()` 判 provider（宿主没有这个方法，导致误报
+  “没有注册任何 provider”）；改为按名 `getProvider('spawn')` / `getProvider('fork')`，
+  `list()` 只作旧宿主兜底。
+- `worker_status` 的目录查询从宿主不存在的 `listChildren()` 改为 `listDescendants()`，
+  并只取 `parentId` 为当前父会话的直接子项；旧 `listChildren` 仅作兼容回退。
+- 回归夹具改成真实宿主形状（有 `getProvider`、无 `list`、有 `listDescendants`），
+  C9/C10 覆盖 provider 选择与目录查询。
+- 模板 `cordis.patch.yml` 删除已废弃的 `forceOnUserMessage: true` 默认键，避免与
+  “2.4.1 起忽略”的声明互相矛盾；该键本就没有运行时读取者。
+
+## 2.4.1 — 2026-12-08
+
+### 召回判决整体化
+- 旧 `decideTrigger` 与 memory-first 谓词合并为唯一入口；删除 `memoryFirst.enabled` 开关、
+  `forceOnUserMessage` 二次覆盖和未知原因升格召回。
+- 47 条夹具按新口径为 29 召回 / 18 跳过；turn1、compacted、everyNTurns、same-as-last、
+  纯应答 ack 都在同一函数内判。
+- `runHardGate` 只保留非用户 / killswitch / 子代理过滤，不再承担触发判断。
+
+## 2.4.0 — 2026-12-06
+
+### BRAIN-FIT L0 感知与状态基座（默认关闭）
+- 新增 pre-step 轻量判定层 `brainFit`：按规则表判 `mode / route / threat / focus`，写
+  `<memoryRoot>/.longlive/brain-fit/state/<session>.json`（≤64KB 原子写）与
+  `assess-ring.jsonl`（128KB×2 轮转）；只落状态，不把判断摘要写进 prompt，不新增 gate-log 行。
+- **默认关闭**（`brainFit.enabled` 默认 false）：不配置即整层不启用，行为与 2.3.4 一致。
+- 配置项 `brainFit.enabled / stateMaxBytes / ringMaxBytes` 走 raw profile 透传（不声明 schemastery
+  叶子，settings schema 节点数仍为 168）；回滚三档：配置置 false / 放 `.longlive/brain-fit/brain-fit.disabled`
+  文件整层跳过 / 回装 2.3.4。
+- 本版只修 L0 已知缺陷，**L1（长卡过滤）未合入**。
+
+### L0 缺陷修复（8 项已修，2 项留待裁决）
+- 修复死配置：`stateMaxBytes / ringMaxBytes` 现在真的从配置读入并生效（超限不写 state、ring 立即轮转）；
+  非法值回落 64KB / 128KB。
+- 状态文件损坏不再被当成首轮：区分「不存在」（missing）与「解析失败」（`state-corrupt`），后者
+  记 `status=state-corrupt` + warn + ring 标记，且不挡后续轮。
+- assess 前门整段独立 try/catch：任何异常只 warn，召回注入照常下发；同批给 `runHardGate` 取
+  sessionId、`subagentOf` 判子代理各加一层 try，避免宿主 getter 抛错穿断整条 pre-step。
+- 子代理判据补齐三种形状（`agent.isSubagent===true`、`depth=1`、带 `parentSessionId`），子代理不再写 state。
+- 规则误判：纠错正则增加「后接对象」约束（`not sure / not working / 其实不是 / No problem` 不再判纠错），
+  疑问词补 `what'?s`；请求标记 + 动词 + 无对象（如「帮我改一下」）判 `ask`；「晚安」从闲聊正则移除，
+  只保留 rest 命中。
+- modulators 先夹到 [0,1] 再衰减（越界输入不再越界输出）。
+- 「168 节点安全锁」保住：brainFit 配置块改走 raw 透传，不再新增 schema 叶子。
+- 新增测试 `test/brain-fit-l0-fixes.test.mjs`（16 条）。
+
+### 已知边界（如实标注，未达成即不写达成）
+- **未修、留待裁决**：失败默认值口径（实现返回 `act` + 截断原文，设计 §1.1 要求 `recall` / 空 focus）
+  与 ring 行是否含 `route` 的双方矛盾复现——本版不改。
+- L1（work 模式长卡过滤）经红队裁决不可执行（落点顺序、零命中兜底、`threat>=0.6` 不可达、
+  出错轮反向开过滤等 P0），未合入任何 L1 代码，`pending.brainFit` 全仓仍无读取方。
+- `src/recall/brain-fit-test-hooks.mjs` 目前零引用，已通过 `files` 排除规则不随包发布；接进测试或删除
+  留待后续批次。
+- 本版发布面计数（longlive 工具数、payload 文件数）在打包后回填，本文不预写数字。
+
+### 打包与文档
+- `package.json` 版本 2.4.0，新增排除规则 `!src/recall/brain-fit-test-hooks.mjs`。
+- `cordis.patch.yml` 文件头补 `# 2.4.0:` 标记。
+- 版本锚点（FEATURES / CONFIG / SPEC / QUICKSTART / TROUBLESHOOTING / README）与安装示例
+  （README / README.en / QUICKSTART / docs/QUICKSTART / docs/FAQ / docs/DEV / docs/OPERATIONS /
+  docs/README.en）同步到 2.4.0。
+- 修 `test/packaging.test.mjs` 存量两条红（英文文档示例 tgz、FEATURES 首行版本），只改文档、不放宽断言。
+
+## 2.3.4 — 2026-12-06
+
+### 强制召回门（地基反转 v1）
+- 召回凭证改为**进程内签发、磁盘只审计**：pre-step 每轮签发 hit/empty/skipped/unknown，
+  守卫只读内存回执，手写 `.longlive/recall/receipts/*.jsonl` 不再能开闸；旧轮回执不放行本轮。
+- 守卫只拦**只读/事实类**工具调用（写类交 action-gate / round-first），`memory_*` 回忆工具恒放行；
+  无任何 turn 记录的会话 fail-open（不误伤子代理/宿主直连）。
+- 新增回滚水龙头：`.longlive/recall-force.disabled` 存在即放行（每进程记一次审计行）；
+  移除 `LONGLIVE_RECALL_FORCE_GUARD` 环境变量后门，只认配置。
+- 注册三态写 gate-log（registered / no-host-guard / register-failed / off 不落盘）；
+  shadow 模式写 would-deny 行。
+- **未达成（如实标注）**：失能时写类 fail-closed（T3）、直答出口拦截（T5，宿主无 hook）。
+
+### 常驻巩固（consolidate-lite）
+- 在既有每日维护 timer 内新增 consolidate-lite 槽（不新建调度器）：扫描窗口 ≤7 天、
+  报告只列新增前 256 条且 ≤512KB、pending TTL 30 天与上限 5000、失败复用 15m/60m/6h 退避、
+  idle/leader/headless 门；每次运行写 gate-log 一行。
+- `autoResolve` 默认关：只有显式 `enabled: true` 才自动接受提案；写卡仍走 accept。
+- 新配置走 raw 透传（`consolidateLite`），不新增 schemastery 节点。
+
+## 2.3.3 — 2026-12-06
+
+### 移除
+
+- 删除 continuity（每步注入）：不再在 pre-step 注入 volatile 记忆块、不再写
+  `.longlive/continuity.jsonl` 与 `gate:'continuity'` 审计行；配置键 `recall.continuity.*`
+  不再读取。身份由开机卡承接，该想起什么由 autoRecall 承接。
+- 删除工作帧（working-frame / task-state）：与召回重叠，判定不启用。去掉每步 working-frame
+  注入、task-state 写入与 `.longlive/workframe/current.json` 水合，以及面板 #28
+  `/api/longlive/workframe` 只读路由；面板 2.2.0 的帧页仍走 #23 `/api/longlive/frames`
+  （只读取遗留帧文件，插件的帧写入已移除）。
+
+## 2.3.2 — 2026-12-06
+
+### 召回
+
+- 移除召回层的文字相似度去重。去重即「去除重复」，属蒸馏（遗忘层，consolidate 精确去重）；
+  在召回里按文字重合丢卡会让越熟的卡越先被埋，方向与人脑相反。
+- 打分引入卡片累计命中次数 `use_count` 的档内决胜加成：相关度主体按 0.01 一档，命中次数只加
+  0.001–0.009（1 次 +0.001、5 次 +0.005、9 次及以上 +0.009，封顶 0.009，严格小于一档）；
+  「低相关高使用」永远压不过「高相关低使用」，只有同档内才由命中次数决定先后。落实
+  「越用越省 = 省时间」：命中越多，回忆越快，但不另起一档、不盖过相关度本身。
+- 会话内已注入卡片的判据，从「给过就永久屏蔽」改为「还在不在本轮上下文里」：
+  仍在本轮消息中的不再重复注入，被压缩/截断/挤掉的重给。判的是「还在不在」，不是「像不像」。
+- 修复两个会直接改变用户所见（谁被召回、谁被跳过）的判决缺陷：
+  - **纯应答不再触发召回**：以前「好 / 嗯 / 收到」会被触发判据算成 topic-switch，升格成一次
+    强制召回；现在单独记为 `ack` 并按「跳过」处理，只落一行流水账，不注入、不改话题基线。
+  - **话题基线改用用户原句**：以前 `lastQuery` 存的是拼接串（含【工作目录】等固定段），
+    bigram 包含度被人为抬高，真正的新问题会被判成 quiet（同一话题）而整轮跳过；
+    现在比对与存储都用用户原句，跳过轮也补写基线（`ack` 除外），下一轮不再拿更早一轮比较。
+  - **空基线必须召回**：新会话 / 刚换宿主 / 上一轮没写账时 `lastQuery` 为空，触发判据
+    原来直接落到 quiet（跳过名单之一）→ 整轮被挡；现在空基线按 `topic-switch` 处理（召回）。
+    该缺陷也是 `test/recall-order-lifecycle.test.mjs` 多例红的原因（该文件不在发布门内）。
+  - 回归测试：`test/recall-232-ack-state.test.mjs`（用生产 `apply` + 真实 waterfall fixture
+    驱动，读 `recall-ledger` / `recall-log` 落盘账；旧代码跑该测试会失败）。
+- 模板命中回写：本轮真正注入的每张卡写回 `use_count +1`、`last_used_turn` 到卡面
+  frontmatter（只动这两个键，BOM 与正文一字节不改，上限 999，失败只 warn）。
+  此前打分读 `use_count`、但全库没有一处写它——104 张卡里 0 张有非零值，
+  「越用越快」没有数据源。现在由召回路径自己补上。
+- 健康快照：只有独立读数（自报缺失）时，`health.json` 的 verdict 不再永远 `unknown`，
+  按独立读数给出 `ok` / `over-limit`，cross-check 仍如实标 unavailable。
+- 30 轮增长探针（不在发布门内、不随包）：
+  整轮切（retainTurns=1 最坏形态）30/30 每轮重给、注入 283→284 字符（比值 1.00，
+  无上涨）；不截断时 30 轮只给 1 次（同一张卡在窗口里不再重复给）；单轮耗时中位 1ms。
+
+### 热截断
+
+- 新增可选开关 `cutAllHistory`（切掉当前轮以外的全部历史，**默认关闭**，保持既有行为不变）。
+- 本版**不提供保留上限旋钮**（评估后删除，2026-12-06 用户裁定）：只提供 `cutAllHistory`
+  一个开关——它切完只剩当前轮，上限没有作用对象。
+- 背景：原引擎只判「保留够不够」（`retainTurns`/`retainTokens` 是下限），不判「切完还剩多少」，
+  实测（`<memoryRoot>/.longlive/hot-truncate-diag.jsonl`，2026-12-05T16:40:38Z 条：
+  `tokensBefore` 338288 → `tokensAfter` 213535，`tokensCut` 124753）切完仍剩 21 万+ token；
+  原始条目可用 `session_original` / 该归档路径复核。
+
+### 发布面
+
+- `docs/CLAIMS-EVIDENCE.md` 加入 `package.json` 的 `files` 白名单，随 npm 包发布：
+  README / INSTALL 多处把它写成验收证据的复算入口，若不在包内则安装用户无法复核。
+
+### 门（本版完成）
+
+- 两套拦截词表合并：`src/gate/tool-classify.mjs` 为唯一分类实现（15 条 shell 规则），
+  `round-first.mjs` 与 `action-gate.js` 共用，不再各判一套。
+- 回执改为进程内单点签发：`src/gate/receipt-store.mjs` 提供 `recordActionReceipt` /
+  `findActionReceipt`，`action-gate.js` 的 `hasActionReceipt` 只读内存，旧读盘函数改名
+  `hasActionReceiptOnDisk`。
+- `unknown-turn` 对高危动作收紧：enforce 下高危默认拒绝，shadow 下只记录，普通动作不受影响。
+
+### 内部模块（本版接线，默认安全）
+
+- `src/recall/recall-receipt.mjs`：每轮落一条召回凭证
+  （`<memoryRoot>/.longlive/recall/receipts/<session>.jsonl`，hit/empty/skipped/unknown，
+  写失败只 warn）——由 `src/recall/force-guard.mjs` 接线。
+- `src/gate/plugin-health.mjs` + `src/recall/ledger-retention.mjs`：召回启动维护
+  （节流 6h）按 `maxFiles=200` 淘汰最旧的账本/凭证文件，并把插件体积快照写到
+  `<memoryRoot>/.longlive/health.json`。
+- 强制守卫：`recall.forceGuard.enabled === true`（或 `LONGLIVE_RECALL_FORCE_GUARD=1`）
+  时注册 `ctx.tools.guard`——只拦「本会话凭证已明确是 unknown」的工具动作，其余
+  （无凭证 / 读不到 / 判定异常）一律 fail-open。**默认关闭**，避免把正常会话变成
+  「每步都先回忆」的循环源；`test/recall-force-guard.test.mjs` 覆盖开/关/坏账/节流。
+- `src/recall/topic-judge.mjs` 的 `userSentenceOf` 用于保存用户原句（话题基线），
+  `topicRelation` 尚未消费（留给 2.3.3 的「相关话题」判据接线）。
+
+### 注入面（2026-12-06 收口）
+
+- 删除 `recall.continuity` volatile 块的「已读卡」回放（标题+正文）。读卡内容在模型读卡时
+  已进入上下文，每步再回放等于显意识重复做潜意识的活，且与自动召回语义重叠。
+  `DEFAULT_MAX_CARD_CHARS` 600→100 保留给显式调用场景。
+- 身份人格改由开机卡（`identityCard`）承载：`collectOpenCard` 读 `memoryRoot/IDENTITY.md`，
+  `buildOpenCard` 输出「▍你是谁」节（≤400 字），每会话注入一次；不再依赖每步注入的人格头。
+- 建议配置：`recall.continuity.enabled: false`、`identityCard.enabled: true`。
+
 ## 2.3.1 — 2026-12-05
 
 > 本版是「记忆 / 回忆 / 遗忘」问题修复版：修复 2.3.0 发布后暴露的回忆门与回执、命令分类器、记忆写卡冲突与遗忘执行链问题；配置只增不改（新增开关均为默认安全值）。面板仍是独立包 `@jjh32456/dsh-longlive-panel@2.1.0`（peer `^2.0.0` 不变，核心 2.3.1 满足）。升级前按 `docs/ROLLBACK-MATRIX.md`（仓库文档，不随包）建回滚点；回滚 = 停写 + 整文件还原 + sha 回读，不是 `git reset`。
 
-> **状态说明（发布前以冻结后复跑为准）**：本节计数为 2026-12-05 22:35 快照 + 22:44–22:54 复跑补充；`test/run.mjs` / `test/run-rc.mjs` 全量小结、tgz sha256 / bytes 与真机验收在冻结后回填（标「待冻结后回填」）。
+> **状态说明**：本节计数为 2026-12-05 22:35 快照 + 22:44–22:54 复跑补充 + 23:02:46 最终全量门；`test/run.mjs` / `test/run-rc.mjs` 全量小结与 tgz sha256 / bytes 已按冻结值回填（见下）；真机验收仍待 W8 回填（未验前标 not_run）。
 
-**实测计数（2026-12-05 22:35 快照 + 22:44–22:54 复跑补充；冻结后以最终全量复跑为准）**
+**实测计数（2026-12-05 22:35 快照 + 22:44–22:54 复跑补充 + 23:02:46 最终全量门）**
 
-- 工具：**34** 个（`src/tools.js` 的 `TOOLS` 27 个 + 面板侧 `router_*` 7 个；面板仍是独立包 `@jjh32456/dsh-longlive-panel@2.1.0`，peer `^2.0.0` 不变；本版不增删工具，27 个工具名已于 2026-12-05 22:41 与 2.3.0 发布树逐个比对一致）。
-- 测试：`node test/run.mjs` → 待冻结后回填 passed / failed / skipped；`node test/run-rc.mjs` → 待冻结后回填 passed / failed / skipped（判据 failed=0）。回忆门新增与更新单测（2026-12-05 22:35–22:47 实测）：round-first 98/98、register-round-first 29/29、classifier 88/88、receipt-window 13/13、fail-mode 374/374、tool-surface 158/158、turn-src 75/75（22:47 修复后）、action-gate 25/25、panel-actions 11/11、round-first-headless 10/10、version-consistency 13/13；另 test-gate-log 15/15、conflict-reconsolidation 9/9、maintenance-schedule 19/19、feature-flags 18 pass / 2 skip、forget-approval 10/10、forget-overdue 8/8、forget-v2 4 pass / 1 skip、forget-links 10/10、forget-scheduler 9/9、retention 12/12、live-multi-instance 6/6（2026-12-05 22:44–22:47 复跑）。
-- 发布 payload：**355** 个文件（2026-12-05 22:28 pack-manifest 中间快照，348 → 355，+7；快照后仍有遗忘链模块与测试落盘，最终数以 `freeze-231` 候选清单 `counts.files` 为准）。
+- 工具：**34** 个（`src/tools.js` 的 `TOOLS` 27 个 + 路由工具 `router_*` 7 个，后者定义在核心包 `src/router/service/tools.mjs`、供面板 / CLI 调用；面板仍是独立包 `@jjh32456/dsh-longlive-panel@2.1.0`，peer `^2.0.0` 不变；本版不增删工具，27 个工具名已于 2026-12-05 22:41 与 2.3.0 发布树逐个比对一致）。
+- 测试：`node test/run.mjs` → **409 passed / 0 failed / 4 skipped**（exit 0）；`node test/run-rc.mjs` → **2616 passed / 0 failed / 35 skipped**（67 套全 PASS，exit 0）——2026-12-05 23:02:46 最终快照（`FINAL-GATE-231.md`，sha256 039F3910…）；4 / 35 条 skip 为环境 / 选装口径，runner 自报「not a full pass」。回忆门新增与更新单测（2026-12-05 22:35–22:47 实测）：round-first 98/98、register-round-first 37/37（22:51 增例后；原 29/29 为旧值）、classifier 88/88、receipt-window 13/13、fail-mode 374/374、tool-surface 158/158、turn-src 75/75（22:47 修复后）、action-gate 25/25、panel-actions 11/11、round-first-headless 10/10、version-consistency 13/13；另 test-gate-log 15/15（单文件实测，未纳入 run-rc/run.mjs 套件）、conflict-reconsolidation 9/9、maintenance-schedule 19/19、feature-flags 18 pass / 2 skip、forget-approval 10/10、forget-overdue 8/8、forget-v2 4 pass / 1 skip、forget-scheduler 9/9、retention 12/12（单文件实测，未纳入 run-rc/run.mjs 套件）、live-multi-instance 11/11（2026-12-05 22:51 增例后复测；原 6/6 为旧值；其余为 2026-12-05 22:44–22:47 复跑）；`test/recall-v2/forget-links.test.mjs` 当时未被 `run-rc.mjs` 收集，10/10 属单文件实测（2026-12-06 复测仍 10/10），2026-12-06 12:27 起已加入 `run-rc.mjs` M2-D 套件（L386）。
+- 发布 payload：**356** 个文件（2.3.0 基线 348 → 356，+8；源 `freeze-231\payload-231.json` 的 `worktree231.payloadFileCount`，复刻 `scripts/pack.mjs` 选集口径；tgz 条目 **357** = 356 + `build-info.json`）。
 
 **回忆（回合首问门 / 回执 / 分类器）——验收证据（2026-12-05 22:35 快照 + 22:44–22:47 复跑）**
 
 - 回合首问门模块与配套单测已迁入代码树（`src/gate/` 五个新模块 `classifier.mjs` / `fail-mode.mjs` / `register-round-first.mjs` / `round-first.mjs` / `tool-surface.mjs`；同目录 `action-gate.js` 为 2.3.0 已有模块，本版继续修改，不属新增）；遗忘链新增模块 `src/memory/forget-approval.js` / `forget-pending.js` / `forget-privacy.js`，新增单测 `test/test-gate-log.mjs` 与 `test/recall-v2/{forget-approval,forget-overdue,live-multi-instance}.test.mjs`。
-- 上述行为对应的新增与更新单测 11 套于 2026-12-05 22:35–22:47 实测全绿：round-first 98/98、tool-surface 158/158、receipt-window 13/13、classifier 88/88、fail-mode 374/374、turn-src 75/75（22:47 修复后）、action-gate 25/25、panel-actions 11/11、round-first-headless 10/10、register-round-first 29/29、version-consistency 13/13（覆盖零命中写动作 deny / 只读放行、写工具不再整体豁免、回执 schema v2 与 kind 映射、分类器引号与 `find` 写原语识别、拒绝串去旁路、工具三态表补全、fail-closed 降级矩阵、turn / step 与 sessionId 溯源）；另 test-gate-log 15/15（22:46）、conflict-reconsolidation 9/9、maintenance-schedule 19/19、feature-flags 18 pass / 2 skip、forget-approval 10/10、forget-overdue 8/8、forget-v2 4 pass / 1 skip、forget-links 10/10、forget-scheduler 9/9、retention 12/12、live-multi-instance 6/6。
+- 上述行为对应的新增与更新单测 11 套于 2026-12-05 22:35–22:47 实测全绿：round-first 98/98、tool-surface 158/158、receipt-window 13/13、classifier 88/88、fail-mode 374/374、turn-src 75/75（22:47 修复后）、action-gate 25/25、panel-actions 11/11、round-first-headless 10/10、register-round-first 37/37（22:51 增例后；原 29/29 为旧值）、version-consistency 13/13（覆盖零命中写动作 deny / 只读放行、写工具不再整体豁免、回执 schema v2 与 kind 映射、分类器引号与 `find` 写原语识别、拒绝串去旁路、工具三态表补全、fail-closed 降级矩阵、turn / step 与 sessionId 溯源）；另 test-gate-log 15/15（22:46，单文件实测，未纳入 run-rc/run.mjs 套件）、conflict-reconsolidation 9/9、maintenance-schedule 19/19、feature-flags 18 pass / 2 skip、forget-approval 10/10、forget-overdue 8/8、forget-v2 4 pass / 1 skip、forget-links 10/10（单文件实测；2026-12-06 12:27 起已收录 run-rc M2-D）、forget-scheduler 9/9、retention 12/12（单文件实测，未纳入 run-rc/run.mjs 套件）、live-multi-instance 11/11（22:51 增例后）。
 - 真机 gate-log 证据（turn / step / sessionId 可定位到回合）待 W8 / 真机验收后回填。
 - 红队 R4（内部审计，只读）：**审计计划已立**（复验用例 49 条；P0 清单 11 项 / P1 13 项 / P2 观测 6 项）；**探针 218 例 217 通过 / 1 失败**（唯一 rf12 属 P2 策略口径争议，P0 = 0、P1 = 0；2026-12-05 22:49:16 快照 7/7 模块 sha 一致，冻结树重跑前不签）；**gate-log 独立审计 36 PASS / 1 FAIL / 3 OBS**（FAIL = E07 head 丢失后 rows 不自愈，已修，test-gate-log 15/15）。零新增 P0/P1 前不签。
 
@@ -26,7 +273,7 @@
 
 - 已实现并实测：procedure 卡 `supersededBy` 与合并走 `writeCard`（conflict-reconsolidation 9/9）、autoProcedure 候选模板去原句（autoprocedure/a-mode 11/11）。
 - 已实现：forget-pending 报告 `tags` 段脱敏（`src/memory/forget-scheduler.mjs#redactForgetReportText`，B2 报告与每日衰减报告共用同一策略；`scanReportPrivacy` 保留）；残留修复后 `tombstones.md` 的 `affects: tags:` 也在渲染边界脱敏（`src/memory/forget-privacy.js`，`forget.js#tombstoneLine` 与 `forget-v2.js#richTombstoneLine` 共用）。
-- 已实现：遗忘真执行前宿主用户审批（`src/memory/forget-approval.js`；无审批通道即 `E_FORGET_APPROVAL_UNAVAILABLE`，「模型 confirm」与「用户审批」分开记账）、逾期 **N=7 天** 与升级审计行（`src/memory/forget-pending.js` + `.longlive/audit/records.jsonl` + B2 报告逾期段）、retention 默认关理由文档化（`src/retention/config.js` 头注释 + `docs/OPERATIONS.md`）、多实例检测与 round-first 降 `shadow` 披露（`src/live.js#detectMultiInstance`）。新增单测 `test/recall-v2/forget-approval.test.mjs` 10/10、`forget-overdue.test.mjs` 8/8、`live-multi-instance.test.mjs` 6/6（`node --test`，2026-12-05）；既有遗忘执行断言（M4/M11/M23/M30/M42、retention A6、forget-v2×3）已迁到宿主审批 mock。22:44–22:45 复跑：forget-v2 4 pass / 1 skip、forget-links 10/10、forget-scheduler 9/9、retention 12/12。
+- 已实现：遗忘真执行前宿主用户审批（`src/memory/forget-approval.js`；无审批通道即 `E_FORGET_APPROVAL_UNAVAILABLE`，「模型 confirm」与「用户审批」分开记账）、逾期 **N=7 天** 与升级审计行（`src/memory/forget-pending.js` + `.longlive/audit/records.jsonl` + B2 报告逾期段）、retention 默认关理由文档化（`src/retention/config.js` 头注释 + `docs/OPERATIONS.md`）、多实例检测与 round-first 降 `shadow` 披露（`src/live.js#detectMultiInstance`）。新增单测 `test/recall-v2/forget-approval.test.mjs` 10/10、`forget-overdue.test.mjs` 8/8、`live-multi-instance.test.mjs` 11/11（`node --test`，2026-12-05 22:51 增例后复测；原 6/6 为旧值）；既有遗忘执行断言（M4/M11/M23/M30/M42、retention A6、forget-v2×3）已迁到宿主审批 mock。22:44–22:45 套件复跑：forget-v2 4 pass / 1 skip、forget-scheduler 9/9、retention 12/12；`forget-links.test.mjs` 2026-12-06 单文件实测 10/10，同日 12:27 起已收录 `run-rc.mjs` M2-D 套件。
 
 **已知限制（2.3.1 如实披露）——待主脑确认**
 
@@ -39,7 +286,7 @@
 - 版本一致性单测 `test/version-consistency.test.mjs`：**13/13 通过**（2026-12-05 22:35 实测，node v24.22.3）。
 - 校验门：`scripts/verify-231.mjs` 覆盖 **21 个 CHECK_FILES + 10 个根测试 + 3 个子目录套件**（recall-v2，由 `run-rc` 覆盖）；22:46 预跑回执（旧 18 文件清单）855/860，turn-src 5 例已于 22:47 修至 75/75，21 文件清单全量回执待冻结后重跑。
 - 隐私门：发布面 **0 命中 / 0 阻断**（2026-12-05 22:54 复扫 374 个发布文件；22:38 首扫唯一阻断 `src/gate/tool-surface.mjs` 已于 22:40 修复）。
-- 发布件 sha256：`jjh32456-longlive-2.3.1.tgz` = 待冻结后回填（tgz 冻结后取 sha256 / bytes，见 `freeze-231\candidate-manifest-2.3.1.json` 的 `package` 段）。
+- 发布件：`jjh32456-longlive-2.3.1.tgz` = **1,960,714 B / sha256 `7d90e9871181ec630aeacad4a2305c39061fef39a310bad864078c606e4212ab`**（冻结值，本地 `Get-FileHash` 重算一致；payload 356、tgz 条目 357；`freeze-231\frozen-manifest-231.json` snapshotKind=frozen、357 文件、treeSha256 6bcd0dfb…）；npm 状态：已提交 2026-12-05T15:07:53Z，registry processing 中（首查 404），未确认发布。
 
 ## 2.3.0 — 2026-12-05
 

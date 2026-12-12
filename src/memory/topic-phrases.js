@@ -8,7 +8,7 @@
 // 作为 EventRecord.topicPhrases（可选字段；老记录无此字段，读取时按 [] 处理）。
 // 纯函数、无 IO、无词典文件；输出顺序稳定（同输入同输出）。
 
-import { normalizeForExtraction, quotedPhrasesOf, cjkContentChunks, entityPhrasesOf } from './fts-query.js';
+import { normalizeForExtraction, quotedPhrasesOf, cjkContentChunks, entityPhrasesOf, CJK_RUN_RE } from './fts-query.js';
 
 export const TOPIC_PHRASES_MAX = 12;
 const MAX_PHRASE_CHARS = 40;
@@ -61,7 +61,7 @@ export function extractTopicPhrases(text, options = {}) {
   // 3) 内容块（长 run 用虚词切开；2–12 字保留；更长块取 bigram 窗口意义不大，
   //    这里只保留 2–12 字块，避免 topicPhrases 变成噪声）。
   for (const text_ of texts) {
-    for (const run of normalizeForExtraction(text_).match(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/g) ?? []) {
+    for (const run of normalizeForExtraction(text_).match(CJK_RUN_RE) ?? []) {
       for (const chunk of cjkContentChunks(run)) {
         const chars = Array.from(chunk).length;
         if (chars >= 2 && chars <= 12) push(chunk);

@@ -474,8 +474,14 @@ export function parseState(markdown) {
  * @returns {string}
  */
 export function resolveMemoryRoot(config = {}, env = process.env) {
-  const explicit = config?.memoryRoot;
-  if (typeof explicit === 'string' && explicit.trim() !== '') return path.resolve(explicit.trim());
+  // 两种形态都接受（只放宽，不收紧）：
+  //   1) 旧调用 resolveMemoryRoot({ memoryRoot })；
+  //   2) 直接传记忆根字符串 resolveMemoryRoot(memoryRoot)。
+  // features.js 现役路径此前传的是 resolveMemoryRoot({})，配置里的记忆根被静默忽略，
+  // warn 日志只能报默认目录——放宽后两边报的是同一个真实路径。
+  const memo = typeof config === 'string' ? config : config?.memoryRoot;
+  const explicit = typeof memo === 'string' ? memo.trim() : '';
+  if (explicit !== '') return path.resolve(explicit);
   const fromEnv = env?.DSH_IDENTITY_MEMORY_ROOT || env?.DSH_LONGLIVE_MEMORY_ROOT || env?.DSH_MEM;
   if (typeof fromEnv === 'string' && fromEnv.trim() !== '') return path.resolve(fromEnv.trim());
   return path.resolve(DEFAULT_MEMORY_ROOT);
@@ -585,6 +591,17 @@ export function buildOpenCard(input = {}) {
   if (!parsed.found.waiting) warnings.push(`SECTION_MISSING:${STATE_SECTIONS.waiting}`);
   if (!parsed.found.recent) warnings.push(`SECTION_MISSING:${STATE_SECTIONS.recent}`);
 
+  // 2026-12-06：「你是谁」随开机卡注入（每会话一次），来源 IDENTITY.md；缺失则不占节预算。
+  const personaText = typeof input.personaText === 'string' ? normalizeText(input.personaText) : '';
+  // 人格缺失不许静默缩水：IDENTITY.md 读不到/为空时，这一节写成显式标记行，
+  // 并记 IDENTITY_MISSING / IDENTITY_EMPTY 警告（调用方据此写 warn 日志）。
+  const personaMissing = String(input.personaStatus ?? '') === 'missing';
+  const personaNote = personaMissing
+    ? `人格卡：未找到（${input.identityPath ?? '(IDENITY 路径未提供)'}）`
+    : '人格卡：为空（IDENTITY.md 里没有内容）';
+  const personaBudget = personaText.trim() === '' ? 0 : Math.min(400, charLength(personaText));
+  const personaShown = personaBudget > 0 ? truncateChars(personaText, personaBudget) : null;
+
   const handoverText = typeof input.handover?.text === 'string'
     ? normalizeText(input.handover.text)
     : '';
@@ -598,6 +615,7 @@ export function buildOpenCard(input = {}) {
   const ageText = stateCardAgeText(stateAgeMs);
   const header = `【开机卡】${formatCardTime(safeNow)}${ageText === '' ? '' : ` · ${ageText}`}`;
   const headings = {
+    persona: '▍你是谁',
     where: '▍我在哪',
     waiting: '▍在等什么',
     recent: '▍最近三件',
@@ -605,7 +623,7 @@ export function buildOpenCard(input = {}) {
   };
   const overhead = charLength(header)
     + Object.entries(headings)
-      .filter(([key]) => handoffSummaryEnabled || key !== 'handover')
+      .filter(([key]) => (handoffSummaryEnabled || key !== 'handover') && (key !== 'persona' || personaBudget > 0))
       .reduce((sum, [, value]) => sum + charLength(value), 0)
     + 10;
   const usable = Math.max(80, maxChars - overhead);
@@ -694,6 +712,7 @@ export function buildOpenCard(input = {}) {
 
   const lines = [
     header,
+...(personaShown ? [headings.persona, personaShown.text] : [headings.persona, personaNote]),
     headings.where,
     where.text,
     headings.waiting,
@@ -720,7 +739,8 @@ export function buildOpenCard(input = {}) {
     chars: charLength(cut.text),
     truncated: cut.truncated || sectionTruncated,
     warnings,
-    found: { ...parsed.found, handover: handoffSummaryEnabled && handoverText.trim() !== '' },
+    found: { ...parsed.found, persona: personaText.trim() !== '', handover: handoffSummaryEnabled && handoverText.trim() !== '' },
+    personaNote: personaShown ? null : personaNote,
     handoverName,
     stateAgeMinutes,
     layout,
@@ -772,6 +792,58 @@ export function formatCardTime(date) {
  *   statePath:string, handoverPath:string|null, errors:string[],
  * }}
  */
+/**
+ * 判断一张开机卡是「为什么不能注入」。纯函数，无 IO，不抛。
+ *
+ * 只有两条算失败，全部来自 collectOpenCard 的显式状态，没有阈值、没有概率：
+ *   CARD_EMPTY       —— `text` 不是非空字符串（生成器本身出了问题）；
+ *   CARD_NO_SUBSTANCE —— 有正文，但四个内容节（你是谁 / 我在哪 / 在等什么 /
+ *                        最近三件 / 交接卡）一个都没找到，等于一张「未配置」卡。
+ * 其余情况一律视为有效卡（哪怕某节缺失，那也是 buildOpenCard 已经写进 warnings
+ * 的真实内容，照旧注入——不改变原有行为）。
+ *
+ * `options.hollowIsEmpty`（默认 false）：为 true 时「有正文但五节全缺」也算空卡。
+ * 默认关闭是刻意的——正常路径上 buildOpenCard 的空正文已经被 CARD_EMPTY 覆盖，
+ * 打开它只会改变一张「本来会被注入的卡」的决策；现役路径 features.js 用的是同一
+ * 份判定，但仍按自己的口径走（见 FIX.md「行为差异表」）。
+ *
+ * @param {any} card collectOpenCard 的返回值
+ * @param {{hollowIsEmpty?:boolean}} [options]
+ * @returns {{code:string, reason:string, warnings:string[], statePath?:string} | null}
+ *   失败时返回失败描述；有效卡返回 null。
+ */
+export function deriveCardFailure(card, options = {}) {
+  const warnings = Array.isArray(card?.warnings) ? card.warnings.map(String) : [];
+  if (typeof card?.text !== 'string' || card.text.trim() === '') {
+    return {
+      code: 'CARD_EMPTY',
+      reason: '开机卡正文为空（生成器没有产出任何文本）',
+      warnings,
+      statePath: typeof card?.statePath === 'string' ? card.statePath : undefined,
+    };
+  }
+  const found = card?.found && typeof card.found === 'object' ? card.found : null;
+  if (found && options.hollowIsEmpty === true) {
+    const keys = ['persona', 'where', 'waiting', 'recent', 'handover'];
+    const hits = keys.filter((key) => found[key] === true);
+    if (hits.length === 0) {
+      return {
+        code: 'CARD_NO_SUBSTANCE',
+        reason: '开机卡五节内容全部缺失（STATE.md / IDENTITY.md / handover 里没有可用内容）',
+        warnings,
+        statePath: typeof card?.statePath === 'string' ? card.statePath : undefined,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * 插件入口。
+ * @param {any} ctx Cordis context
+ * @param {Record<string, unknown>} [config]
+ */
+
 export function collectOpenCard(options = {}) {
   const memoryRoot = resolveMemoryRoot(options, options.env ?? process.env);
   const statePath = options.statePath
@@ -821,9 +893,25 @@ export function collectOpenCard(options = {}) {
     }
   }
 
+  // 2026-12-06：身份归身份卡。开机卡加「▍你是谁」，来源 memoryRoot/IDENTITY.md。
+  const identityPath = options.identityPath
+    ? path.resolve(options.identityPath)
+    : path.join(memoryRoot, 'IDENTITY.md');
+  const identityRead = readTextFile(identityPath);
+  const personaText = identityRead.ok ? identityRead.text : '';
+  // 2026-12-08：人格头缺失必须可见。读不到与读成空串分开记，原因写进 warnings。
+  const identityStatus = !identityRead.ok
+    ? 'missing'
+    : (personaText.trim() === '' ? 'empty' : 'ok');
+  if (identityStatus === 'missing') errors.push(`IDENTITY_MISSING:${identityRead.error ?? 'E_UNKNOWN'}`);
+  else if (identityStatus === 'empty') errors.push('IDENTITY_EMPTY');
+
   const card = buildOpenCard({
     stateText: stateRead.ok ? stateRead.text : null,
     handover,
+    personaText,
+    personaStatus: identityStatus,
+    identityPath,
     maxChars: options.maxChars,
     now: options.now,
     statePath,

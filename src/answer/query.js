@@ -80,9 +80,12 @@ export function answerAudit(args = {}, config = {}) {
       path: '',
     };
   }
-  const limit = Number.isFinite(Number(args.limit))
-    ? Math.max(1, Math.min(500, Number(args.limit)))
-    : 20;
+  // F-W7A-QY1: Number(null) === 0 clamped a missing limit to 1; only an
+  // actual integer (number or numeric string) overrides the default of 20.
+  const rawLimit = args.limit;
+  const limitText = rawLimit === null || rawLimit === undefined ? '' : String(rawLimit).trim();
+  const parsedLimit = limitText === '' ? Number.NaN : Number(limitText);
+  const limit = Number.isInteger(parsedLimit) ? Math.max(1, Math.min(500, parsedLimit)) : 20;
   const read = readAuditRows(memoryRoot, {
     limit,
     sessionId: typeof args.sessionId === 'string' ? args.sessionId : undefined,

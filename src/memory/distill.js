@@ -15,13 +15,13 @@ import {
   DISTILL_DIR,
   appendChainLog,
   appendVersionLine,
-  chainFileName,
   chainFilePathOf,
   contentHashOf,
   diffVersions,
   readChainIndex,
   readIndexEntry,
   readVersions,
+  resolveChainFileForAppend,
   rollbackVersion,
   setActiveVersion,
 } from './version-chain.js';
@@ -384,8 +384,11 @@ export function distillAppend({
   });
   const index = readChainIndex(memoryRoot);
   const entry = readIndexEntry(memoryRoot, record.id);
-  const fileName = entry?.file ?? chainFileName({ topic, period });
-  const file = chainFilePathOf(memoryRoot, record.id, fileName);
+  // fix-b8-chain（N-1）：旧 index 行若指向 ASCII 坍缩文件名（unknown-*.jsonl），
+  // 这里按 id 拆链迁移到规范文件名；旧文件保持原样、仍可读。
+  const { file, fileName } = resolveChainFileForAppend({
+    root: memoryRoot, id: record.id, entry, topic: record.topic, period: record.period,
+  });
   const versions = readVersions(file);
   const last = versions.at(-1) ?? null;
   if (last && last.contentHash === record.contentHash) {

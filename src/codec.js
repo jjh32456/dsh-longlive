@@ -100,7 +100,7 @@ export function zstdFrameLength(buf, start = 0) {
  * unparseable. Each computed slice is then decompressed as a proof, so a corrupt
  * log still fails loudly instead of yielding frames nobody can read.
  */
-export function splitFrames(buf) {
+export function splitFrames(buf, { keepTexts = false } = {}) {
   const firstMagic = buf.indexOf(MAGIC, 0);
   if (firstMagic < 0) throw new Error('not a zstd session log: frame magic 28 B5 2F FD not found');
   if (firstMagic !== 0) throw new Error(`corrupt session log: ${firstMagic} stray bytes before the first frame`);
@@ -109,13 +109,14 @@ export function splitFrames(buf) {
   let cursor = 0;
   while (cursor < buf.length) {
     const end = zstdFrameLength(buf, cursor);
+    let text;
     try {
-      decompressFrame(buf.subarray(cursor, end));
+      text = decompressFrame(buf.subarray(cursor, end));
     } catch (error) {
       throw new Error(`corrupt session log: zstd frame ${frames.length} at byte ${cursor} ` +
         `(${end - cursor} bytes) does not decompress: ${error.message}`);
     }
-    frames.push({ start: cursor, end, bytes: end - cursor });
+    frames.push(keepTexts ? { start: cursor, end, bytes: end - cursor, text } : { start: cursor, end, bytes: end - cursor });
     cursor = end;
   }
   return frames;
@@ -123,8 +124,11 @@ export function splitFrames(buf) {
 
 /** Read + decompress + parse a session log buffer. */
 export function parseSession(buf) {
-  const frames = splitFrames(buf);
-  const texts = frames.map((f) => decompressFrame(buf.subarray(f.start, f.end)));
+  // splitFrames already decompressed every frame as its integrity proof; keep
+  // that text and decompress each frame exactly once.
+  const split = splitFrames(buf, { keepTexts: true });
+  const texts = split.map((f) => f.text);
+  const frames = split.map(({ start, end, bytes }) => ({ start, end, bytes }));
   const text = texts.join('');
   const lines = text.split('\n').filter((line) => line.length > 0);
   if (lines.length === 0) throw new Error('corrupt session log: empty');
@@ -187,6 +191,9 @@ export function sha256(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
+// F-w4r-11：这些键只在事件/顶层的**坐标层**是易变的（seq/turn/start/end…）。
+// 任意深度一律剥离会让 payload 里恰好叫 start/end/turn 的**业务内容**一起被
+// 丢掉——两份只有 tool arguments 里 start 不同的日志会算出同一个 digest。
 const VOLATILE_KEYS = new Set([
   'seq', 'turn', 'step', 'time', 'surfaceOp',
   'startSeq', 'endSeq', 'start', 'end',
@@ -194,14 +201,23 @@ const VOLATILE_KEYS = new Set([
   'messageSeqs', 'headerSeq', 'sourceEventSeq', 'throughSeq', 'compactionId',
 ]);
 
+// 这些键下面装的是模型/工具的真实载荷，原样保留（不递归、不剥键）。
+const OPAQUE_KEYS = new Set([
+  'content', 'text', 'arguments', 'message', 'messages', 'result', 'output', 'input', 'payload', 'body',
+]);
+
 /** Strip coordinates that legitimately change when seqs/turns are renumbered. */
-function projectValue(value) {
-  if (Array.isArray(value)) return value.map(projectValue);
+function projectValue(value, depth = 0) {
+  if (Array.isArray(value)) return value.map((item) => projectValue(item, depth));
   if (value === null || typeof value !== 'object') return value;
   const out = {};
   for (const key of Object.keys(value)) {
-    if (VOLATILE_KEYS.has(key)) continue;
-    out[key] = projectValue(value[key]);
+    if (depth === 0 && VOLATILE_KEYS.has(key)) continue;
+    if (OPAQUE_KEYS.has(key)) {
+      out[key] = value[key];
+      continue;
+    }
+    out[key] = projectValue(value[key], depth + 1);
   }
   return out;
 }
@@ -217,6 +233,13 @@ function rangeOf(surfaceOp) {
   const end = surfaceOp.endSeq ?? surfaceOp.end;
   if (typeof start !== 'number' || typeof end !== 'number') return null;
   return { start, end };
+}
+
+function surfaceError(code, message, detail) {
+  const error = new Error(`${code}: ${message}`);
+  error.code = code;
+  if (detail) error.detail = detail;
+  return error;
 }
 
 /**
@@ -236,15 +259,33 @@ export function foldSurface(events) {
   const nodes = [];
   for (const event of events) {
     const op = event.surfaceOp;
+    // 没有 surfaceOp = 只进日志、不进 Surface（宿主承诺的 log-only 形态）。这是
+    // 「真·无坐标」与「replace 有坐标但解析不了」的分界：前者跳过是本意，后者
+    // 以前也被同一条 continue 吞掉，Surface 会静默少掉整段替换（F-w4r-12）。
+    if (op === undefined || op === null) continue;
     if (op === 'append') {
       nodes.push({ seq: event.seq, type: event.type, event });
       continue;
     }
+    const isReplace = op === 'replace' || (typeof op === 'object' && op.op === 'replace');
+    if (!isReplace) {
+      throw surfaceError('E_SURFACE_UNKNOWN_OP', `不认识的 surfaceOp（seq=${String(event.seq)}）`, {
+        seq: event.seq, type: event.type, surfaceOp: op,
+      });
+    }
     const range = rangeOf(op);
-    if (!range) continue; // log-only events (no surfaceOp) never enter the Surface
+    if (!range) {
+      throw surfaceError('E_SURFACE_MALFORMED', `replace 缺 start/end 坐标（seq=${String(event.seq)}）`, {
+        seq: event.seq, type: event.type, surfaceOp: op,
+      });
+    }
     const startIndex = nodes.findIndex((node) => node.seq === range.start);
     const endIndex = nodes.findIndex((node) => node.seq === range.end);
-    if (startIndex < 0 || endIndex < startIndex) continue;
+    if (startIndex < 0 || endIndex < startIndex) {
+      throw surfaceError('E_SURFACE_UNRESOLVED', `replace 的坐标在 Surface 上不可解析（seq=${String(event.seq)} start=${range.start} end=${range.end}）`, {
+        seq: event.seq, type: event.type, start: range.start, end: range.end, startIndex, endIndex,
+      });
+    }
     nodes.splice(startIndex, endIndex - startIndex + 1, { seq: event.seq, type: event.type, event });
   }
   return nodes;

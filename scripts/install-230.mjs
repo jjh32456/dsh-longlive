@@ -468,6 +468,32 @@ function latestBackup(context) {
 
 function restoreSnapshot(context) {
   const { dir, meta } = context.snapshot;
+  const reconcile = [];
+  // 装前缺席、现在却存在的包，必须在还原 package.json 之前用 pnpm remove 清掉：
+  // 一旦先把 manifest 还原成「装前无此依赖」，pnpm remove 会因为依赖不在 manifest 里
+  // 报 ERR_PNPM_CANNOT_REMOVE_MISSING_DEPS，导致「回滚到装前无包」永远 failed_rollback。
+  for (const row of meta.installedBefore) {
+    if (row.version !== null && row.version !== undefined) continue;
+    if (installedVersion(context, row.name) === null) {
+      action(context, 'reconcile', true, `${row.name} already absent`);
+      continue;
+    }
+    reconcile.push(reconcileInstalled(context, row));
+  }
+  // D1（230c）：任一 remove 失败时**不得**还原 package.json / pnpm-lock.yaml。
+  // 若此时还原，manifest 会去掉依赖而 node_modules 仍留着包，pnpm 之后 remove 会撞
+  // ERR_PNPM_CANNOT_REMOVE_MISSING_DEPS，uninstall / rollback / install --force 全部不可恢复。
+  // 保留安装后的 manifest（依赖声明仍在）=> manifest 与 node_modules 一致，工具可重试。
+  const removeFailures = reconcile.filter((row) => !row.ok);
+  if (removeFailures.length > 0) {
+    action(
+      context,
+      'restore',
+      false,
+      `skipped restoring ${meta.files.map((row) => row.name).join(', ') || '(no profile files)'} because remove failed for ${removeFailures.map((row) => row.name).join(', ')}`,
+    );
+    return reconcile;
+  }
   for (const name of SNAPSHOT_FILES) {
     const had = meta.files.some((row) => row.name === name);
     const target = path.join(context.profile, name);
@@ -478,13 +504,30 @@ function restoreSnapshot(context) {
     fs.copyFileSync(path.join(dir, name), target);
   }
   action(context, 'restore', true, `restored ${meta.files.map((row) => row.name).join(', ') || '(no profile files)'}`);
-  const reconcile = [];
+  // 装前已装旧版的包：manifest 已还原成旧 spec，此时按旧 spec 重装才能与快照一致。
   for (const row of meta.installedBefore) {
-    // 只回滚本次实际动过的包：装前缺席且现在也缺席的，不算一步。
-    if (row.version === null && installedVersion(context, row.name) === null) continue;
+    if (row.version === null || row.version === undefined) continue;
     reconcile.push(reconcileInstalled(context, row));
   }
   return reconcile;
+}
+
+// 回滚前判断「是否真的需要 pnpm」，条件必须与 reconcileInstalled 的动作一一对应：
+// - 装前缺席（version=null）但现在装着：需要 pnpm remove；
+// - 装前装着、版本不同、且记录了 spec：需要 pnpm add spec；
+// - 版本相同 / 装前缺席且现在也缺席 / 没有 spec：不需 pnpm。
+// 旧实现只看 version 非空，漏掉「装前缺席→现在存在」这一条，回滚到空 profile 时
+// 在 reconcile 里才撞到 pnpmInvocation 的 E_PNPM（failed_rollback）。
+function rollbackNeedsPnpm(context, meta) {
+  for (const row of meta.installedBefore) {
+    const current = installedVersion(context, row.name);
+    if (row.version === null || row.version === undefined) {
+      if (current !== null) return true;
+      continue;
+    }
+    if (current !== row.version && row.spec) return true;
+  }
+  return false;
 }
 
 function reconcileInstalled(context, before) {
@@ -498,8 +541,15 @@ function reconcileInstalled(context, before) {
     try {
       pnpmRun(context, ['remove', before.name], 'reconcile', removeFlags(context));
     } catch (error) {
-      action(context, 'reconcile', false, `${before.name}: remove failed (${error.message})`);
-      return { name: before.name, ok: false, version: installedVersion(context, before.name) };
+      // D3（230c）：失败必须把错误码带出 restoreSnapshot，供 rollback 回执的 error 字段使用；
+      // 只记 action 会让 report.error 恒为 null，自动化只能靠解析文本。
+      action(context, 'reconcile', false, `${before.name}: remove failed [${error.code ?? 'E_FAIL'}] ${error.message}`);
+      return {
+        name: before.name,
+        ok: false,
+        version: installedVersion(context, before.name),
+        error: { code: error.code ?? 'E_FAIL', message: error.message ?? String(error) },
+      };
     }
     const removedVersion = installedVersion(context, before.name);
     const removedOk = removedVersion === null;
@@ -578,7 +628,12 @@ export function runInstall(options) {
     report.versions.before = installedVersion(context, primary.name);
     action(context, 'preflight', true, `profile ready; ${targets.length} package(s) to install`);
 
-    const allCurrent = targets.every((target) => installedVersion(context, target.name) === target.version);
+    // unchanged 只在「已装版本一致 + manifest 仍声明该依赖」时成立。
+    // 历史失败回滚会留下「manifest 无依赖、node_modules 有包」的错位状态，此时必须
+    // 走下面的安装流程修复，不能报 unchanged（D1 / 230c）。
+    const allCurrent = targets.every(
+      (target) => installedVersion(context, target.name) === target.version && depSpec(profilePkg, target.name) !== null,
+    );
     if (allCurrent && !options.force) {
       report.ok = true;
       report.status = 'unchanged';
@@ -603,7 +658,13 @@ export function runInstall(options) {
 
     for (const target of targets) {
       const currentPkg = readProfilePackage(context);
-      if (depSpec(currentPkg, target.name) || installedVersion(context, target.name) !== null) {
+      const declared = depSpec(currentPkg, target.name) !== null;
+      const present = installedVersion(context, target.name) !== null;
+      if (present && !declared) {
+        // D1（230c）恢复路径：manifest 没声明但 node_modules 有包（历史失败回滚留下的错位状态）。
+        // 此时 pnpm remove 会撞 ERR_PNPM_CANNOT_REMOVE_MISSING_DEPS；直接 add 会重写声明并覆盖安装。
+        action(context, 'remove', true, `${target.name} installed but not declared; skipping pnpm remove, add re-declares it`);
+      } else if (declared || present) {
         pnpmRun(context, ['remove', target.name], 'remove', removeFlags(context));
       }
       pnpmRun(context, ['add', target.tgzPath], 'add');
@@ -739,12 +800,18 @@ export function runRollback(options) {
       action(context, 'plan', true, 'would restore snapshot files and reconcile installed packages');
       return finish(context, report, 0);
     }
-    if (meta.installedBefore.some((row) => row.version !== null && row.version !== undefined)) requirePnpm(context);
+    if (rollbackNeedsPnpm(context, meta)) requirePnpm(context);
     const reconcile = restoreSnapshot(context);
     const ok = reconcile.every((row) => row.ok);
     report.ok = ok;
     report.status = ok ? 'rolled_back' : 'failed_rollback';
-    report.rolledBack = true;
+    // D2（230c）：只有全部 reconcile 成功才算回滚成功；失败时不得再写 rolledBack:true。
+    report.rolledBack = ok;
+    // D3（230c）：把 reconcile 捕获的错误码带进回执（如 E_PNPM_RUN），不再让 report.error 恒为 null。
+    if (!ok) {
+      const failed = reconcile.find((row) => row.error);
+      if (failed) report.error = { code: failed.error.code, message: masked(context, failed.error.message) };
+    }
     report.versions.after = primary ? installedVersion(context, primary.name) : null;
     return finish(context, report, ok ? 0 : 1);
   } catch (error) {

@@ -43,6 +43,14 @@ export const MAX_LIMIT = 1000;
 // poisoned cursor cannot hide real traffic for long.
 export const DEFAULT_MAX_CLOCK_SKEW_MS = 300_000;
 
+// acked/ and dead/ are retired, not pending: maxPending does not cover them, and
+// before this bound they were kept forever. A tombstone only has to outlive the
+// sender's retry window, and no message can be retried after MAX_TTL_MS, so the
+// age bound is MAX_TTL_MS; the count bound (same value as the default pending
+// cap) bounds a chatty mailbox inside that window.
+const RETIRED_RETENTION_MS = MAX_TTL_MS;
+const RETIRED_MAX_FILES = DEFAULT_MAX_PENDING;
+
 // The commit lock serializes writer.lock readers/writers across processes. It
 // only ever exists for the duration of one synchronous critical section; a
 // crashed process leaves it behind and the next caller steals it after
@@ -661,6 +669,59 @@ export function createBus(options = {}) {
     return count;
   }
 
+  // GC one retired subdirectory (acked/ or dead/). Age comes from the file
+  // mtime: rename preserves it, so it marks when the envelope was first written
+  // (the retry window starts there), and it also works for corrupt dead/ files
+  // that cannot be parsed. Deleting is always best effort; a concurrent ack or
+  // poll may have removed the same file already.
+  function pruneRetiredDir(dir, sub) {
+    const target = path.join(dir, sub);
+    let names;
+    try {
+      const stat = fs.lstatSync(target);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) return 0;
+      names = fs.readdirSync(target);
+    } catch {
+      return 0;
+    }
+    const at = nowMs();
+    const files = [];
+    for (const name of names) {
+      if (!name.endsWith('.json') || name.startsWith('.')) continue;
+      const file = path.join(target, name);
+      try {
+        const stat = fs.lstatSync(file);
+        if (!stat.isFile() || stat.isSymbolicLink()) continue;
+        files.push({ file, mtimeMs: stat.mtimeMs });
+      } catch {
+        // Gone or unreadable: nothing to prune.
+      }
+    }
+    let removed = 0;
+    const kept = [];
+    for (const item of files) {
+      if (at - item.mtimeMs > RETIRED_RETENTION_MS) {
+        try { fs.unlinkSync(item.file); removed += 1; } catch { /* best effort */ }
+      } else {
+        kept.push(item);
+      }
+    }
+    if (kept.length > RETIRED_MAX_FILES) {
+      kept.sort((left, right) => left.mtimeMs - right.mtimeMs || left.file.localeCompare(right.file));
+      for (const item of kept.slice(0, kept.length - RETIRED_MAX_FILES)) {
+        try { fs.unlinkSync(item.file); removed += 1; } catch { /* best effort */ }
+      }
+    }
+    return removed;
+  }
+
+  function pruneRetired(dir) {
+    return {
+      acked: pruneRetiredDir(dir, 'acked'),
+      dead: pruneRetiredDir(dir, 'dead'),
+    };
+  }
+
   function quarantine(dir, file, reason) {
     try {
       const dead = ensureDirInside(root, path.join(dir, 'dead'));
@@ -725,9 +786,11 @@ export function createBus(options = {}) {
     }
     const results = [];
     const skipped = [];
+    const errors = [];
 
     for (const target of targets) {
       const recipient = target.sessionId;
+      try {
       const id = dedupKey ? dedupMessageId(from, recipient, dedupKey) : newMessageId(ts);
       const dir = ensureInbox(recipient);
       const file = path.join(dir, `${id}.json`);
@@ -811,10 +874,22 @@ export function createBus(options = {}) {
       } else {
         results.push({ to: recipient, id, deduped: false, peerState: peer.state, path: file });
       }
+      } catch (error) {
+        // One target's write failure must not abort a multicast: earlier
+        // recipients already have their copy. Direct sends still throw.
+        if (direct) throw error;
+        errors.push({
+          to: recipient,
+          code: error?.code ?? 'E_WRITE',
+          message: String(error?.message ?? error).slice(0, 300),
+        });
+      }
     }
 
     if (results.length === 0) {
-      throw busError('E_NO_LIVE_RECIPIENTS', 'no live recipient accepted the message');
+      const error = busError('E_NO_LIVE_RECIPIENTS', 'no live recipient accepted the message');
+      if (errors.length > 0) error.errors = errors;
+      throw error;
     }
     return {
       ok: true,
@@ -822,7 +897,8 @@ export function createBus(options = {}) {
       from,
       results,
       skipped,
-      ...(skipped.length > 0 ? { partial: true } : {}),
+      ...(errors.length > 0 ? { errors } : {}),
+      ...(skipped.length > 0 || errors.length > 0 ? { partial: true } : {}),
     };
   }
 
@@ -931,6 +1007,10 @@ export function createBus(options = {}) {
       }
     }
 
+    // Retired directories are bounded here: poll is the periodic reader, so a
+    // mailbox that is polled at all cannot accumulate acked/dead files forever.
+    pruneRetired(dir);
+
     found.sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));
     const messages = found.slice(0, limit);
     // A message may legitimately be up to maxClockSkewMs (5 min) ahead of this
@@ -964,6 +1044,9 @@ export function createBus(options = {}) {
     }
     const dir = inboxPath(sessionId);
     if (!fs.existsSync(dir)) return { ok: false, code: 'E_NOT_FOUND', id };
+    // acks are the only acked/ writer; keep the tombstones bounded here too so
+    // a session that acks without polling again cannot grow the directory.
+    pruneRetiredDir(dir, 'acked');
     const ackedDir = ensureDirInside(root, path.join(dir, 'acked'));
     const source = path.join(dir, `${id}.json`);
     const target = path.join(ackedDir, `${id}.json`);
@@ -1338,6 +1421,24 @@ export function createBus(options = {}) {
     const target = path.isAbsolute(args.file)
       ? path.resolve(args.file)
       : path.resolve(root, args.file);
+    // Bus protocol files are not user payloads. Without this guard a caller that
+    // holds a lease could overwrite writer.lock with a far-future expiry (which
+    // defeats every stale-lease takeover check), replace aliases.json/roles.json,
+    // or drop a forged envelope into another session's inbox. Refuse those
+    // targets lexically before any filesystem work; the real-path jail below
+    // still applies to everything else.
+    const relTarget = path.relative(root, target);
+    const segments = relTarget === '' ? [] : relTarget.split(path.sep);
+    const firstSegment = (segments[0] ?? '').toLowerCase();
+    const reservedTarget = firstSegment === 'inbox'
+      || firstSegment === 'writer.lock'
+      || firstSegment === 'writer.seq'
+      || firstSegment === 'aliases.json'
+      || firstSegment === 'roles.json'
+      || firstSegment.endsWith('.commit.lock');
+    if (reservedTarget) {
+      throw busError('E_BAD_PATH', `fencedWrite target is reserved for bus internals: ${segments.join('/')}`);
+    }
     // The root is lexically "inside" itself, so the jail below would accept it
     // while `dirname(target)` is the root's *parent*: the commit temp file would
     // be created outside the jail and only the rename would fail (P17). The root

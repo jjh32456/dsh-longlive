@@ -82,7 +82,8 @@ export function loadIndexCache(root) {
   }
   try {
     const parsed = JSON.parse(raw);
-    if (parsed?.schema !== INDEX_CACHE_SCHEMA || parsed.entries === null || typeof parsed.entries !== 'object') {
+    // F-W6-72: typeof [] === 'object' let an array pass; entries must be a map.
+    if (parsed?.schema !== INDEX_CACHE_SCHEMA || parsed.entries === null || typeof parsed.entries !== 'object' || Array.isArray(parsed.entries)) {
       return { ...emptyCache(file), ok: false, missing: false, corrupt: true };
     }
     return {

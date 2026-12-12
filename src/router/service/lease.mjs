@@ -71,6 +71,12 @@ export class WriterLease {
       runId: holder.runId ?? `run-${process.pid}-${Date.now().toString(36)}`,
       pid: Number.isInteger(holder.pid) ? holder.pid : process.pid,
       host: holder.host ?? 'local',
+      // F-router-19: runId+pid is not an identity — a restarted writer can reuse
+      // both, and a hardcoded host string cannot tell two machines apart. The
+      // instance nonce travels in the written lease so another instance holding
+      // the same runId/pid/host is rejected by #isOwn instead of renewing or
+      // releasing someone else's lease.
+      nonce: typeof holder.nonce === 'string' && holder.nonce ? holder.nonce : nonce(),
     };
     this.now = typeof now === 'function' ? now : () => new Date();
     this.audit = audit;
@@ -126,17 +132,43 @@ export class WriterLease {
   }
 
   #isOwn(lease) {
-    return Boolean(lease)
-      && lease?.holder?.runId === this.holder.runId
-      && lease?.holder?.pid === this.holder.pid;
+    const holder = lease?.holder;
+    if (!holder) return false;
+    if (holder.host !== this.holder.host) return false;
+    if (holder.runId !== this.holder.runId) return false;
+    if (holder.pid !== this.holder.pid) return false;
+    // F-router-19 (round 2, D1): host/runId/pid are all copyable and a pid can
+    // be reused, so they cannot prove which instance holds the lease. The
+    // per-acquire nonce is the only verifiable identity: a lease written
+    // before nonces existed has none, so it is never "own" — it is left to
+    // expire and be reclaimed as evidence instead of letting a peer instance
+    // renew or release it.
+    return typeof holder.nonce === 'string' && holder.nonce !== '' && holder.nonce === this.holder.nonce;
+  }
+
+  /**
+   * Refuse a lease that is not provably ours. A nonce-less legacy lease is
+   * additionally audited (lease.legacy_nonce_missing) so the rejection is
+   * observable, but it is still a refusal: compatibility must not restore the
+   * identity bypass.
+   */
+  #refuseForeign(current, extra = {}) {
+    const holder = current?.holder ?? null;
+    if (holder && (holder.nonce == null || holder.nonce === '')) {
+      this.#auditSafe('lease.legacy_nonce_missing', {
+        ...extra,
+        ticket: current?.ticket ?? null,
+        runId: holder.runId ?? null,
+        pid: holder.pid ?? null,
+        host: holder.host ?? null,
+      });
+    }
+    return { ok: false, code: 'E_LEASE_NOT_OWNER', ...extra };
   }
 
   #readbackOwn(ticket) {
     const back = this.read();
-    return Boolean(back)
-      && back?.holder?.runId === this.holder.runId
-      && back?.holder?.pid === this.holder.pid
-      && back?.ticket === ticket;
+    return this.#isOwn(back) && back?.ticket === ticket;
   }
 
   #writeLease(value) {
@@ -416,7 +448,7 @@ export class WriterLease {
     const at = this.#nowMs();
     const current = this.read();
     if (!current) return { ok: false, code: 'E_LEASE_MISSING' };
-    if (!this.#isOwn(current)) return { ok: false, code: 'E_LEASE_NOT_OWNER' };
+    if (!this.#isOwn(current)) return this.#refuseForeign(current, { action: 'renew' });
     if (this.isExpired(current, at)) return { ok: false, code: 'E_LEASE_EXPIRED' };
     const renewals = Number.isInteger(current.renewals) ? current.renewals : 0;
     if (renewals >= this.renewalsMax) return { ok: false, code: 'E_LEASE_MAX_HOLD' };
@@ -451,7 +483,7 @@ export class WriterLease {
   check({ phase = null } = {}) {
     const current = this.read();
     if (!current) return { ok: false, code: 'E_LEASE_MISSING', phase };
-    if (!this.#isOwn(current)) return { ok: false, code: 'E_LEASE_NOT_OWNER', phase };
+    if (!this.#isOwn(current)) return this.#refuseForeign(current, { phase, action: 'check' });
     if (this.isExpired(current)) return { ok: false, code: 'E_LEASE_EXPIRED', phase };
     return { ok: true, lease: current, phase };
   }
@@ -460,7 +492,7 @@ export class WriterLease {
   release() {
     const current = this.read();
     if (!current) return { ok: true, released: false };
-    if (!this.#isOwn(current)) return { ok: false, code: 'E_LEASE_NOT_OWNER' };
+    if (!this.#isOwn(current)) return this.#refuseForeign(current, { action: 'release' });
     fs.unlinkSync(this.file);
     let gone = false;
     try { fs.accessSync(this.file); } catch { gone = true; }

@@ -121,79 +121,88 @@ export function verifyLedgerChain(records) {
  * @returns {{used:number, reserved:number, active:Map<string,{tokens:number,owner:string|null,taskId:string|null,pid:number|null,startedAt:string|null,leaseExpiresAt:number|null}>, settled:Set<string>, badLines:number, records:number, seq:number, lastHash:string|null}}
  */
 export function foldRecords(records) {
-  let used = 0;
-  let badLines = 0;
-  let seq = 0;
-  let lastHash = null;
-  const active = new Map();
-  const settled = new Set();
+  const state = {
+    used: 0,
+    reserved: 0,
+    active: new Map(),
+    settled: new Set(),
+    badLines: 0,
+    records: 0,
+    seq: 0,
+    lastHash: null,
+  };
+  for (const rec of records) applyLedgerRecord(state, rec);
+  return state;
+}
 
-  for (const rec of records) {
-    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) {
-      badLines += 1;
-      continue;
-    }
-    if (Number.isInteger(rec.seq)) seq = Math.max(seq, rec.seq);
-    if (typeof rec.hash === 'string' && rec.hash.length > 0) lastHash = rec.hash;
-    switch (rec.op) {
-      case 'adopt': {
-        if (!isFiniteNonNegative(rec.used)) {
-          badLines += 1;
-          break;
-        }
-        // adopt 只在账本为空时写入；用 max 防止手写账本把已用额度改小。
-        used = Math.max(used, rec.used);
-        break;
-      }
-      case 'reserve': {
-        const tokens = Number(rec.tokens);
-        if (typeof rec.id !== 'string' || !isFiniteNonNegative(tokens)) {
-          badLines += 1;
-          break;
-        }
-        const leaseRaw = rec.lease_expires_at;
-        const lease = typeof leaseRaw === 'string'
-          ? Date.parse(leaseRaw)
-          : (Number.isFinite(leaseRaw) ? leaseRaw : NaN);
-        active.set(rec.id, {
-          tokens,
-          owner: typeof rec.owner === 'string' ? rec.owner : null,
-          taskId: typeof rec.task_id === 'string' ? rec.task_id : null,
-          pid: Number.isInteger(rec.pid) ? rec.pid : null,
-          startedAt: typeof rec.started_at === 'string' ? rec.started_at : null,
-          leaseExpiresAt: Number.isFinite(lease) ? lease : null,
-        });
-        break;
-      }
-      case 'settle': {
-        const tokens = Number(rec.tokens);
-        if (typeof rec.id !== 'string' || !isFiniteNonNegative(tokens)) {
-          badLines += 1;
-          break;
-        }
-        if (settled.has(rec.id)) break;
-        settled.add(rec.id);
-        used += tokens;
-        active.delete(rec.id);
-        break;
-      }
-      case 'release': {
-        if (typeof rec.id !== 'string') {
-          badLines += 1;
-          break;
-        }
-        active.delete(rec.id);
-        break;
-      }
-      default:
-        badLines += 1;
-        break;
-    }
+/** Fold one ledger record into `state` (also used to keep the incremental cache fresh). */
+function applyLedgerRecord(state, rec) {
+  state.records += 1;
+  if (!rec || typeof rec !== 'object' || Array.isArray(rec)) {
+    state.badLines += 1;
+    return;
   }
-
-  let reserved = 0;
-  for (const entry of active.values()) reserved += entry.tokens;
-  return { used, reserved, active, settled, badLines, records: records.length, seq, lastHash };
+  if (Number.isInteger(rec.seq)) state.seq = Math.max(state.seq, rec.seq);
+  if (typeof rec.hash === 'string' && rec.hash.length > 0) state.lastHash = rec.hash;
+  switch (rec.op) {
+    case 'adopt': {
+      if (!isFiniteNonNegative(rec.used)) {
+        state.badLines += 1;
+        break;
+      }
+      // adopt 只在账本为空时写入；用 max 防止手写账本把已用额度改小。
+      state.used = Math.max(state.used, rec.used);
+      break;
+    }
+    case 'reserve': {
+      const tokens = Number(rec.tokens);
+      if (typeof rec.id !== 'string' || !isFiniteNonNegative(tokens)) {
+        state.badLines += 1;
+        break;
+      }
+      const leaseRaw = rec.lease_expires_at;
+      const lease = typeof leaseRaw === 'string'
+        ? Date.parse(leaseRaw)
+        : (Number.isFinite(leaseRaw) ? leaseRaw : NaN);
+      state.active.set(rec.id, {
+        tokens,
+        owner: typeof rec.owner === 'string' ? rec.owner : null,
+        taskId: typeof rec.task_id === 'string' ? rec.task_id : null,
+        pid: Number.isInteger(rec.pid) ? rec.pid : null,
+        startedAt: typeof rec.started_at === 'string' ? rec.started_at : null,
+        leaseExpiresAt: Number.isFinite(lease) ? lease : null,
+      });
+      state.reserved += tokens;
+      break;
+    }
+    case 'settle': {
+      const tokens = Number(rec.tokens);
+      if (typeof rec.id !== 'string' || !isFiniteNonNegative(tokens)) {
+        state.badLines += 1;
+        break;
+      }
+      if (state.settled.has(rec.id)) break;
+      state.settled.add(rec.id);
+      const held = state.active.get(rec.id);
+      if (held) state.reserved -= held.tokens;
+      state.active.delete(rec.id);
+      state.used += tokens;
+      break;
+    }
+    case 'release': {
+      if (typeof rec.id !== 'string') {
+        state.badLines += 1;
+        break;
+      }
+      const held = state.active.get(rec.id);
+      if (held) state.reserved -= held.tokens;
+      state.active.delete(rec.id);
+      break;
+    }
+    default:
+      state.badLines += 1;
+      break;
+  }
 }
 
 /**
@@ -270,16 +279,34 @@ export class BudgetLedger {
     this.pid = pid;
     this.now = now;
     this.reservationLeaseMs = reservationLeaseMs;
+    // F-router-15: cache the (seq, lastHash) head so the anchor checkpoint does
+    // not need a full ledger read after every settle. Updated on every append and
+    // snapshot; a stale (lower) seq is safe for verifyAnchor's prefix check.
+    // F-router-15: cache the folded ledger (keyed by file size) so reserve/settle
+    // do not re-read the whole append-only file on every operation.
+    this.stateCache = null;
+    this.positionCache = null;
   }
 
   get lockPath() {
     return `${this.file}.lock`;
   }
 
+  /** Current chain head for cheap anchor checkpoints (full read only on first use). */
+  position() {
+    if (this.positionCache === null) {
+      const state = this.snapshot();
+      this.positionCache = { seq: state.seq, lastHash: state.lastHash };
+    }
+    return { ...this.positionCache };
+  }
+
   /** 只读快照（读的时候不抢锁：单行 append 要么完整要么被算成坏行）。 */
   snapshot() {
     const read = readLedger(this.file);
     const state = foldRecords(read.records);
+    this.positionCache = { seq: state.seq, lastHash: state.lastHash };
+    this.stateCache = { size: read.bytes, state };
     state.badLines += read.badLines;
     return {
       ...state,
@@ -506,6 +533,19 @@ export class BudgetLedger {
   }
 
   #stateInsideLock() {
+    let size = 0;
+    try { size = fs.statSync(this.file).size; } catch { size = 0; }
+    if (this.stateCache && this.stateCache.size === size) {
+      const cached = this.stateCache.state;
+      if (cached.badLines > 0) {
+        throw ledgerError(
+          LEDGER_ERRORS.CORRUPT,
+          `budget ledger ${this.file} has ${cached.badLines} unreadable record(s); refusing to guess the remaining budget`,
+          { badLines: cached.badLines },
+        );
+      }
+      return cached;
+    }
     const read = readLedger(this.file);
     if (read.chainBreaks.length > 0) {
       throw ledgerError(
@@ -526,6 +566,7 @@ export class BudgetLedger {
     state.chainBreaks = read.chainBreaks;
     state.signed = read.signed;
     state.lastHash = read.lastHash ?? state.lastHash;
+    this.stateCache = { size, state };
     return state;
   }
 
@@ -644,5 +685,18 @@ export class BudgetLedger {
     state.seq = seq;
     state.lastHash = hash;
     state.records += 1;
+    // The caller keeps the pre-append state (it computes return values from it);
+    // cache a folded copy so the next locked operation need not re-read the file.
+    const cached = {
+      ...state,
+      active: new Map(state.active),
+      settled: new Set(state.settled),
+    };
+    applyLedgerRecord(cached, record);
+    cached.records = state.records;
+    cached.seq = seq;
+    cached.lastHash = hash;
+    this.positionCache = { seq, lastHash: hash };
+    try { this.stateCache = { size: fs.statSync(this.file).size, state: cached }; } catch { this.stateCache = null; }
   }
 }

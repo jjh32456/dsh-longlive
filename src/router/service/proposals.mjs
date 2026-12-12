@@ -18,6 +18,7 @@ import { hostName, localDayKey, sha256Hex } from './paths.mjs';
 import { pidAlive } from './lock.mjs';
 import { createWal } from './wal.mjs';
 import { isSubagentCaller } from './caller.mjs';
+import { isQueueStarved } from './config.mjs';
 import {
   countNonTerminal,
   PROPOSAL_FILE_MAX_BYTES,
@@ -1424,6 +1425,13 @@ export class ProposalEngine {
       expired,
     };
     const etaMs = ordered.reduce((sum, proposal) => sum + (ETA_DEFAULTS_MS[proposal.op] ?? 2000), 0);
+    // C-02：starvation 由 starvationAlertMs 与最老排队项等待时长决定，不再恒 false。
+    const waitedMs = ordered
+      .filter((proposal) => proposal.status === 'pending' || proposal.status === 'approved')
+      .map((proposal) => {
+        const since = Date.parse(proposal.queue?.queuedAt ?? proposal.createdAt ?? '');
+        return Number.isFinite(since) ? Math.max(0, now.getTime() - since) : 0;
+      });
     return {
       doneToday,
       conflicts,
@@ -1437,7 +1445,7 @@ export class ProposalEngine {
           : this.#lastSeq(proposals, null, [], this.wal.read().snapshot) + 1,
         depth: ordered.length,
         etaMs,
-        starvation: false,
+        starvation: isQueueStarved(waitedMs, this.config),
         writer: writer
           ? {
             ticket: writer.queue?.ticket ?? null,

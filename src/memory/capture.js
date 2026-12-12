@@ -107,7 +107,11 @@ export function appendJournalLine({ memoryRoot, atMs, text, capKey }) {
   } catch {
     existing = '';
   }
-  if (existing.includes(`<!-- cap:${cap} -->`)) {
+  // F-W7A-CA1: only a real journal line ending in this marker counts; a plain
+  // substring hit from user text must not suppress a new line.
+  const marker = `<!-- cap:${cap} -->`;
+  const seen = existing.split('\n').some((line) => line.startsWith('- **') && line.trimEnd().endsWith(marker));
+  if (seen) {
     return { ok: true, written: false, file, cap, idempotentHits: bumpJournalIdempotent(memoryRoot, cap, atMs) };
   }
   const date = new Date(atMs);
@@ -128,7 +132,13 @@ export function appendRecordLine({ memoryRoot, record }) {
   } catch {
     existing = '';
   }
-  if (existing.includes(`"id":"${id}"`)) return { ok: true, written: false, id, file };
+  // F-W7A-CA1: compare the parsed top-level id, not a substring that a nested
+  // object (`"nested":{"id":"rec:…"}`) can forge.
+  const duplicate = existing.split('\n').some((line) => {
+    if (line.trim() === '') return false;
+    try { return JSON.parse(line)?.id === id; } catch { return false; }
+  });
+  if (duplicate) return { ok: true, written: false, id, file };
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const line = JSON.stringify({ schema: RECORDS_SCHEMA, ...record });
   fs.appendFileSync(file, `${line}\n`, 'utf8');
@@ -149,8 +159,15 @@ export function makeRecordId({ content, createdAt, source }) {
  * @param {number} [options.lockTtlMs]
  */
 export function createCapture(options = {}) {
-  const memoryRoot = path.resolve(String(options.memoryRoot ?? ''));
-  if (memoryRoot === '') throw new Error('E_MEMORY_ROOT: capture requires memoryRoot');
+  // F-MEM-12: path.resolve('') is process.cwd(), never '', so validate the raw
+  // value before resolving or a missing root silently writes into cwd.
+  const rawRoot = typeof options.memoryRoot === 'string' ? options.memoryRoot.trim() : '';
+  if (rawRoot === '') {
+    const error = new Error('E_MEMORY_ROOT: capture requires memoryRoot');
+    error.code = 'E_MEMORY_ROOT';
+    throw error;
+  }
+  const memoryRoot = path.resolve(rawRoot);
   const sessionRoots = Array.isArray(options.sessionRoots) ? options.sessionRoots : [];
   const now = typeof options.now === 'function' ? options.now : () => new Date();
   const holder = typeof options.holder === 'string' && options.holder !== '' ? options.holder : `capture-${process.pid}`;

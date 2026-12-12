@@ -100,7 +100,7 @@ export function probeMultiInstanceAtStartup(options = {}) {
   } catch (error) {
     const detail = error?.code ?? error?.message ?? String(error);
     if (warn) {
-      warn(`[longlive] round-first: 多实例检测失败（${detail}）— 按单实例继续注册（fail-open：不降 shadow，也不阻断）`);
+      warn(`[longlive] round-first: 多实例检测失败（${detail}）— 无法确认单实例，门将按 fail-closed 降 shadow（不阻断）`);
     }
     return {
       checked: true, detected: false, mode: null, reason: 'probe-failed', error: detail,
@@ -159,7 +159,15 @@ export function registerRoundFirstGate(ctx, options = {}) {
       warn,
       multiInstanceProbe: options.multiInstanceProbe,
     });
-  const mode = multiInstance.detected === true ? 'shadow' : configuredMode;
+  // W4G-P2-8：探测失败 ≠ 单实例。以前 probe-failed 时 detected=false，门仍按
+  // 配置的 enforce 跑，等于用「没测出来」冒充「确认单实例」。改为降 shadow
+  // （不阻断、但不再压首轮预算），并保留原配置值供诊断。
+  const probeFailed = multiInstance.reason === 'probe-failed';
+  const mode = multiInstance.detected === true || probeFailed ? 'shadow' : configuredMode;
+  if (probeFailed && warn) {
+    const change = configuredMode === 'shadow' ? '（原本已是 shadow，保持）' : `，已从 ${configuredMode} 降为 shadow`;
+    warn(`[longlive] round-first: 多实例探测失败（${multiInstance.error ?? 'unknown'}），无法确认是单实例${change}（fail-closed：不按未经证实的前提压首轮预算）`);
+  }
   if (multiInstance.detected === true && warn) {
     const disclosure = typeof multiInstance.disclosure === 'string' && multiInstance.disclosure !== ''
       ? multiInstance.disclosure

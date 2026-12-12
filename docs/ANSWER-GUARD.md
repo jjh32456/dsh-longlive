@@ -48,6 +48,9 @@
 
 - `gate` 目前**只有配置开关，没有独立环境变量**；整个 answer-guard 的 kill switch 仍是 `DSH_LONGLIVE_DISABLE_ANSWER_GUARD=1`（或 `answerGuard.enabled=false`）。
 - M1 是**审计级**：`auditTurn` 产出三态 `gate.mode`（`answer`/`degraded`/`abstain`）、`gate.reasons`、`gate.signals`、`gate.assertions`，并写入审计行 `gateVersion=1`；不直接改写助手正文。开启后若模型应弃答却输出事实断言，记 `GATE_ABSTAIN_VIOLATION`；应降级但首句没有「不确定」标注，记 `GATE_DEGRADED_MISSING`。
+- **投递层接线**（2026-12-12，`F-role-answer-05`）：`resolveDelivery` 接收 `gate` 判定——`gate.mode='abstain'` 且正文含实质断言时，`row.delivery` 同步强制弃答（`forced=true`，`reason` 以 `GATE_ABSTAIN` 开头，文案 `ABSTAIN_DELIVERY_TEXT`）；原文已是弃答时保留原文（`reason` 以 `GATE_ABSTAIN_AGREED` 开头，`forced=false`），是反问时也保留。gate 违规 flag 本身仍是 `unsupported`，不改 `answerMode`/评分口径。
+- **已知限制（宿主能力）**：`HOST_CAPABILITY.messageTransform=false`，包内没有面板渲染端；`row.delivery.text` 是**投递契约**，必须由渲染/投递端消费才会变成用户可见正文。在当前宿主的 live 路径上，「强制弃答」= 投递契约 + 隐藏注入指令（模型不服从时原文仍可能可见），不是对模型输出的实时改写。
+- **已知限制（灰度）**：`answerGuard.gate.enabled` 默认 `false`（见上表）；默认配置下 `decideAnswerMode` 恒返回 `GATE_DISABLED`，投递层不会被 gate 改变。这是 M1 灰度期的既定设计，不是接线缺失。
 - M1.5 是**文本层硬规则**：`gate.enabled=true` 时，系统提示追加 `GATE_RULE_TEXT`（无证据不许作答、只用白名单轮号、每个事实句带引用、数字必须能在 excerpt 找到、未标注推断=幻觉等）；`gate.enabled=false` 时只注入原 `RULE_TEXT`，不改变既有行为。
 - 回退：把 `answerGuard.gate.enabled` 改回 `false`（或删除 `gate` 块）即可一键回到 M1 之前的现状，无需卸载/重启以外的其他操作。
 

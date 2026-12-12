@@ -342,6 +342,11 @@ function planIndexArtifacts(memoryRoot, cfg) {
 
 function planHandoff(memoryRoot, cfg, now) {
   const root = path.join(memoryRoot, 'handoff');
+  // F-w5r-02：本层扫的 `<memoryRoot>/handoff` 与真交接材料目录 `<memoryRoot>/handover`
+  // 不是同一个目录（identity/handover 写 handover/），所以该层实际是 no-op。不改根名
+  // （B7b 裁决：janitor 永不删真交接卡；改根会真删 88 张卡），但必须让「本层无事可做」
+  // 在审计里可见，否则永远查不出来。
+  const exists = fs.existsSync(root);
   const files = walkFiles(root)
     .filter((item) => !item.file.split(path.sep).includes('_retention'))
     .sort((a, b) => a.mtimeMs - b.mtimeMs);
@@ -359,7 +364,7 @@ function planHandoff(memoryRoot, cfg, now) {
     });
     total -= item.size;
   }
-  return { root, plan, totalBytes: bytesSum(files), capBytes: cfg.maxBytes, cutoff };
+  return { root, exists, fileCount: files.length, plan, totalBytes: bytesSum(files), capBytes: cfg.maxBytes, cutoff };
 }
 
 // ---------------------------------------------------------------------------
@@ -628,6 +633,14 @@ export function runRetention(options = {}) {
   const handoffColdReady = coldGate.configured === true && coldGate.allowDeleting === true;
   if (handoffOptIn && !handoffBlocked && handoffColdReady) {
     const handoff = planHandoff(memoryRoot, cfg.handoff, now);
+    // F-w5r-02：把本层实际扫的根与文件数显式落审计。该根不存在时本层是 no-op，
+    // 以前审计只写 planned=0，看不出「层的射程根本不包含真交接材料」。
+    audit.handoffScan = { root: handoff.root, exists: handoff.exists, files: handoff.fileCount };
+    if (handoff.exists !== true) {
+      audit.warnings.push(`[retention] handoff layer root missing: ${handoff.root} (0 files; layer is a no-op)`);
+    } else if (handoff.fileCount === 0) {
+      audit.warnings.push(`[retention] handoff layer root empty: ${handoff.root} (0 files; layer is a no-op)`);
+    }
     const paths = dryRun ? null : retentionPaths(memoryRoot, now);
     if (!dryRun && handoff.plan.length > 0) {
       // Archive the exact list BEFORE any handoff file is removed. A release
@@ -677,10 +690,11 @@ export function runRetention(options = {}) {
         continue;
       }
       try {
+        const freedBytes = bytesSum(walkFiles(item.file));
         fs.rmSync(item.file, { recursive: true, force: true });
         audit.actions.push({ layer: `backup.${name}`, path: item.file, rel: item.rel, dryRun: false });
         deleted += 1;
-        bytes += 0;
+        bytes += freedBytes;
       } catch (error) {
         audit.errors.push({ layer: `backup.${name}`, path: item.file, reason: error?.code ?? error?.message ?? String(error) });
       }
@@ -738,6 +752,9 @@ export function createRetentionScheduler(options = {}) {
   const nowFn = typeof options.now === 'function' ? options.now : () => new Date();
   const timers = options.timers ?? globalThis;
   const logger = typeof options.logger === 'function' ? options.logger : () => {};
+  // F-w5r-01：冷档门禁读的是 config.recall（archiveRoot 等），但 retention 的 config
+  // 是严格白名单，recall 块只能单独转交；以前这里没有这个通道，冷档配置永远进不来。
+  const recallConfig = options.recallConfig && typeof options.recallConfig === 'object' ? options.recallConfig : undefined;
   let timer = null;
   let last = null;
   let stopped = false;
@@ -749,6 +766,7 @@ export function createRetentionScheduler(options = {}) {
         config: cfg,
         now: nowFn(),
         dryRun: cfg.dryRun,
+        recallConfig,
         ...overrides,
       });
       return last;
@@ -785,6 +803,7 @@ export function registerRetention(ctx, options = {}) {
   const scheduler = createRetentionScheduler({
     memoryRoot: options.memoryRoot,
     config: cfg,
+    recallConfig: options.recallConfig,
     now: options.now,
     timers: options.timers,
     logger: options.warn,

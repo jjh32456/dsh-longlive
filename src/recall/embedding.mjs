@@ -230,8 +230,6 @@ export function loadTokenizer(tokenizerPath) {
       || (normalizer.strip_accents == null && normalizer.lowercase === true),
     handleChineseChars: normalizer.handle_chinese_chars !== false,
   };
-  const clsToken = added.has('[CLS]') ? '[CLS]' : '[CLS]';
-  const sepToken = added.has('[SEP]') ? '[SEP]' : '[SEP]';
   const clsId = added.get('[CLS]') ?? vocab['[CLS]'];
   const sepId = added.get('[SEP]') ?? vocab['[SEP]'];
   const padId = added.get('[PAD]') ?? vocab['[PAD]'] ?? 0;
@@ -445,17 +443,30 @@ export function chunkText(value, { maxChars = 400, maxChunks = 6 } = {}) {
   const source = String(value ?? '').replace(/\r\n?/g, '\n').trim();
   if (source === '') return [];
   const paragraphs = source.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
+  // D1 (v-p3d): maxChars=1 makes `end -= 1` land on `at`, so the loop pushes an
+  // empty string forever until RangeError. Never allow a chunk limit below 2 — a
+  // surrogate pair needs two code units and every iteration must advance.
+  const limit = Math.max(2, Math.floor(Number(maxChars) || 0) || 400);
   const chunks = [];
   let current = '';
   for (const paragraph of paragraphs) {
-    if (current !== '' && current.length + paragraph.length + 1 > maxChars) {
+    if (current !== '' && current.length + paragraph.length + 1 > limit) {
       chunks.push(current);
       current = '';
     }
-    if (paragraph.length > maxChars) {
+    if (paragraph.length > limit) {
       if (current !== '') { chunks.push(current); current = ''; }
-      for (let at = 0; at < paragraph.length; at += maxChars) {
-        chunks.push(paragraph.slice(at, at + maxChars));
+      // F-W7B-139: never split a surrogate pair across chunks.
+      let at = 0;
+      while (at < paragraph.length) {
+        let end = Math.min(paragraph.length, at + limit);
+        if (end < paragraph.length) {
+          const code = paragraph.charCodeAt(end - 1);
+          if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+        }
+        if (end <= at) end = Math.min(paragraph.length, at + limit);
+        chunks.push(paragraph.slice(at, end));
+        at = end;
       }
     } else {
       current = current === '' ? paragraph : `${current}\n${paragraph}`;
@@ -591,7 +602,9 @@ export async function buildVectorIndex({ cards, config, embedder, cachePath }) {
     stats.changed = true;
   }
 
-  if (cachePath) {
+  if (cachePath && cards.length > 0) {
+    // F-W7B-136: 空卡集调用（embedQuery 预热走 ensure([])）不许把已有 index.json 覆盖成
+    // cards:{}。旧实现里 sameShape 对空 nextCards 必为 false，一次 query 就清空磁盘缓存。
     const sameShape = cache && Object.keys(nextCards).length === Object.keys(cache.cards ?? {}).length
       && Object.entries(nextCards).every(([key, value]) => cache.cards?.[key]?.hash === value.hash);
     if (stats.changed || !sameShape) {
@@ -625,8 +638,15 @@ export async function buildVectorIndex({ cards, config, embedder, cachePath }) {
 export function createEmbeddingRuntime(input, { memoryRoot = null, warn = null } = {}) {
   const config = normalizeEmbeddingConfig(input, { memoryRoot });
   const cachePath = config.cacheDir ? path.join(config.cacheDir, 'index.json') : '';
-  let state = null; // {ok, embedder, vectors, stats, signature} | {ok:false, code, message}
+  let state = null; // {ok, embedder, vectors, stats, signature, inputKey} | {ok:false, code, message}
   let loading = null;
+
+  // F-W6-66: ensure() 不传 signature 时之前只比 signature，会把 embedQuery([]) 建的空索引
+  // 当成有效缓存返回（0 卡）。用卡集指纹兜住这条路径。
+  const cardSetKey = (cards) => {
+    const list = Array.isArray(cards) ? cards : [];
+    return digest(`${list.length}\n${list.map((card) => String(card?.path ?? card?.title ?? '')).join('\n')}`);
+  };
 
   const load = async (cards) => {
     if (!config.enabled) return { ok: false, code: 'E_EMBEDDING_DISABLED', message: 'embedding.enabled=false' };
@@ -655,10 +675,17 @@ export function createEmbeddingRuntime(input, { memoryRoot = null, warn = null }
     },
     /** Build/refresh once; a changed card signature rebuilds the in-memory index. */
     async ensure(cards, { refresh = false, signature = undefined } = {}) {
-      if (state?.ok && !refresh && (signature === undefined || signature === state.signature)) return state;
+      const inputKey = cardSetKey(cards);
+      if (state?.ok && !refresh) {
+        if (signature !== undefined) {
+          if (signature === state.signature) return state;
+        } else if (inputKey === state.inputKey) {
+          return state;
+        }
+      }
       if (loading) return loading;
       loading = load(cards).then((value) => {
-        state = { ...value, signature };
+        state = { ...value, signature, inputKey };
         if (!value.ok && typeof warn === 'function') {
           warn(`[embedding] ${value.code}: ${value.message} — 回退关键词召回`);
         }
@@ -669,13 +696,15 @@ export function createEmbeddingRuntime(input, { memoryRoot = null, warn = null }
       return loading;
     },
     async embedQuery(value) {
-      const current = await this.ensure([]);
+      // F-W7B-135: 已经建好的卡索引不能被一次 query 用 ensure([]) 重建成空索引。
+      // 只有「还没有可用 state」时才懒加载空索引（只为拿 embedder）。
+      const current = state?.ok ? state : await this.ensure([]);
       if (!current.ok) throw embeddingError(current.code, current.message);
       return current.embedder.embed(`${config.queryInstruction}${String(value ?? '')}`);
     },
     /** One-shot convenience used by the evaluation script. */
     async query(value) {
-      const current = await this.ensure([]);
+      const current = state?.ok ? state : await this.ensure([]);
       if (!current.ok) throw embeddingError(current.code, current.message);
       return current.embedder.embed(`${config.queryInstruction}${String(value ?? '')}`);
     },

@@ -321,15 +321,20 @@ export function summaryOf(card) {
 }
 
 /**
- * 候选卡：只跳过 local_only 卡（§14.4）；打分用 recall-core 的 scoreCard。
+ * 候选卡：local_only 卡不浮现（§14.4）；打分用 recall-core 的 scoreCard。
+ * 没有任何合规卡时，返回最优的 local_only 候选，仅用于让调用点记录
+ * E_PROACTIVE_PRIVACY_DROP（F-w5r-03），绝不渲染它。
  * @returns {null|{card:object, score:number, hitCount:number, hits:object[]}}
  */
 export function bestTopicHit(query, cards, cfg = PROACTIVE_DEFAULTS) {
   if (!Array.isArray(cards) || cards.length === 0) return null;
   let best = null;
+  // F-w5r-03：local_only 卡仍然不浮现，但它是「被丢弃的候选」，必须保留到返回里，
+  // 否则调用点 proactive.js:1280 的 E_PROACTIVE_PRIVACY_DROP 永不可达，隐私丢弃
+  // 只能被审计成 topic mismatch。只在没有合规卡时才退回它，行为对旧调用方不变。
+  let blockedLocalOnly = null;
   for (const card of cards) {
     if (!card || typeof card !== 'object') continue;
-    if (card.localOnly === true) continue;
     const scored = scoreCard(String(query ?? ''), card);
     const hit = {
       card,
@@ -340,13 +345,22 @@ export function bestTopicHit(query, cards, cfg = PROACTIVE_DEFAULTS) {
       vocabSize: scored.vocabSize,
     };
     if (!topicQualified(hit, cfg)) continue;
+    if (card.localOnly === true) {
+      if (blockedLocalOnly === null
+        || hit.score > blockedLocalOnly.score
+        || (hit.score === blockedLocalOnly.score
+          && String(card.path) < String(blockedLocalOnly.card.path))) {
+        blockedLocalOnly = hit;
+      }
+      continue;
+    }
     if (best === null
       || hit.score > best.score
       || (hit.score === best.score && String(card.path) < String(best.card.path))) {
       best = hit;
     }
   }
-  return best;
+  return best ?? blockedLocalOnly;
 }
 
 /** 隐私兜底：标题/路径/摘要有任一命中 → 整条丢弃（fail-closed）。 */

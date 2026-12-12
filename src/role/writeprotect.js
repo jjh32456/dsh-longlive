@@ -19,6 +19,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { isInsideRoot, memoryError } from '../memory/paths.js';
+import { withSyncLease } from '../memory/lock.js';
 import { RoleError, ROLE_CODES, iso } from './base.js';
 
 export const WRITEPROTECT_SCHEMA = 'hostwrite/v1';
@@ -47,9 +48,10 @@ function writeError(code, message, status = 403, details = undefined) {
 
 /** Host-only actor gate: anything else is a model/subagent direct write. */
 export function assertHostWrite(actorKind) {
-  const actor = String(actorKind ?? 'host');
-  if (!HOST_ACTORS.includes(actor)) {
-    throw writeError(WRITE_CODES.WRITE_DENY, `模型/子脑不可直写宿主私有数据（actor=${actor}）；请走宿主写路径。`);
+  // F-role-answer-14：不再把缺省 actorKind 当 host（fail-open）；缺省一律拒绝。
+  const actor = typeof actorKind === 'string' ? actorKind.trim() : '';
+  if (actor === '' || !HOST_ACTORS.includes(actor)) {
+    throw writeError(WRITE_CODES.WRITE_DENY, `模型/子脑不可直写宿主私有数据（actor=${actor === '' ? '<missing>' : actor}）；请走宿主写路径。`);
   }
   return true;
 }
@@ -163,7 +165,7 @@ function writeAtomicRaw(file, text) {
  * Host-only protected write: atomic file + HMAC sidecar over the exact bytes.
  * Refuses model/subagent actors and paths outside the memory root.
  */
-export function writeProtectedFile({ memoryRoot, file, text, auditKey = null, actorKind = 'host' }) {
+export function writeProtectedFile({ memoryRoot, file, text, auditKey = null, actorKind }) {
   assertHostWrite(actorKind);
   const root = path.resolve(String(memoryRoot ?? ''));
   if (!isInsideRoot(root, path.resolve(file))) {
@@ -185,7 +187,7 @@ export function writeProtectedFile({ memoryRoot, file, text, auditKey = null, ac
 }
 
 /** Host-only protected JSON write. */
-export function writeProtectedJson({ memoryRoot, file, value, auditKey = null, actorKind = 'host' }) {
+export function writeProtectedJson({ memoryRoot, file, value, auditKey = null, actorKind }) {
   return writeProtectedFile({
     memoryRoot,
     file,
@@ -196,33 +198,37 @@ export function writeProtectedJson({ memoryRoot, file, value, auditKey = null, a
 }
 
 /** Host-only protected JSONL append: append + re-seal the whole file sidecar. */
-export function appendProtectedJsonl({ memoryRoot, file, row, auditKey = null, actorKind = 'host' }) {
+export function appendProtectedJsonl({ memoryRoot, file, row, auditKey = null, actorKind }) {
   assertHostWrite(actorKind);
   const root = path.resolve(String(memoryRoot ?? ''));
   if (!isInsideRoot(root, path.resolve(file))) {
     throw memoryError(ROLE_CODES.PATH_OUTSIDE_ROOT, `写保护路径越界：${file}`);
   }
   const key = resolveHostKey(root, { auditKey });
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const line = `${JSON.stringify(row)}\n`;
-  const fd = fs.openSync(file, 'a');
-  try {
-    fs.writeFileSync(fd, line, 'utf8');
-    try { fs.fsyncSync(fd); } catch { /* append fsync best effort */ }
-  } finally {
-    fs.closeSync(fd);
-  }
-  const text = fs.readFileSync(file, 'utf8');
-  const hmac = hmacFor(key, text);
-  writeAtomicRaw(sidecarPath(file), `${JSON.stringify({
-    schema: WRITEPROTECT_SCHEMA,
-    alg: 'HMAC-SHA256',
-    file: path.basename(file),
-    bytes: Buffer.byteLength(text, 'utf8'),
-    hmac,
-    sealedAt: iso(Date.now()),
-  }, null, 2)}\n`);
-  return { ok: true, file, bytes: Buffer.byteLength(line, 'utf8'), hmac };
+  // F-role-answer-13：append + 重新封签是两步，必须互斥；否则 A 读完旧字节、
+  // B 追加并封签后 A 再封签，会把 B 的行封成「被篡改」。
+  return withSyncLease(`${file}.lock`, {}, () => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const line = `${JSON.stringify(row)}\n`;
+    const fd = fs.openSync(file, 'a');
+    try {
+      fs.writeFileSync(fd, line, 'utf8');
+      try { fs.fsyncSync(fd); } catch { /* append fsync best effort */ }
+    } finally {
+      fs.closeSync(fd);
+    }
+    const text = fs.readFileSync(file, 'utf8');
+    const hmac = hmacFor(key, text);
+    writeAtomicRaw(sidecarPath(file), `${JSON.stringify({
+      schema: WRITEPROTECT_SCHEMA,
+      alg: 'HMAC-SHA256',
+      file: path.basename(file),
+      bytes: Buffer.byteLength(text, 'utf8'),
+      hmac,
+      sealedAt: iso(Date.now()),
+    }, null, 2)}\n`);
+    return { ok: true, file, bytes: Buffer.byteLength(line, 'utf8'), hmac };
+  });
 }
 
 /**

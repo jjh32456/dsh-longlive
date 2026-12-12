@@ -1044,6 +1044,20 @@ export function openEventIndex(options = {}) {
     });
   }
 
+  // A newer writer's DB must not be silently downgraded: ensureCurrentSchema()
+  // would rewrite user_version back to INDEX_SCHEMA_VERSION while leaving the
+  // newer file untouched, i.e. the old binary lies about the schema it wrote.
+  // Fail closed and leave the newer index alone (an old binary must rebuild/use
+  // a different root, never mutate the future file).
+  if (dbExisted && schemaProbe.userVersion > INDEX_SCHEMA_VERSION) {
+    safeClose(db);
+    throw new IndexError(
+      'E_INDEX_VERSION_UNSUPPORTED',
+      `event index user_version=${schemaProbe.userVersion} is newer than supported ${INDEX_SCHEMA_VERSION}; refusing to open or downgrade`,
+      { dbPath, userVersion: schemaProbe.userVersion, supportedVersion: INDEX_SCHEMA_VERSION },
+    );
+  }
+
   if (needsMigration) {
     // 观察②（round1 判词 §6）：返回值不再挂死变量——迁移结果只用于诊断，handle 不暴露。
     migrateEventIndex(db, { dbPath, now, migrationDiag, setMetaRaw, backfillTierColumn });
@@ -1093,16 +1107,6 @@ export function openEventIndex(options = {}) {
 
   function upsertEvent(record, options2 = {}) {
     validateRecord(record);
-    const existing = db.prepare('SELECT digest FROM events WHERE id = ?').get(record.id);
-    if (existing && existing.digest === record.digest) {
-      return { inserted: false, duplicated: true, id: record.id };
-    }
-    if (existing && existing.digest !== record.digest) {
-      // Same id, different content: never overwrite silently. The conflict is
-      // audited and the caller must treat it as a rejected write.
-      appendAudit({ ...record, source: record.source ?? options2.source ?? 'upsert', anchors: record.anchors ?? [] }, 'id-digest-conflict');
-      return { inserted: false, conflict: true, code: 'E_ID_DIGEST_CONFLICT', id: record.id };
-    }
     const builtAt = Number.isInteger(record.builtAt) ? record.builtAt : Date.parse(nowIso(now));
     const source = record.source ?? options2.source ?? 'rebuild';
     const rawText = rawTextFor(record);
@@ -1110,7 +1114,22 @@ export function openEventIndex(options = {}) {
     const aliases = [...new Set([...(aliasesOf(record.summary ?? '')), ...(record.aliases ?? [])])].join(' ').slice(0, 4000);
     const anchors = record.anchors ?? [];
     try {
+      // F-W5-01：先拿写锁再读 digest。原先 SELECT 在 BEGIN IMMEDIATE 之前，
+      // 与另一进程的写入之间存在窗口，本进程会基于过期 existing 做出 dup/conflict
+      // 误判（或直接 INSERT 覆盖）。
       db.exec('BEGIN IMMEDIATE');
+      const existing = db.prepare('SELECT digest FROM events WHERE id = ?').get(record.id);
+      if (existing && existing.digest === record.digest) {
+        db.exec('ROLLBACK');
+        return { inserted: false, duplicated: true, id: record.id };
+      }
+      if (existing && existing.digest !== record.digest) {
+        // Same id, different content: never overwrite silently. The conflict is
+        // audited and the caller must treat it as a rejected write.
+        db.exec('ROLLBACK');
+        appendAudit({ ...record, source: record.source ?? options2.source ?? 'upsert', anchors: record.anchors ?? [] }, 'id-digest-conflict');
+        return { inserted: false, conflict: true, code: 'E_ID_DIGEST_CONFLICT', id: record.id };
+      }
       db.prepare(`
         INSERT INTO events
           (id, session_id, turn, seq_start, seq_end, time_start, time_end, project, kind,
@@ -1147,12 +1166,23 @@ export function openEventIndex(options = {}) {
       try { db.exec('ROLLBACK'); } catch { /* BEGIN itself may have failed (BUSY) */ }
       throw new IndexError('E_INDEX_WRITE', `event index write failed: ${error.message}`, { id: record.id });
     }
-    appendAudit({ ...record, builtAt, source, anchors }, existing ? 'update' : 'insert');
+    appendAudit({ ...record, builtAt, source, anchors }, 'insert');
     setMeta('last_write_at', nowIso(now));
     setMeta('schema', `${EVENT_SCHEMA}/${INDEX_SCHEMA_VERSION}`);
     return { inserted: true, id: record.id };
   }
 
+  const searchErrors = [];
+  // F-W5-02: hostile FTS *syntax* errors are expected and may fall through to
+  // the next candidate, but a broken/missing table, BUSY, CORRUPT or IO error
+  // is a real index failure and must not be reported as "no match".
+  function isExpectedFtsSyntaxError(error) {
+    const code = String(error?.code ?? '');
+    const message = String(error?.message ?? error);
+    if (/SQLITE_(BUSY|LOCKED|CORRUPT|IOERR|NOTADB|CANTOPEN|FULL|PROTOCOL|SCHEMA)/i.test(code)) return false;
+    if (/no such table|no such column|disk image is malformed|database is locked|not a database|I\/O error|database or disk is full/i.test(message)) return false;
+    return true;
+  }
   function runCandidates(table, candidates, limit, kind) {
     for (const candidate of candidates) {
       let rows;
@@ -1163,8 +1193,17 @@ export function openEventIndex(options = {}) {
         rows = kind
           ? db.prepare(sql).all(candidate.match, kind, limit)
           : db.prepare(sql).all(candidate.match, limit);
-      } catch {
-        continue; // FTS syntax errors are expected for hostile input: try next candidate
+      } catch (error) {
+        if (!isExpectedFtsSyntaxError(error)) {
+          searchErrors.push({
+            table,
+            candidate: candidate.label,
+            code: error?.code ?? null,
+            errcode: error?.errcode ?? null,
+            message: String(error?.message ?? error).slice(0, 300),
+          });
+        }
+        continue;
       }
       if (rows.length > 0) return { rows: rows.map(parseRow), strategy: `${table}:${candidate.label}` };
     }
@@ -1192,6 +1231,23 @@ export function openEventIndex(options = {}) {
     const termHit = runCandidates('events_terms', candidates.terms, limit, kind);
     if (termHit) {
       return { ok: true, schema: EVENT_SCHEMA, query: String(query), normalized: candidates.normalized, rows: termHit.rows, strategy: termHit.strategy, tried };
+    }
+    if (searchErrors.length > 0) {
+      const busy = searchErrors.every((row) => /SQLITE_(BUSY|LOCKED)/i.test(String(row.code ?? ''))
+        || /database is locked|busy/i.test(String(row.message ?? '')));
+      return {
+        ok: false,
+        schema: EVENT_SCHEMA,
+        query: String(query),
+        normalized: candidates.normalized,
+        rows: [],
+        code: busy ? 'E_INDEX_QUERY_BUSY' : 'E_INDEX_QUERY_FAILED',
+        retryable: busy,
+        message: `event index search failed (${searchErrors.map((row) => `${row.table}:${row.code ?? row.message}`).join(', ')})`,
+        detail: { attemptErrors: searchErrors },
+        strategy: null,
+        tried,
+      };
     }
     return { ok: true, schema: EVENT_SCHEMA, query: String(query), normalized: candidates.normalized, rows: [], code: 'E_FTS_NO_MATCH', strategy: null, tried };
   }
@@ -1660,19 +1716,28 @@ function readFromOffset(file, offset) {
 }
 
 /**
- * ⑤ 崩溃一致性：JSON 文件先写同目录 tmp、读回校验、再 rename 覆盖。
- * 进程在任意点被杀，磁盘上要么是完整旧文件，要么是完整新文件，不会半截。
+ * ⑤ 崩溃一致性：JSON 文件先写同目录 tmp、fsync、读回校验、再 rename 覆盖。
+ * 进程在任意点被杀，磁盘上要么是完整旧文件，要么是完整新文件，不会半截；
+ * fsync 保证 rename 之后的内容已落到设备（否则掉电可能丢内容只留名字）。
  */
 function writeJsonAtomic(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const payload = `${JSON.stringify(value, null, 2)}\n`;
   const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  let fd;
   try {
-    fs.writeFileSync(tmp, payload, 'utf8');
+    fd = fs.openSync(tmp, 'wx');
+    fs.writeFileSync(fd, payload, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
     const staged = fs.readFileSync(tmp, 'utf8');
     if (staged !== payload) throw new IndexError('E_INDEX_TMP_VERIFY', `tmp 写入校验失败：${tmp}`);
     fs.renameSync(tmp, file);
   } catch (error) {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
     try {
       if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
     } catch { /* 尽力清理 */ }

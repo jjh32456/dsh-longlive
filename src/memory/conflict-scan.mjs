@@ -303,7 +303,18 @@ export function runDailyConflictScan({ memoryRoot, config = {}, now = new Date()
   if (root === '') {
     return { ok: false, code: 'E_HG_NO_MEMORY_ROOT', message: 'E_HG_NO_MEMORY_ROOT: memoryRoot required', steps: {} };
   }
-  const at = now instanceof Date ? now.toISOString() : new Date(now ?? Date.now()).toISOString();
+  // F-W7A-CSC4: 非法 now 的 toISOString() 会抛 RangeError；必须在 try 之外先判，
+  // 按 fail-closed 返回，绝不把异常穿给维护槽/调度器（见上一条注释）。
+  const clock = now instanceof Date ? now : new Date(now ?? Date.now());
+  if (Number.isNaN(clock.getTime())) {
+    return {
+      ok: false,
+      code: 'E_HG_CONFLICT_SCAN_BAD_CLOCK',
+      message: 'E_HG_CONFLICT_SCAN_BAD_CLOCK: now 不是合法时间',
+      steps: {},
+    };
+  }
+  const at = clock.toISOString();
   const steps = {};
   let ok = true;
   try {

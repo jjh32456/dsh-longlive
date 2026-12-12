@@ -449,7 +449,7 @@ function memoryForgetLegacy(args = {}, config = {}) {
   // 2.3.1 C1（红队 R3-F07）：执行前必须有宿主用户审批 grant。grant 由
   // forget-v2.executeForget 经宿主 approval 服务签发（一次性、进程内 registry）；
   // confirm:"FORGET" 只是模型确认，与用户审批分开记账（见 forget-approval.js）。
-  const approval = assertForgetApproval(args, config);
+  const approval = assertForgetApproval(args, config, { plan: planned });
   try {
     appendAuditRecord({
       memoryRoot: root,
@@ -465,6 +465,8 @@ function memoryForgetLegacy(args = {}, config = {}) {
         userApproval: approval.userApproval,
         channel: approval.channel,
         callId: approval.callId,
+        planDigest: approval.planDigest,
+        planScope: approval.planScope,
         paths: planned.map((item) => item.path),
       },
     });

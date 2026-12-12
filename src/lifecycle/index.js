@@ -75,9 +75,13 @@ export function createHostLifecycle(options = {}) {
   const holder = options.holder ?? `lifecycle-${process.pid}`;
   const capture = options.capture ?? createCapture({ memoryRoot, now, sessionRoots, holder });
 
+  const LOCK_WAIT_MS = 10_000;
+
   function withLease(fn) {
     fs.mkdirSync(path.dirname(paths.lock), { recursive: true });
-    const lease = acquireLease(paths.lock, { holder, now });
+    // F-w4r-22: 锁被别的持有者占用时不再立即抛 E_LOCKED 丢掉本次 boot 记录；
+    // 改成有界等待（10s），超时仍冒泡 E_LOCK_TIMEOUT，由 recordBoot 捕获成写盘结果。
+    const lease = acquireLease(paths.lock, { holder, now, waitTimeoutMs: LOCK_WAIT_MS });
     try {
       return fn();
     } finally {
@@ -147,18 +151,29 @@ export function createHostLifecycle(options = {}) {
     } catch (error) {
       lifecycleEvent = { ok: false, code: 'E_LIFECYCLE_CAPTURE', message: String(error?.message ?? error) };
     }
-    const writeResult = withLease(() => {
-      appendLifecycleLine(boot);
-      writeFileAtomic(paths.boot, `${JSON.stringify({
-        bootAt: bootAtMs,
-        pid: boot.pid,
-        hostVersion: boot.hostVersion,
-        pluginVersion: boot.pluginVersion,
-        prevExitForm,
-        lastActivityAt: boot.at,
-      }, null, 2)}\n`);
-      return { ok: true };
-    });
+    let writeResult = null;
+    try {
+      writeResult = withLease(() => {
+        appendLifecycleLine(boot);
+        writeFileAtomic(paths.boot, `${JSON.stringify({
+          bootAt: bootAtMs,
+          pid: boot.pid,
+          hostVersion: boot.hostVersion,
+          pluginVersion: boot.pluginVersion,
+          prevExitForm,
+          lastActivityAt: boot.at,
+        }, null, 2)}\n`);
+        return { ok: true };
+      });
+    } catch (error) {
+      // F-w4r-22: 写盘失败（锁超时/权限/磁盘）不许把 boot 记录静默丢掉，也不许把
+      // registerHostLifecycle 整段打崩；返回显式失败码，调用方按 write.ok 判断。
+      writeResult = {
+        ok: false,
+        code: error?.code ?? 'E_LIFECYCLE_WRITE',
+        message: String(error?.message ?? error),
+      };
+    }
     return {
       ok: true,
       boot,

@@ -204,6 +204,15 @@ export function judgeJ2(fixture, result) {
       if (want.kind && got.kind !== want.kind) {
         return bad(ERROR_CODES.ORDER, `${fixture.id}: 第 1 条 kind ${got.kind} != ${want.kind}`);
       }
+      // F-router-02：单条期望与多条走同一套动作/规则身份校验，不能只看 kind。
+      const allowed = asArray(want.actionIn).map((name) => canonicalAction(name) || name);
+      if (allowed.length && !allowed.includes(actionOf(got))) {
+        return bad(ERROR_CODES.ORDER, `${fixture.id}: 第 1 条 action ${actionOf(got)} 不在 ${allowed.join('|')}`);
+      }
+      const rules = asArray(want.ruleIdIn);
+      if (rules.length && !rules.includes(got.ruleId)) {
+        return bad(ERROR_CODES.ORDER, `${fixture.id}: 第 1 条 ruleId ${got.ruleId} 不在 ${rules.join('|')}`);
+      }
     }
     return ok('single');
   }

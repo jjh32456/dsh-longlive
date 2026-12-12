@@ -22,10 +22,17 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createCapture } from './capture.js';
 import { landTurn } from './land.mjs';
+import { collectMessageText } from './message-parts.mjs';
+import { extractExplicitConclusion } from './conclusion-card.mjs';
 
 export const CAPTURE_DEBOUNCE_MS = 500;
 /** 单会话每轮保留的 tool/call 记录上限（防无界增长）。 */
 export const LAND_TOOL_CALL_LIMIT = 200;
+/** 结论卡用的用户原话 / 收尾结论上限（字符数）。卡正文有 1200 截断，这里留足余量即可。 */
+export const USER_TEXT_MAX = 2000;
+export const ASSISTANT_TEXT_MAX = 4000;
+
+// v246-p4：助手 content 含 reasoning / tool-call part，思考不许当「收尾结论」（见 message-parts.mjs）。
 const PACKAGE_ROOT = path.dirname(path.dirname(path.dirname(fileURLToPath(import.meta.url))));
 
 // 进程退出兜底：只挂一个 exit 监听，把每个实例的"待采集会话"同步 flush 一次。
@@ -56,6 +63,23 @@ function installExitHook() {
  * @param {{memoryRoot?: string, sessionRoots?: string[], now?: Function, warn?: Function,
  *          debounceMs?: number, bootstrap?: boolean}} options
  */
+/**
+ * tool/call 的 arguments 原文 → 对象。字符串按 JSON 解析，对象原样保留；
+ * 解析失败保留原文（{ __raw }），让判定侧按「证据不足」处理，而不是当成空参数或只读。
+ */
+function parseToolArguments(raw) {
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw === 'object') return raw;
+  const text = String(raw);
+  if (text.trim() === '') return {};
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' ? parsed : { __raw: text };
+  } catch {
+    return { __raw: text };
+  }
+}
+
 export function registerTurnCapture(ctx, options = {}) {
   const memoryRoot = typeof options.memoryRoot === 'string' ? options.memoryRoot : '';
   if (memoryRoot === '' || typeof ctx?.on !== 'function') {
@@ -100,6 +124,9 @@ export function registerTurnCapture(ctx, options = {}) {
         // M08：本轮 tool/call 记录 + 本轮起始时间（land 证据窗口）
         toolCalls: [],
         turnStartAt: null,
+        // v246-p3：本轮真人原话与收尾结论（结论卡用；turn/end 之后清空）
+        turnUserText: '',
+        turnAssistantText: '',
         landLastAt: null,
         landLastError: null,
         landWarned: false,
@@ -201,7 +228,19 @@ export function registerTurnCapture(ctx, options = {}) {
     if (!landGateEnabled) return null;
     const sinceMs = Number.isFinite(state.turnStartAt) ? state.turnStartAt : nowMsOf();
     const toolCalls = state.toolCalls.filter((call) => call.turn === turn);
-    const input = { memoryRoot, sessionId, turn, toolCalls, sinceMs, now: nowMsOf() };
+    const input = {
+      memoryRoot,
+      sessionId,
+      turn,
+      toolCalls,
+      sinceMs,
+      now: nowMsOf(),
+      // v246-p3：把本轮的真人原话与收尾结论传给结论卡（不传则卡永远是「结论缺失」）。
+      userUtterance: state.turnUserText || undefined,
+      assistantText: state.turnAssistantText || undefined,
+      // v246-p5：没有显式「结论：」行的轮次不落卡（用户 2026-12-09 口径）。
+      requireExplicitConclusion: true,
+    };
     let lastError = null;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
@@ -229,7 +268,10 @@ export function registerTurnCapture(ctx, options = {}) {
       const type = event?.type;
       const turn = Number(event?.data?.turn);
       if (type === 'tool/call') {
-        // M08（DESIGN §2-B）：守卫扩到 tool/call —— 只记录调用名与参数路径，不做落盘判定。
+        // M08（DESIGN §2-B）：守卫扩到 tool/call —— 记录调用名 + 参数原文 + callId，不做落盘判定。
+        // v246：旧版只读 event.data.path，而真实会话日志的 tool/call data 只有
+        // turn/step/callId/name/arguments 五个键（data.path 出现 0 次）——写盘证据全在
+        // arguments（调用参数）与 tool/result 的 meta 里，路径恒 null 导致判定侧只能退回「只读」。
         if (!Number.isFinite(turn)) return;
         if (state.turnStartAt === null || turn > state.lastTurn) state.turnStartAt = nowMsOf();
         if (turn > state.lastTurn) state.lastTurn = turn;
@@ -237,10 +279,61 @@ export function registerTurnCapture(ctx, options = {}) {
           ? event.data.tool
           : (typeof event?.data?.name === 'string' ? event.data.name : '');
         const callPath = typeof event?.data?.path === 'string' ? event.data.path : null;
-        if (tool !== '') state.toolCalls.push({ turn, tool, path: callPath, at: nowMsOf() });
+        const callId = typeof event?.data?.callId === 'string' ? event.data.callId : '';
+        if (tool !== '') {
+          state.toolCalls.push({ turn, tool, path: callPath, callId, args: parseToolArguments(event?.data?.arguments), at: nowMsOf() });
+        }
         if (state.toolCalls.length > LAND_TOOL_CALL_LIMIT) {
           state.toolCalls.splice(0, state.toolCalls.length - LAND_TOOL_CALL_LIMIT);
         }
+        return;
+      }
+      if (type === 'tool/result') {
+        // v246：结果侧证据（meta.path / operation / diffs / error，结果文本）按 message.source.callId
+        // 回挂到本轮对应的 tool/call 记录上；不新增记录、不改变判定顺序。
+        if (!Number.isFinite(turn)) return;
+        const cid = typeof event?.data?.message?.source?.callId === 'string'
+          ? event.data.message.source.callId
+          : (typeof event?.data?.message?.toolCallId === 'string' ? event.data.message.toolCallId : '');
+        if (cid === '') return;
+        for (let i = state.toolCalls.length - 1; i >= 0; i -= 1) {
+          const rec = state.toolCalls[i];
+          if (rec.callId !== cid) continue;
+          const meta = event?.data?.meta;
+          if (meta && typeof meta === 'object') rec.meta = meta;
+          const err = event?.data?.error;
+          if (err && typeof err === 'object') rec.error = String(err.code ?? err.message ?? err);
+          const content = event?.data?.message?.content;
+          if (Array.isArray(content)) rec.resultText = content.map((x) => (typeof x?.text === 'string' ? x.text : '')).join('');
+          break;
+        }
+        return;
+      }
+      if (type === 'user/message') {
+        // v246-p3：结论卡要「用户原话 / 收尾结论」，而旧版这里根本不订阅消息事件，
+        // runLand 只传 6 个键 → hasConclusion 恒 false → 真机每张卡都标 conclusion_missing。
+        // 注意：只收真人输入（source.kind==='user'），注入块（agent-instructions / session-reference /
+        // runtime-context / time-context / agent-message）一律不收，否则卡标题会变成系统提示词。
+        if (!Number.isFinite(turn)) return;
+        const kind = event?.data?.source?.kind;
+        if (kind !== 'user') return;
+        const content = event?.data?.content ?? event?.data?.message?.content;
+        const text = Array.isArray(content)
+          ? collectMessageText(content)
+          : '';
+        if (text === '') return;
+        state.turnUserText = text.slice(0, USER_TEXT_MAX);
+        return;
+      }
+      if (type === 'assistant/message') {
+        if (!Number.isFinite(turn)) return;
+        const content = event?.data?.content ?? event?.data?.message?.content;
+        const text = Array.isArray(content)
+          ? collectMessageText(content)
+          : '';
+        // 只留最后一条有正文的助手消息：那才是这一轮的收尾结论。
+        if (text === '') return;
+        state.turnAssistantText = text.slice(0, ASSISTANT_TEXT_MAX);
         return;
       }
       if (type !== 'turn/end') return;
@@ -250,6 +343,8 @@ export function registerTurnCapture(ctx, options = {}) {
         runLand(sessionId, state, turn);
         state.toolCalls = state.toolCalls.filter((call) => call.turn > turn);
         state.turnStartAt = null;
+        state.turnUserText = '';
+        state.turnAssistantText = '';
       }
       schedule(sessionId);
     } catch (error) {

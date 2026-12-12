@@ -12,12 +12,14 @@
 //   zero-hit            P0  deny        / shadow      回忆零命中（空库 / 无关；2.3.0：shadow + allow）
 //   parse-failed        P1  deny        / shadow      回执 / 日志解析失败（2.3.0：shadow + allow）
 //   unknown-turn        P1  allow+warn  / allow+warn  turn / step 无源（A12：未实证前显式 shadow 明示）
+//                       2.3.2 B3：仅对 access='high-risk' 收紧为 deny / shadow（见 FAIL_SCENARIOS 注释）。
 //
 // 分级语义（decision 三态）：
 //   deny        —— enforce 下拒绝：无法判定 / 无法取证 / 零命中，不放行写动作（fail-closed）。
 //   shadow      —— 仅 shadow 模式：enforce 本应拒绝，本模式不能拦，改记 would-deny 行后放行。
 //   allow+warn  —— 连 enforce 也放行，但必须告警留痕（unknown-turn 的显式降级，不静默）。
-// 因此 wouldDeny 只在「decision != deny 且 enforce 会拒」时为 true；unknown-turn 恒为 false。
+// 因此 wouldDeny 只在「decision != deny 且 enforce 会拒」时为 true；unknown-turn 的
+// read/write 恒为 false，high-risk 分支按 highRiskEnforce 单独计算。
 //
 // 行字段（buildFailRow → gateLog，进入 gate-log 链式 sha 域）：
 //   gate='fail-mode'、reason（稳定码 fail-mode:<scenario>）、code（E_FAILMODE_*）、
@@ -52,6 +54,11 @@ function freezeDefinition(definition) {
     code: definition.code,
     summary: definition.summary,
     denyReason: definition.denyReason ?? null,
+    // 2.3.2 B3：可选「按动作档位收紧」分支（目前只有 unknown-turn 定义）。
+    // 缺省 undefined 表示该场景不区分 access，行为与旧版一致。
+    highRiskEnforce: definition.highRiskEnforce,
+    highRiskShadow: definition.highRiskShadow,
+    highRiskDenyReason: definition.highRiskDenyReason ?? null,
   });
 }
 
@@ -108,8 +115,17 @@ export const FAIL_SCENARIOS = Object.freeze({
     shadow: 'allow+warn',
     reason: 'fail-mode:unknown-turn',
     code: 'E_FAILMODE_UNKNOWN_TURN',
-    summary: 'turn / step 无源（headless / 未接线）：A12 未实证前显式 shadow 明示，不静默',
+    summary: 'turn / step 无源（headless / 未接线）：默认 allow+warn；高危动作按 B3 收紧',
     denyReason: null,
+    // 2.3.2 B3：看不到 turn/step 时，高危动作不再放行——enforce 拒绝，shadow 记 would-deny。
+    // 范围只收 high-risk 一档（任务书允许的收紧口径），理由：
+    //   test/test-turn-src.mjs §7 已实证子代理可能收不到自己的 pre-step；headless / 定时任务同理。
+    //   若连普通 write（写文件、memory_* 写工具）也拒，这些正常路径会全部被误拦；
+    //   红队攻击面是「无 turn 时高危动作凭空白得」，只读与普通写维持 allow+warn 并显式告警。
+    highRiskEnforce: 'deny',
+    highRiskShadow: 'shadow',
+    highRiskDenyReason: 'E_FAILMODE_UNKNOWN_TURN: 无法确认轮次（headless / 子代理）且该动作属高危类——已拒绝（fail-closed）。'
+      + '先调用 memory_recall("<关键词>") 拿到回执；若仍被拒，确认宿主已接 agent/pre-step 后重试。',
   }),
 });
 
@@ -133,6 +149,9 @@ function failModeError(code, message) {
  *
  * @param {string} scenario 五场景之一：guard-error / audit-write-failed / zero-hit / parse-failed / unknown-turn
  * @param {string} [mode] 'enforce'（默认，更严）| 'shadow'
+ * @param {object} [context] 2.3.2 B3：`{access}` 动作档位（read/write/high-risk/unknown）。
+ *   仅当场景定义了 highRiskEnforce / highRiskShadow / highRiskDenyReason 且 access==='high-risk' 时生效；
+ *   未命中该分支的场景行为与旧版完全一致（access 被忽略）。
  * @returns {Readonly<{
  *   schema: string, scenario: string, mode: 'enforce'|'shadow',
  *   severity: 'P0'|'P1', decision: 'deny'|'shadow'|'allow+warn',
@@ -141,7 +160,7 @@ function failModeError(code, message) {
  *   refusal: Readonly<{reason: string, info: Readonly<{name: string, code: string}>}> | null,
  * }>}
  */
-export function resolveFailMode(scenario, mode) {
+export function resolveFailMode(scenario, mode, context = {}) {
   // 只认自有键：'__proto__' / 'constructor' 等原型链键会被 FAIL_SCENARIOS[key] 取到，必须显式拒。
   const definition = Object.hasOwn(FAIL_SCENARIOS, scenario) ? FAIL_SCENARIOS[scenario] : null;
   if (!definition) {
@@ -151,12 +170,19 @@ export function resolveFailMode(scenario, mode) {
     );
   }
   const normalizedMode = normalizeMode(mode);
-  const decision = definition[normalizedMode];
+  const access = context && typeof context === 'object' ? context.access : undefined;
+  // 2.3.2 B3：只有显式定义 highRisk* 的场景（目前 unknown-turn）才对 high-risk 收紧。
+  const strictHighRisk = typeof definition.highRiskEnforce === 'string' && access === 'high-risk';
+  const decision = strictHighRisk ? definition.highRiskShadow && normalizedMode === 'shadow'
+    ? definition.highRiskShadow
+    : definition.highRiskEnforce
+    : definition[normalizedMode];
+  const denialReason = strictHighRisk ? definition.highRiskDenyReason : definition.denyReason;
   const denied = decision === 'deny';
-  const wouldDeny = !denied && definition.enforce === 'deny';
-  const refusal = denied && typeof definition.denyReason === 'string'
+  const wouldDeny = !denied && (strictHighRisk ? definition.highRiskEnforce === 'deny' : definition.enforce === 'deny');
+  const refusal = denied && typeof denialReason === 'string'
     ? Object.freeze({
-      reason: definition.denyReason,
+      reason: denialReason,
       info: Object.freeze({ name: definition.code, code: definition.code }),
     })
     : null;
@@ -184,6 +210,7 @@ export function resolveFailMode(scenario, mode) {
  *   mode?: 'enforce'|'shadow'（缺省按 enforce）
  *   readOnly?: boolean       —— 仅审计口径：true 时 deny 记为 false-block（误拦）
  *   sessionId?: string, turn?: number —— 透传进 gate-log 行
+ *   access?: 'read'|'write'|'high-risk'|'unknown' —— 动作档位（2.3.2 B3，进 evidence）
  *   detail?: string          —— 人读补充，进 evidence 与告警串
  *   evidence?: string[]      —— 追加 evidence 行
  *   error?: Error|string     —— 异常信息（code / message 截断 200 字），进 evidence
@@ -201,8 +228,10 @@ export function resolveFailMode(scenario, mode) {
  */
 export function buildFailRow(scenario, ctx = {}) {
   const safeCtx = ctx && typeof ctx === 'object' ? ctx : {};
-  const resolved = resolveFailMode(scenario, safeCtx.mode);
-  const readOnly = safeCtx.readOnly === true;
+  const resolved = resolveFailMode(scenario, safeCtx.mode, { access: safeCtx.access });
+  // C-W6-05: access='read' already states the action is read-only; deriving it keeps
+  // bypass=false when a read caller passes access but not readOnly.
+  const readOnly = safeCtx.readOnly === true || safeCtx.access === 'read';
   const allowed = !resolved.denied;
   // bypass = 降级下放行了写动作（潜在绕过）；false-block = 降级下拒了只读动作（潜在误拦）。
   const bypass = allowed && !readOnly;
@@ -225,6 +254,7 @@ export function buildFailRow(scenario, ctx = {}) {
     `signal=${signal}`,
     `readOnly=${readOnly}`,
   ];
+  if (typeof safeCtx.access === 'string' && safeCtx.access !== '') evidence.push(`access=${safeCtx.access}`);
   if (Array.isArray(safeCtx.evidence)) {
     for (const line of safeCtx.evidence) {
       const text = typeof line === 'string' ? line.trim() : '';
@@ -257,7 +287,9 @@ export function buildFailRow(scenario, ctx = {}) {
     sessionId: typeof safeCtx.sessionId === 'string' && safeCtx.sessionId !== ''
       ? safeCtx.sessionId
       : null,
-    turn: Number.isFinite(safeCtx.turn) ? safeCtx.turn : null,
+    // F-W7A-FM3 (fix-g4): gate-log turn 只收非负整数；'9' / -1 / 小数 / undefined 一律 null。
+    // 依据：test-fail-mode.mjs 的 ctx-turn-nonnumber 断言；轮次口径同 land.mjs / conclusion-card.mjs（非负整数）。
+    turn: Number.isInteger(safeCtx.turn) && safeCtx.turn >= 0 ? safeCtx.turn : null,
     decision: resolved.logDecision,
     reason: resolved.reason,
     code: resolved.code,

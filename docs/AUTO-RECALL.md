@@ -37,10 +37,12 @@ config:
   `recall.links.linkSupplement: true` 是 opt-in 的 2.0.0 兼容模式（链路命中照旧，
   之后再跑一遍 `chooseRecall` 补漏）；默认 `false` = 命中去补漏。
 - 每轮注入上限：≤5 张卡 / ≤2000 tokens（沿用 `chooseRecall` 的预算裁剪与 `minScore`）；
-  已注入过的卡（`collectInjectedTexts`）去重；隐私命中卡（`local_only` / `privacyScan`）
+  2.3.2 起，会话内「已经给过」不再按字面去重丢卡：判据是**这张卡注入的那段文字还在不在
+  本轮上下文里**（`collectInjectedTexts` 只看本轮 `messages`），还在才跳过，已被挤出窗口就
+  可再次注入；召回层不再做「两段文字像不像」的比较（去重归蒸馏/遗忘层）。隐私命中卡（`local_only` / `privacyScan`）
   **整卡不注入**；召回异常 fail-open，不挡这一轮。
-- 关掉强制触发：`autoRecall.forceOnUserMessage: false`（默认 `true`）→ 完全回落 1.8.7
-  行为；关掉链路：`recall.links.enabled: false`（默认 `true`）→ 只保留关键词/语义召回。
+- `autoRecall.forceOnUserMessage` 自 2.4.1 起废弃并忽略（保留键位兼容旧 profile）；
+  关掉链路：`recall.links.enabled: false`（默认 `true`）→ 只保留关键词/语义召回。
 
 ```yaml
 config:
@@ -48,7 +50,7 @@ config:
     enabled: true
     topK: 5                 # 1.8.8 强制路径实际还会被夹到 ≤5
     budgetTokens: 2000
-    forceOnUserMessage: true # 1.8.8 新增；false = 回落 1.8.7
+    # forceOnUserMessage: 2.4.1 起废弃并忽略（保留键位兼容旧 profile）
   recall:
     links:
       enabled: true          # 1.8.8 新增；false = 回落 1.8.7
@@ -158,12 +160,21 @@ config:
 
 `reason` 取 `keyword+vector` / `vector` / `keyword` / `link`（1.8.8 链路直连）/
 `archive`（1.8.8 归档兜底）；`blocked` 的 `reason` 取
-`privacy` / `dedupe` / `budget` / `max-items` / `seen`（够格但没进本轮注入的卡）。
+`privacy` / `budget` / `max-items` / `seen`（够格但没进本轮注入的卡；2.3.2 起 `seen` = 
+「上次注入的那段还在本轮上下文里」，不是永久屏蔽）。`dedupe` 在 2.3.2 的召回路径上恒不产生
+（`src/recall/recall-core.mjs:654-659` 已删除字面去重，`droppedByDedupe` 恒 0，不再作为 `blocked` 的
+`reason` 出现）；仍会写 `dedupe` 的只剩归档兜底 `src/recall/archive-fallback.mjs:194-198`（命中
+`injectedTexts` 时 `dropped.push({reason:'dedupe'})`），那是归档条目自己的来源判据，不是卡的字面去重。
+历史口径注记：2.3.1 及以前的链路召回层曾按字面重合度 `DEDUPE_CONTAINMENT` 去重；2.3.2 起链路取数传进去的
+`seenPaths` 已只保留「窗口判据」（`stillInWindow`，`src/recall/index.js:903-906`），按字面丢卡不是 2.3.2 口径；
+旧日志行里仍可能看到 `dedupe`。
 
 ## 数据来源
 
 - 默认扫描 `<memoryRoot>/topics` 与 `<memoryRoot>/handover` 的 Markdown 卡片。
-- 卡片按标题、别名、正文 bigram 打分；只取分数过线的，最多 `topK` 张。
+- 卡片按标题、别名、正文 bigram 打分；2.3.2 起 frontmatter 的 `use_count` 参与打分，给
+  小幅加成（`usageBonus`：0 次 → +0；1 次 → +0.001；5 次 → +0.005；9 次及以上 → +0.009 封顶）——命中越多权重越大；只取分数过线的，最多 `topK` 张。
+  为什么这样：相关度先按 0.01 一档，加成最大 0.009、严格小于一档，所以使用次数只在同档内决定先后，绝不跨档——「低相关高使用」压不过「高相关低使用」（`src/recall/recall-core.mjs:487-491`、`:601-603`、`:621-622`）。
 - 注入正文按 `budgetTokens` 估算截断，不会把整张卡塞进来。
 - 隐私过滤先过 gate（`DSH_PRIVACY_GATE` 指向的外部 gate 或本地 PII 规则），
   命中私密片段就不注入。
@@ -176,24 +187,18 @@ config:
 
 ## 什么时候想、什么时候安静
 
-1.8.7 及以前（`forceOnUserMessage:false` 时仍是这一套）：
+2.4.1 只有一个判决入口 `decideTrigger`（旧触发 + memory-first 谓词合并）：
 
-- 只在 `payload.step === 1` 触发；同一轮后续 step 不重复注入。
-- turn 1 必然检索一次（`gate.why = "new-session"`）。
-- 压缩之后触发一次（`after-compaction`）。
-- 话题明显切换（当前消息与上次查询的 bigram containment 低于 0.25）→ 触发
-  （`topic-switch`）；与上次查询完全相同 → 跳过（`same-as-last`）。
-- 其余情况安静（`quiet`），日志 `gate.recall:false`。
-  历史口径（1.8.0/1.8.1 文档）：每 `everyNTurns`（默认 6）才心跳重扫一次，turn 2–5 若话题没换就保持安静、turn 6 再扫；
-  注意：1.8.2 起 `everyNTurns` 不再参与门控判断（`decideTrigger` 里没有取模逻辑），
-  它仍是兼容配置键；真实的触发是"新会话 / 压缩后 / 话题切换"三种。
-
-1.8.8 起（默认 `forceOnUserMessage:true`）：
-
-- 每条真实用户任务消息都强制召回一次（`gate.why = "forced"`），不看上面那套门控；
-- 纯应答（≤6 字符且无任务动词）→ 不强制，回落上面那套；
-- 强制/周期触发都会先跑链路直连；2.1.0 默认命中即直连（不再跑 `chooseRecall` 补漏，
-  0 命中才回落原链路），`recall.links.linkSupplement:true` 才保留「命中 + 补漏」的旧行为。
+- 只在 `payload.step === 1` 触发；同一轮后续 step 不重复注入（`mid-turn`）。
+- turn 1 必然检索一次；压缩之后必然检索一次；`everyNTurns > 1` 且整除时检索一次。
+  这三种召回统一记 `gate.why = "hard"`。
+- 与上次查询完全相同 → 跳过（`same-as-last`）。
+- 其余交给谓词 11 条规则：error / correction / new-project / cue / technical / generic → 召回；
+  abandon / negation / chitchat / default → 跳过；纯应答记 `ack` 跳过。
+- 召回/跳过都先跑链路直连；2.1.0 默认命中即直连（0 命中才回落 `chooseRecall`），
+  `recall.links.linkSupplement:true` 才保留「命中 + 补漏」的旧行为。
+- `forceOnUserMessage` 与 `memoryFirst.enabled` 均不再是 2.4.1 的开关；旧键保留只为兼容。
+- 历史口径（2.4.0 及以前）：每 `everyNTurns`（默认 6）才心跳重扫一次，turn 2–5 若话题没换就保持安静、turn 6 再扫；2.4.1 起该口径已并入唯一判决。
 
 ## 注入放在哪、为什么看不见
 

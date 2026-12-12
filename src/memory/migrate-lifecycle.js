@@ -435,8 +435,40 @@ export function assertPlanSha(plan, planSha256, planPath = null) {
   return planSha256;
 }
 
-export function checkEvidence(root, evidence) {
-  if (!evidence || typeof evidence !== 'object' || typeof evidence.path !== 'string') {
+/**
+ * F-W5-17：approve（dry-run 收据里的 planSha256）→ apply 之间 plan 文件可能被改。
+ * apply 若收到「审批时的 plan 字节 sha256」，必须在写盘前重新读文件字节核对；
+ * 不一致即拒绝（批准的那份 plan 与要执行的不是同一份 = TOCTOU）。
+ */
+export function assertApprovedPlanBytes(planPath, approvedPlanSha256, planSha256 = null) {
+  if (approvedPlanSha256 == null) return null;
+  if (typeof approvedPlanSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(approvedPlanSha256)) {
+    throw memoryError('E_PLAN_SHA_MISMATCH', `approvedPlanSha256 格式非法：${JSON.stringify(approvedPlanSha256)}`);
+  }
+  if (planSha256 != null && planSha256 !== approvedPlanSha256) {
+    throw memoryError(
+      'E_PLAN_CHANGED',
+      `apply 载入的 plan sha 与审批 sha 不同：审批 ${approvedPlanSha256}，载入 ${planSha256}`,
+    );
+  }
+  if (planPath == null) {
+    throw memoryError('E_PLAN_CHANGED', '给了审批 sha 就必须给 planPath，否则无法核对 plan 字节');
+  }
+  const abs = path.resolve(planPath);
+  if (!fs.existsSync(abs)) {
+    throw memoryError('E_PLAN_CHANGED', `审批过的 plan 文件已不存在：${abs}`);
+  }
+  const current = sha256File(abs);
+  if (current !== approvedPlanSha256) {
+    throw memoryError(
+      'E_PLAN_CHANGED',
+      `plan 字节在审批后被改动（approve→apply TOCTOU）：审批 ${approvedPlanSha256}，当前 ${current}`,
+    );
+  }
+  return approvedPlanSha256;
+}
+
+export function checkEvidence(root, evidence) {  if (!evidence || typeof evidence !== 'object' || typeof evidence.path !== 'string') {
     return { ok: false, code: 'E_EVIDENCE_MISSING', detail: 'evidence.path 缺失' };
   }
   let abs = null;
@@ -891,8 +923,10 @@ function writeJson(abs, value) {
  * apply 模式：备份 → 写 lifecycle → 抽取旧段成历史卡 → 改回指行 → INDEX 注记 → 写 edges → 审计。
  * 任何一步抛错都会留下 manifest 之前的备份（manifest 先写），便于 rollback。
  */
-export function applyLifecycleMigration({ memoryRoot, plan, planPath = null, planSha256 = null, now = new Date() } = {}) {
+export function applyLifecycleMigration({ memoryRoot, plan, planPath = null, planSha256 = null, approvedPlanSha256 = null, now = new Date() } = {}) {
   const root = memoryRootFromConfig({ memoryRoot });
+  // F-W5-17：写盘前先核对「审批的那份 plan 字节」仍是当前文件字节。
+  assertApprovedPlanBytes(planPath, approvedPlanSha256, planSha256);
   const preview = planLifecycleMigration({ memoryRoot: root, plan, planSha256, planPath, now });
   if (!preview.ok) {
     throw memoryError('E_PLAN_UNSAFE', `plan 有 ${preview.blockers.length} 个阻塞项，拒绝 apply（先修 plan 或数据）`);
@@ -1076,6 +1110,9 @@ export function applyLifecycleMigration({ memoryRoot, plan, planPath = null, pla
     for (const target of prepared.targets) {
       const abs = relAbs(root, target.rel);
       const written = writeFileAtomic(root, abs, target.expectedText, { backup: false, now });
+      // 先登记再回读校验：若回读失败，undo() 才知道这张新卡并把它删掉；
+      // 原实现先校验后登记，校验失败时留下无人认领的半迁移历史卡（F-W5-15）。
+      created.push({ rel: target.rel, sha256: written.sha256 });
       const readback = fs.readFileSync(abs, 'utf8');
       if (sha256Text(readback) !== target.expectedSha256) {
         throw memoryError('E_WRITE_VERIFY', `历史卡写入后字节不一致：${target.rel}`);
@@ -1083,7 +1120,6 @@ export function applyLifecycleMigration({ memoryRoot, plan, planPath = null, pla
       if (readLifecycleFromText(readback) !== target.lifecycle) {
         throw memoryError('E_WRITE_VERIFY', `历史卡 lifecycle 回读不一致：${target.rel}`);
       }
-      created.push({ rel: target.rel, sha256: written.sha256 });
       applied.targets.push({ rel: target.rel, lifecycle: target.lifecycle, sha256After: written.sha256 });
     }
 
@@ -1542,36 +1578,183 @@ export function verifyLifecyclePreserved(root, rel, expected = null) {
 }
 
 function findLatestAppliedManifest(root, planSha256 = null) {
+  return latestAppliedManifestLookup(root, planSha256).manifest;
+}
+
+/**
+ * F-W5-16：verify 口只看 `verificationPlan.files.length === verified`，manifest 被截断
+ * （files/targets 变空或变少）就会「全过」。这里把 manifest 当独立账本，按 plan 反查
+ * 覆盖：planSha 必须等于 plan 的合法候选之一；每份 plan 文件/目标卡必须有快照条目
+ * （已经处于终态的条目除外——那是 apply 前就已完成的，manifest 本就不该记录）。
+ */
+function latestAppliedManifestLookup(root, planSha256 = null) {
   const dir = migrationsDir(root);
-  if (!fs.existsSync(dir)) return null;
+  const out = { manifest: null, corrupt: [] };
+  if (!fs.existsSync(dir)) return out;
   const names = fs.readdirSync(dir).sort().reverse();
   for (const name of names) {
     const abs = path.join(dir, name, 'manifest.json');
+    if (!fs.existsSync(abs)) continue;
+    let parsed = null;
     try {
-      const manifest = JSON.parse(fs.readFileSync(abs, 'utf8'));
-      if (manifest?.status !== 'applied') continue;
-      if (planSha256 != null && manifest.planSha256 != null && manifest.planSha256 !== planSha256) continue;
-      return manifest;
+      parsed = JSON.parse(fs.readFileSync(abs, 'utf8'));
     } catch {
-      // 损坏的 manifest 跳过（fail-open 只用于发现历史记录，不作为通过依据）。
+      out.corrupt.push(path.join('.longlive', 'lifecycle-migrations', name, 'manifest.json'));
+      continue;
+    }
+    if (!parsed || parsed.status !== 'applied') continue;
+    if (planSha256 != null && parsed.planSha256 != null && parsed.planSha256 !== planSha256) continue;
+    if (out.manifest === null) out.manifest = parsed;
+  }
+  return out;
+}
+
+function extractAlreadyApplied(root, extract) {
+  const text = readTextOrNull(path.resolve(root, extract.fromRel));
+  if (text == null) return false;
+  const parsed = splitFrontmatterText(text);
+  const bodyLines = parsed.lines.slice(parsed.bodyStartLine - 1);
+  return bodyLines[extract.lines[0] - parsed.bodyStartLine] === extract.replaceWith;
+}
+
+function manifestCoverageFailures(root, plan, manifest, options = {}) {
+  const failures = [];
+  const push = (kind, detail, rel = null) => failures.push({ kind, rel, detail });
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    push('manifest-incomplete', 'manifest 不是对象');
+    return failures;
+  }
+  const hex64 = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/u.test(value);
+  // planSha 在 plan 未带 sha 调用时可以为 null（合法契约）；一旦存在就必须合法且对得上。
+  const planSha = manifest?.verificationPlan?.planSha256 ?? manifest?.planSha256 ?? null;
+  if (planSha !== null) {
+    if (!hex64(planSha)) {
+      push('manifest-plan-mismatch', `manifest.planSha256 格式非法：${JSON.stringify(planSha)}`);
+    } else if (!planShaCandidates(plan, options.planPath ?? null).has(planSha)) {
+      push('manifest-plan-mismatch', `manifest.planSha256=${planSha} 不属于该 plan 的合法 sha`);
     }
   }
-  return null;
+  const files = manifest?.verificationPlan?.files;
+  const targets = manifest?.verificationPlan?.targets;
+  if (!Array.isArray(files)) push('manifest-incomplete', 'verificationPlan.files 不是数组');
+  if (!Array.isArray(targets)) push('manifest-incomplete', 'verificationPlan.targets 不是数组');
+
+  const seenFiles = new Set();
+  for (const file of Array.isArray(files) ? files : []) {
+    if (!file || typeof file !== 'object' || typeof file.rel !== 'string' || file.rel === '') {
+      push('manifest-incomplete', 'files[] 条目缺少 rel');
+      continue;
+    }
+    if (seenFiles.has(file.rel)) push('manifest-incomplete', `files[] rel 重复：${file.rel}`, file.rel);
+    seenFiles.add(file.rel);
+    if (!hex64(file.expectedSha256) || !hex64(file.expectedBodySha256)) {
+      push('manifest-incomplete', `files[] ${file.rel} 的期望 sha256 缺失或非法`, file.rel);
+    }
+    if (!Array.isArray(file.replacements)) {
+      push('manifest-incomplete', `files[] ${file.rel} 的 replacements 不是数组`, file.rel);
+    }
+  }
+  // F-W5-16（截断面）：plan 里有「apply 前就已处于终态」的卡片，所以不能一律要求 files 覆盖
+  // 每张 plan 卡片；但 manifest 自己在 apply 时记录了本次真正改动的 cards。凡是 manifest.cards
+  // 列出的文件都必须有对应的 verificationPlan.files 快照——把 files 删空/删少（账本截断）的
+  // manifest 不再能「全过」。
+  for (const card of Array.isArray(manifest.cards) ? manifest.cards : []) {
+    const rel = typeof card?.rel === 'string' ? card.rel : null;
+    if (rel === null) {
+      push('manifest-incomplete', 'manifest.cards[] 条目缺少 rel');
+      continue;
+    }
+    if (!seenFiles.has(rel)) {
+      push('manifest-incomplete', `manifest.cards 记录了 ${rel}，但 verificationPlan.files 没有它的快照`, rel);
+    }
+  }
+  // 每张 plan 卡片：manifest 没记录它时，只有「已经是终态」才允许漏记。
+  for (const card of plan.cards) {
+    if (seenFiles.has(card.rel)) continue;
+    const state = readCardState(root, card.rel);
+    if (state.ok && state.lifecycle === card.lifecycle) continue;
+    push('manifest-incomplete', `manifest 未覆盖 plan 卡片 ${card.rel}`, card.rel);
+  }
+  for (const rel of new Set(plan.extracts.map((extract) => extract.fromRel))) {
+    if (seenFiles.has(rel)) continue;
+    const pending = plan.extracts.filter((extract) => extract.fromRel === rel && !extractAlreadyApplied(root, extract));
+    if (pending.length === 0) continue;
+    push('manifest-incomplete', `manifest 未覆盖 plan 来源文件 ${rel}（${pending.length} 条待迁移）`, rel);
+  }
+
+  const seenTargets = new Set();
+  for (const target of Array.isArray(targets) ? targets : []) {
+    if (!target || typeof target !== 'object' || typeof target.rel !== 'string') {
+      push('manifest-incomplete', 'targets[] 条目缺少 rel');
+      continue;
+    }
+    if (seenTargets.has(target.rel)) push('manifest-incomplete', `targets[] rel 重复：${target.rel}`, target.rel);
+    seenTargets.add(target.rel);
+    if (!hex64(target.expectedSha256)) {
+      push('manifest-incomplete', `targets[] ${target.rel} 的 expectedSha256 缺失或非法`, target.rel);
+    }
+    if (!Array.isArray(target.extracts)) {
+      push('manifest-incomplete', `targets[] ${target.rel} 的 extracts 不是数组`, target.rel);
+    }
+  }
+  // F-W5-16（截断面，续）：manifest.extracts 记录了本次抽取的来源文件与目标卡，这些条目
+  // 同样必须有验证快照，否则删掉 targets[] / 来源文件的 files[] 条目就能绕过校验。
+  for (const extract of Array.isArray(manifest.extracts) ? manifest.extracts : []) {
+    const fromRel = typeof extract?.fromRel === 'string' ? extract.fromRel : null;
+    if (fromRel === null) {
+      push('manifest-incomplete', 'manifest.extracts[] 条目缺少 fromRel');
+      continue;
+    }
+    if (!seenFiles.has(fromRel)) {
+      push('manifest-incomplete', `manifest.extracts 记录了来源 ${fromRel}，但 verificationPlan.files 没有它的快照`, fromRel);
+    }
+    const targetRel = typeof extract?.targetRel === 'string' ? extract.targetRel : null;
+    if (targetRel !== null && !seenTargets.has(targetRel)) {
+      push('manifest-incomplete', `manifest.extracts 记录了目标卡 ${targetRel}，但 verificationPlan.targets 没有它的快照`, targetRel);
+    }
+  }
+  for (const extract of plan.extracts) {
+    const rel = extract.targetCard.rel;
+    if (seenTargets.has(rel)) continue;
+    const state = readCardState(root, rel);
+    const quote = extract.legacyQuote ?? extract.quote;
+    const archived = state.ok
+      ? state.text.split(/\r?\n/).map((line) => normalizeQuoteLine(line.replace(/^\s*>\s?/u, '')))
+      : [];
+    if (state.ok && archived.includes(normalizeQuoteLine(quote))) continue;
+    push('manifest-incomplete', `manifest 未覆盖 plan 目标卡 ${rel}`, rel);
+  }
+  return failures;
 }
 
 export function verifyAppliedMigration(root, plan, options = {}) {
   validatePlan(plan);
-  const manifest = options.manifest ?? (options.manifestRel
-    ? (() => {
-      try {
-        return JSON.parse(fs.readFileSync(path.resolve(root, options.manifestRel), 'utf8'));
-      } catch {
-        return null;
-      }
-    })()
-    : findLatestAppliedManifest(root, options.planSha256 ?? null));
+  const manifestRequested = options.manifest != null || options.manifestRel != null;
+  let manifest = options.manifest ?? null;
+  let manifestError = null;
+  let corruptManifests = [];
+  if (manifest == null && options.manifestRel) {
+    try {
+      manifest = JSON.parse(fs.readFileSync(path.resolve(root, options.manifestRel), 'utf8'));
+    } catch (error) {
+      manifest = null;
+      manifestError = error instanceof Error ? error.message : String(error);
+    }
+  } else if (manifest == null) {
+    const found = latestAppliedManifestLookup(root, options.planSha256 ?? null);
+    manifest = found.manifest;
+    corruptManifests = found.corrupt;
+  }
   const failures = [];
   const counts = { cards: 0, extracts: 0, targets: 0, edges: 0, files: 0 };
+
+  if (manifestRequested && manifest == null) {
+    failures.push({ kind: 'manifest-unreadable', rel: options.manifestRel ?? null, detail: manifestError });
+  }
+  if (!manifestRequested && manifest == null && corruptManifests.length > 0) {
+    failures.push({ kind: 'manifest-unreadable', rel: corruptManifests[0], detail: '最近一次迁移 manifest 不可解析，拒绝按「无快照」兼容路径放行' });
+  }
+  if (manifest) failures.push(...manifestCoverageFailures(root, plan, manifest, options));
 
   for (const card of plan.cards) {
     const state = readCardState(root, card.rel);

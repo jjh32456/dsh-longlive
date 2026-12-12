@@ -15,6 +15,7 @@ import path from 'node:path';
 import { hmacHexFor, sha256Hex, stableStringify } from '../actions/fs.js';
 import { readHostKey, resolveHostKey } from '../role/writeprotect.js';
 import { updateExtras } from './frontmatter.js';
+import { withSyncLease } from './lock.js';
 
 export const CARD_ANCHOR_SCHEMA = 'card-anchor/v1';
 export const CARD_ANCHORS_REL = path.join('.longlive', 'index', 'card-anchors.jsonl');
@@ -157,31 +158,39 @@ export function appendCardAnchor({
   if (root === '') throw new Error('E_MEMORY_ROOT: appendCardAnchor requires memoryRoot');
   const relText = String(rel ?? '').replace(/\\/g, '/');
   if (relText === '' || relText.startsWith('/') || relText.includes('..')) throw new Error(`E_CARD_REL: ${JSON.stringify(rel)}`);
-  const existing = readCardAnchors(root);
-  if (existing.has(relText)) return { ok: true, written: false, skipped: true, rel: relText };
-  let key = auditKey;
-  if (!key) { try { key = resolveHostKey(root); } catch { key = null; } }
-  if (!key) throw new Error('E_NO_KEY: card-anchors write requires the host key');
-  const prev = existing.size > 0 ? [...existing.values()][existing.size - 1]?.hash ?? GENESIS_HASH : GENESIS_HASH;
-  const link = {
-    schema: CARD_ANCHOR_SCHEMA,
-    linkId: linkIdOf(relText),
-    rel: relText,
-    sourceEventIds: (Array.isArray(sourceEventIds) ? sourceEventIds : []).filter((id) => typeof id === 'string' && id !== ''),
-    anchors: (Array.isArray(anchors) ? anchors : []).filter((anchor) => anchor && typeof anchor === 'object'),
-    legacy: legacy === true || ((!sourceEventIds || sourceEventIds.length === 0) && (!anchors || anchors.length === 0)),
-    at: at ?? new Date().toISOString(),
-  };
-  link.hash = lineHashOf(link);
-  link.prevLineHash = prev;
-  link.sig = signHash(key, link.hash);
-  if (!dryRun) {
-    const file = cardAnchorsPathOf(root);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.appendFileSync(file, `${JSON.stringify(link)}\n`, 'utf8');
-    cache = null;
+  if (dryRun) return buildAndReturn();
+  // 读 prev → 写行的临界区必须串行：并发 append 会读到同一个 prev/同一份 existing，
+  // 产生重复 rel 或断链（readVerifiedCardAnchors 会整体 trusted:false）。
+  const lockFile = path.join(root, '.longlive', 'locks', 'card-anchors.lock');
+  return withSyncLease(lockFile, {}, () => buildAndReturn());
+
+  function buildAndReturn() {
+    const existing = readCardAnchors(root);
+    if (existing.has(relText)) return { ok: true, written: false, skipped: true, rel: relText };
+    let key = auditKey;
+    if (!key) { try { key = resolveHostKey(root); } catch { key = null; } }
+    if (!key) throw new Error('E_NO_KEY: card-anchors write requires the host key');
+    const prev = existing.size > 0 ? [...existing.values()][existing.size - 1]?.hash ?? GENESIS_HASH : GENESIS_HASH;
+    const link = {
+      schema: CARD_ANCHOR_SCHEMA,
+      linkId: linkIdOf(relText),
+      rel: relText,
+      sourceEventIds: (Array.isArray(sourceEventIds) ? sourceEventIds : []).filter((id) => typeof id === 'string' && id !== ''),
+      anchors: (Array.isArray(anchors) ? anchors : []).filter((anchor) => anchor && typeof anchor === 'object'),
+      legacy: legacy === true || ((!sourceEventIds || sourceEventIds.length === 0) && (!anchors || anchors.length === 0)),
+      at: at ?? new Date().toISOString(),
+    };
+    link.hash = lineHashOf(link);
+    link.prevLineHash = prev;
+    link.sig = signHash(key, link.hash);
+    if (!dryRun) {
+      const file = cardAnchorsPathOf(root);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.appendFileSync(file, `${JSON.stringify(link)}\n`, 'utf8');
+      cache = null;
+    }
+    return { ok: true, written: !dryRun, skipped: false, rel: relText, link, dryRun };
   }
-  return { ok: true, written: !dryRun, skipped: false, rel: relText, link, dryRun };
 }
 
 /** Write backlinks onto a precision card's frontmatter extras (new cards only). */

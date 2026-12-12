@@ -291,6 +291,8 @@ export function proposeForget(args = {}, config = {}) {
       cards = listTopicCards(root);
     }
   } catch (error) {
+    // F-W6-87: argument/path errors are caller errors, not scan failures.
+    if (error?.code === 'E_ARG' || error?.code === 'E_PATH_OUTSIDE' || error?.code === 'E_PATH_OUTSIDE_ROOT') throw error;
     gateFail(root, 'E_HG_D13_SCAN_FAILED', String(error?.message ?? error));
     throw memoryError('E_HG_D13_SCAN_FAILED', `扫描卡片失败：${error?.message ?? error}`);
   }
@@ -322,10 +324,6 @@ export function proposeForget(args = {}, config = {}) {
     }
     // 与夹具/计划同口径：ageDays 是到 now 的小数天（last_used 按 UTC 零点解析）。
     const ageDays = Math.max(0, (at.getTime() - usedMs) / DAY_MS);
-    if (ageDays == null) {
-      missingMeta += 1;
-      continue;
-    }
     const value = score({ salience: meta.salience, strength: meta.strength, ageDays }, scorePolicy);
     if (value == null) {
       missingMeta += 1;
@@ -420,7 +418,27 @@ function signTombstoneLine(line, { key, previousHash }) {
   };
 }
 
-/** Verify every tombstone line: signature required, chain must be continuous. */
+/** A tombstone row written by forget.js / early rich writers: `- <stamp> | <path> | <kind> | reason: …`. */
+function looksLikeTombstoneRow(raw) {
+  return typeof raw === 'string'
+    && raw.startsWith('- ')
+    && raw.includes(' | ')
+    && raw.includes('reason:');
+}
+
+/**
+ * Verify every tombstone line: signature required, chain must be continuous.
+ *
+ * F-W6-83: the old loop treated **every** `- ` line as a tombstone row, so a
+ * handwritten note (`- 备注：…`) or a legacy row written by forget.js (which
+ * never signs) made the whole ledger unverifiable and blocked restore for the
+ * cards that *were* signed. Two narrow relaxations, both fail-closed after the
+ * first signed row:
+ *   - non-record `- ` lines are ignored (they carry no recoverable data);
+ *   - rows from the legacy unsigned prefix (before the first signed row) are
+ *     accepted and counted in `legacyUnsigned`; once a signed row exists, any
+ *     later unsigned record row is still E_TOMBSTONE_UNSIGNED.
+ */
 export function verifyTombstoneLedger(root, key) {
   const file = tombstonesPath(root);
   let text = '';
@@ -429,11 +447,18 @@ export function verifyTombstoneLedger(root, key) {
   }
   let previous = 'genesis';
   let lines = 0;
+  let legacyUnsigned = 0;
+  let skipped = 0;
+  let hasSigned = false;
   for (const raw of text.split(/\r?\n/)) {
     if (!raw.startsWith('- ')) continue;
+    if (!looksLikeTombstoneRow(raw)) { skipped += 1; continue; }
     lines += 1;
     const match = raw.match(TOMB_SIG_RE);
-    if (!match) return { ok: false, code: 'E_TOMBSTONE_UNSIGNED', line: lines };
+    if (!match) {
+      if (!hasSigned) { legacyUnsigned += 1; continue; }
+      return { ok: false, code: 'E_TOMBSTONE_UNSIGNED', line: lines };
+    }
     const base = raw.slice(0, match.index);
     const expectedHash = sha256Hex(`${previous}\n${base}`);
     if (match[2] !== expectedHash) return { ok: false, code: 'E_TOMBSTONE_CHAIN_BROKEN', line: lines };
@@ -441,8 +466,9 @@ export function verifyTombstoneLedger(root, key) {
     const expectedHmac = hmacHex(key, expectedHash);
     if (match[3] !== expectedHmac) return { ok: false, code: 'E_TOMBSTONE_HMAC_INVALID', line: lines };
     previous = match[2];
+    hasSigned = true;
   }
-  return { ok: true, code: 'OK', lines, lastHash: previous };
+  return { ok: true, code: 'OK', lines, lastHash: previous, legacyUnsigned, skipped };
 }
 
 function lastSignedTombstoneHash(text) {
@@ -526,9 +552,19 @@ function richTombstoneLine({ prefix, moved, planned, source, rule, params }) {
 }
 
 function enrichForgottenLedger({ root, result, anchorsByPath, args, now, key }) {
+  // F-W6-82: enrichment runs *after* cards are archived and core forget succeeded.
+  // A failure here (read/audit/rewrite) must be reported as a degradation, never
+  // thrown at the caller as if the forget itself failed.
+  const errors = [];
   const tombFile = tombstonesPath(root);
-  if (!fs.existsSync(tombFile)) return { enriched: 0, missingLines: [] };
-  let text = fs.readFileSync(tombFile, 'utf8');
+  if (!fs.existsSync(tombFile)) return { enriched: 0, missingLines: [], errors };
+  let text = '';
+  try {
+    text = fs.readFileSync(tombFile, 'utf8');
+  } catch (error) {
+    errors.push({ stage: 'read-tombstones', code: error?.code ?? 'E_IO', message: String(error?.message ?? error) });
+    return { enriched: 0, missingLines: [], errors };
+  }
   const lines = text.split(/\r?\n/);
   let previousSigned = lastSignedTombstoneHash(text);
   let enriched = 0;
@@ -537,7 +573,19 @@ function enrichForgottenLedger({ root, result, anchorsByPath, args, now, key }) 
     const planned = (Array.isArray(result.proposals) ? result.proposals : []).find((item) => item.path === moved.path);
     if (!planned) { missingLines.push(moved.path); continue; }
     const marker = ` | ${moved.path} | `;
-    const index = lines.findIndex((line) => line.startsWith('- ') && line.includes(marker));
+    // F-W6-81：同一路径可能有多条历史墓碑（forget → restore → forget）。原来用 findIndex
+    // 取「第一条包含 marker 的行」，命中的是最旧的（可能已签名/已富化）那条，改写它会把
+    // 签名链和旧墓碑一起改坏。这里改为从文件末尾往上找本次刚追加的细行：优先最后一条
+    // 尚未富化（没有 sourceAnchor）的匹配行，全都富化过才退回最后一条匹配行。
+    let index = -1;
+    let fallbackIndex = -1;
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i];
+      if (!line.startsWith('- ') || !line.includes(marker)) continue;
+      if (fallbackIndex < 0) fallbackIndex = i;
+      if (!line.includes(' | sourceAnchor: ')) { index = i; break; }
+    }
+    if (index < 0) index = fallbackIndex;
     if (index < 0) { missingLines.push(moved.path); continue; }
     const cut = lines[index].indexOf(marker);
     const prefix = lines[index].slice(0, cut);
@@ -552,34 +600,44 @@ function enrichForgottenLedger({ root, result, anchorsByPath, args, now, key }) 
     const signed = signTombstoneLine(unsigned, { key, previousHash: previousSigned });
     lines[index] = signed.line;
     previousSigned = signed.hash;
+    try {
+      appendAuditRecord({
+        memoryRoot: root,
+        action: 'archive',
+        recordId: moved.path,
+        readerTier: 'host',
+        questionId: 'unknown',
+        expectedTurns: null,
+        answerText: null,
+        at: params.at,
+        extra: {
+          forgetV2: 'tombstone-enriched',
+          layer: 'L2',
+          archived: moved.destRel,
+          backup: { path: moved.backupRel, sha256: moved.sha256 },
+          sha256: moved.sha256,
+          sourceAnchor: source.anchor,
+          sourceEventIds: source.sourceEventIds,
+          rule: DECAY_RULES,
+          params,
+        },
+      });
+    } catch (error) {
+      errors.push({ stage: 'audit-append', path: moved.path, code: error?.code ?? 'E_IO', message: String(error?.message ?? error) });
+    }
     enriched += 1;
-    appendAuditRecord({
-      memoryRoot: root,
-      action: 'archive',
-      recordId: moved.path,
-      readerTier: 'host',
-      questionId: 'unknown',
-      expectedTurns: null,
-      answerText: null,
-      at: params.at,
-      extra: {
-        forgetV2: 'tombstone-enriched',
-        layer: 'L2',
-        archived: moved.destRel,
-        backup: { path: moved.backupRel, sha256: moved.sha256 },
-        sha256: moved.sha256,
-        sourceAnchor: source.anchor,
-        sourceEventIds: source.sourceEventIds,
-        rule: DECAY_RULES,
-        params,
-      },
-    });
   }
   if (enriched > 0) {
     // Atomic rewrite + read-back verify after the append-only backup already exists.
-    writeFileAtomic(root, tombFile, `${lines.join('\n')}`, { backup: false, now });
+    // A failed rewrite leaves the thin (but signed) lines written by forget.js in place;
+    // writeFileAtomic restores the original bytes, so the ledger is never half-written.
+    try {
+      writeFileAtomic(root, tombFile, `${lines.join('\n')}`, { backup: false, now });
+    } catch (error) {
+      errors.push({ stage: 'tombstone-rewrite', code: error?.code ?? 'E_IO', message: String(error?.message ?? error) });
+    }
   }
-  return { enriched, missingLines };
+  return { enriched, missingLines, errors };
 }
 
 /**
@@ -610,8 +668,44 @@ export async function executeForget(args = {}, config = {}) {
   }
   const result = memoryForget({ ...args, confirm: 'FORGET' }, { ...config, forgetApproval: approval });
   if (result?.applied === true) {
-    const enriched = enrichForgottenLedger({ root, result, anchorsByPath, args, now, key });
-    return { ...result, tombstoneEnriched: enriched.enriched, tombstoneEnrichMissing: enriched.missingLines };
+    // F-W6-82: the forget already happened; enrichment is derived metadata. Report a
+    // degradation instead of throwing, and make it visible in the audit trail.
+    let enriched;
+    try {
+      enriched = enrichForgottenLedger({ root, result, anchorsByPath, args, now, key });
+    } catch (error) {
+      enriched = {
+        enriched: 0,
+        missingLines: [],
+        errors: [{ stage: 'enrich', code: error?.code ?? 'E_IO', message: String(error?.message ?? error) }],
+      };
+    }
+    const out = {
+      ...result,
+      tombstoneEnriched: enriched.enriched,
+      tombstoneEnrichMissing: enriched.missingLines,
+    };
+    const errors = Array.isArray(enriched.errors) ? enriched.errors : [];
+    if (errors.length > 0) {
+      out.tombstoneEnrichDegraded = true;
+      out.tombstoneEnrichErrors = errors;
+      try {
+        appendAuditRecord({
+          memoryRoot: root,
+          action: 'forget-enrich-degraded',
+          recordId: null,
+          readerTier: 'host',
+          questionId: 'unknown',
+          expectedTurns: null,
+          answerText: null,
+          at: now instanceof Date ? now.toISOString() : new Date(now).toISOString(),
+          extra: { errors, tombstoneEnriched: enriched.enriched, missing: enriched.missingLines },
+        });
+      } catch {
+        /* the degradation is already in the return value; audit is best effort */
+      }
+    }
+    return out;
   }
   return result;
 }
@@ -785,6 +879,14 @@ export function forgetV2({ mode = 'propose', path: relPath = null, by = 'admin',
   if (mode === 'execute') {
     return executeForget(rest, config).then((result) => ({ schema: FORGET_V2_SCHEMA, mode, ...result }));
   }
-  if (mode === 'restore') return { schema: FORGET_V2_SCHEMA, mode, ...restoreForgotten({ root: config.memoryRoot, path: relPath, by, now }) };
+  // F-W6-80: honour the injected clock like propose/execute; the parameter is
+  // only a fallback for callers that do not inject one.
+  // F-W6-79: 根解析与 propose/execute 同源（memoryRootFromConfig）——restore 曾直接取
+  // config.memoryRoot，走 memRoot 别名或默认根时 root=undefined，把"根已配置"误报成
+  // E_MEMORY_ROOT，错误码与真实原因不符。
+  if (mode === 'restore') {
+    const root = memoryRootFromConfig(config);
+    return { schema: FORGET_V2_SCHEMA, mode, ...restoreForgotten({ root, path: relPath, by, now: config.now ?? now }) };
+  }
   throw memoryError('E_FORGET_V2_MODE', `未知 mode=${mode}（propose|execute|restore）`);
 }

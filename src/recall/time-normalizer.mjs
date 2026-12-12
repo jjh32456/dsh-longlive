@@ -79,6 +79,22 @@ function result(kind, startMs, endMs, raw, extra = {}) {
   return { schema: TIME_SCHEMA, kind, raw, startMs, endMs, ...extra };
 }
 
+function isRealCalendarMonth(year, month) {
+  return Number.isInteger(year) && year >= 1 && year <= 9999
+    && Number.isInteger(month) && month >= 1 && month <= 12;
+}
+
+/** F-W2-08: 拒绝真实日历里不存在的日（2026-02-31 / 2026-13-01 …）。 */
+function isRealCalendarDay(year, month, day) {
+  if (!isRealCalendarMonth(year, month)) return false;
+  if (!Number.isInteger(day) || day < 1 || day > 31) return false;
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  if (year < 100) probe.setUTCFullYear(year);
+  return probe.getUTCFullYear() === year
+    && probe.getUTCMonth() === month - 1
+    && probe.getUTCDate() === day;
+}
+
 /**
  * Normalize ONE time expression. `now` is required for relative expressions.
  * @returns {null|{schema,kind,raw,startMs,endMs}}
@@ -91,14 +107,22 @@ export function normalizeTimeExpr(expr, { now = null, tzOffsetMinutes = DEFAULT_
   // absolute YYYY-MM-DD / YYYY/MM/DD
   let m = raw.match(/(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})/u);
   if (m) {
-    const range = dayRange(localMs(Number(m[1]), Number(m[2]), Number(m[3]), 0, 0, options), options);
-    return result('day', range.startMs, range.endMs, raw, { date: `${m[1]}-${String(m[2]).padStart(2, '0')}-${String(m[3]).padStart(2, '0')}` });
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    // F-W2-08: Date 会把 2026-02-31 滚到 3 月，但 date 字段仍回填非法日；这里直接判非法。
+    if (!isRealCalendarDay(year, month, day)) return null;
+    const range = dayRange(localMs(year, month, day, 0, 0, options), options);
+    return result('day', range.startMs, range.endMs, raw, { date: `${m[1]}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}` });
   }
   // YYYY-MM（月份）
   m = raw.match(/(\d{4})[-/年](\d{1,2})月?/u);
   if (m && !/(\d{1,2}):/u.test(raw)) {
-    const start = localMs(Number(m[1]), Number(m[2]), 1, 0, 0, options);
-    const end = localMs(Number(m[1]), Number(m[2]) + 1, 1, 0, 0, options) - 1;
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    if (!isRealCalendarMonth(year, month)) return null;
+    const start = localMs(year, month, 1, 0, 0, options);
+    const end = localMs(year, month + 1, 1, 0, 0, options) - 1;
     return result('month', start, end, raw);
   }
   // 今天/昨天/前天/明天/后天
@@ -139,8 +163,11 @@ export function normalizeTimeExpr(expr, { now = null, tzOffsetMinutes = DEFAULT_
   if (m) {
     if (nowMs === null) return null;
     const hour = Number(m[2]);
+    if (hour > 23) return null;
     const bucket = m[1] ?? '';
-    const normalizedHour = bucket === '下午' || bucket === '傍晚' || bucket === '晚上' ? (hour < 12 ? hour + 12 : hour) : hour;
+    const isPm = bucket === '下午' || bucket === '傍晚' || bucket === '晚上';
+    if (isPm && hour === 0) return null;
+    const normalizedHour = isPm && hour < 12 ? hour + 12 : hour;
     const p = localParts(nowMs, options);
     const start = localMs(p.year, p.month, p.day, Math.min(23, normalizedHour), 0, options);
     return result('instant', start, start + 60 * 60 * 1000 - 1, raw, { hour: normalizedHour });

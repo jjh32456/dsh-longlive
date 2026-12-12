@@ -93,7 +93,8 @@ export function stampExtras(existing = {}, { sessionId = null, turn = null, at =
   const fresh = sourceStamp({ sessionId, turn, at });
   for (const key of SOURCE_KEYS) {
     const current = extras[key];
-    if (typeof current === 'string' && current.trim() !== '') continue;
+    // F-W7B-066: keep any existing non-blank value, not only strings.
+    if (current !== undefined && current !== null && String(current).trim() !== '') continue;
     extras[key] = fresh[key];
   }
   return extras;

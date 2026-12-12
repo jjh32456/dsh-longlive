@@ -1,4 +1,4 @@
-﻿// src/memory/fts-query.js — M2-A/K2：FTS5 查询构造与文本预分词
+// src/memory/fts-query.js — M2-A/K2：FTS5 查询构造与文本预分词
 //
 // 依据 `evidence/FTS5-MEMGAP-EVIDENCE.md`（任务 实测）：
 //   * 裸 query 直接进 MATCH 必炸（`1.6.8` → syntax error near "."、`session-abc`
@@ -18,7 +18,7 @@ export const MAX_QUERY_CHARS = 200;
 
 const CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
 const ASCII_WORD_RE = /[A-Za-z0-9_][A-Za-z0-9_.:/\\-]*/g;
-const CJK_RUN_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/g;
+export const CJK_RUN_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/g;
 const VERSION_RE = /\bv?\d+(?:\.\d+){1,3}\b/g;
 const CJK_TOKEN_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/g;
 
@@ -32,7 +32,15 @@ export function normalizeQuery(input) {
  * the 200-char query cap**. `extractTerms`/`termTextOf` used `normalizeQuery`
  * and therefore threw away every term after the first 200 chars of a turn.
  */
-export function normalizeForExtraction(input) {
+export const EXTRACTION_MAX_CHARS = 200_000;
+
+/**
+ * F-W7B-017: same folding as `normalizeForExtraction`, but the 200k cap is
+ * explicit — callers get `truncated`/`keptChars`/`originalChars` and a
+ * `MEMORY_TEXT_TRUNCATED` process warning, instead of silently losing the tail
+ * (topics/paths often live at the end of a long turn).
+ */
+export function normalizeForExtractionDetailed(input) {
   const text = String(input ?? '');
   let out = '';
   try {
@@ -40,12 +48,31 @@ export function normalizeForExtraction(input) {
   } catch {
     out = text;
   }
-  return out
+  const folded = out
     .replace(CONTROL_RE, ' ')
     .replace(/["\u201c\u201d\u2018\u2019]/g, ' ')
     .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 200_000);
+    .trim();
+  const truncated = folded.length > EXTRACTION_MAX_CHARS;
+  const kept = truncated ? folded.slice(0, EXTRACTION_MAX_CHARS) : folded;
+  if (truncated) {
+    try {
+      process.emitWarning(
+        `turn 文本 ${folded.length} 字符，超过提取上限 ${EXTRACTION_MAX_CHARS}，尾部 ${folded.length - kept.length} 字符已丢弃`,
+        {
+          code: 'MEMORY_TEXT_TRUNCATED',
+          detail: 'F-W7B-017: 截断不再是静默的；需要完整文本请分片提取',
+        },
+      );
+    } catch {
+      // 宿主没有 process.emitWarning（罕见的非 Node 运行时）时不影响提取
+    }
+  }
+  return { text: kept, truncated, keptChars: kept.length, originalChars: folded.length };
+}
+
+export function normalizeForExtraction(input) {
+  return normalizeForExtractionDetailed(input).text;
 }
 
 /** All CJK bigrams of a run (2-char windows, deduped, order preserved). */
@@ -306,7 +333,7 @@ function uniqueCandidates(items) {
  */
 export function buildFtsCandidates(input) {
   const normalized = normalizeQuery(input);
-  if (normalized === '') return { normalized, raw: [], terms: [] };
+  if (normalized === '') return { normalized, raw: [], terms: [], truncated: false };
 
   const segments = segmentsOf(normalized);
   const raw = uniqueCandidates([
@@ -323,7 +350,12 @@ export function buildFtsCandidates(input) {
   const bigrams = [];
   for (const run of normalized.match(CJK_RUN_RE) ?? []) bigrams.push(...cjkBigrams(run));
   const aliases = aliasesOf(normalized);
-  const tokens = [...new Set([...bigrams, ...words, ...aliases])].filter((token) => token.length >= 1);
+  // F-W7B-019：单字符 ASCII（如 "a"、"i"）当 and-term 会把强约束放宽成噪声命中；中文单字
+  // 本身有检索意义，保留。另：超过 24 词时原实现静默截断，调用方无从得知，改为回执
+  // truncated=true（只加字段，不改既有 match 形状）。
+  const tokens = [...new Set([...bigrams, ...words, ...aliases])]
+    .filter((token) => token.length >= 2 || /[\u3400-\u9fff]/u.test(token));
+  const truncated = tokens.length > 24;
   const orderedTokens = tokens.slice(0, 24);
   const terms = uniqueCandidates([
     orderedTokens.length > 1
@@ -338,5 +370,5 @@ export function buildFtsCandidates(input) {
     { label: 'phrase', match: escapeLiteral(normalized) },
   ]);
 
-  return { normalized, raw, terms };
+  return { normalized, raw, terms, truncated };
 }

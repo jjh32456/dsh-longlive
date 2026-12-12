@@ -41,11 +41,13 @@
 //   纯 ctx 触发         -> 0.9
 //   无匹配              -> 0
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import {
   E_ROUTE_POLICY_INVALID,
   E_ROUTE_PROFILE_UNKNOWN,
+  POLICY_PROFILE_BASE,
   POLICY_PROFILE_DEFAULT,
+  POLICY_PROFILE_DIR,
   configuredPolicyProfileName,
   loadPolicyProfile,
 } from '../policy-profile.js';
@@ -141,7 +143,7 @@ const RULES_URL = new URL('./routing-rules.json', import.meta.url);
 const ALIASES_URL = new URL('./aliases.json', import.meta.url);
 
 // 通用默认策略在模块加载期就读：读不到/不合法由 LOAD_ERRORS 统一 fail-closed。
-const GENERIC_LOAD = loadPolicyProfile(POLICY_PROFILE_DEFAULT);
+let GENERIC_LOAD = loadPolicyProfile(POLICY_PROFILE_DEFAULT);
 
 function textOr(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -392,15 +394,152 @@ let RULE_TABLE_TEXT = '';
 let ACTIVE_RUNTIME = null;
 const RUNTIME_CACHE = new Map();
 
+// ── 规则/策略新鲜度（P2/F-router-03）────────────────────────────
+// 规则表和 generic profile 以前只在模块加载期读一次：长驻进程（插件、CLI 常驻）
+// 改了 routing-rules.json 或 policies/generic.json 后永远看不到，也没有 loadedAt/sha
+// 可以判断当前生效的是哪一版。现在每次 route()/runtimeFor() 先用 mtime+size 检测，
+// 变了就重载、清 runtime 缓存，并把 loadedAt/sha256 暴露给 rulesLoadedInfo()。
+function fileStamp(url) {
+  try {
+    const st = statSync(url);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+function profileUrl(name) {
+  return new URL(`${name}.json`, POLICY_PROFILE_DIR);
+}
+
+function profileStamp(name) {
+  return `${fileStamp(profileUrl(POLICY_PROFILE_BASE))}|${fileStamp(profileUrl(name))}`;
+}
+
+// 决策层 import 面被 R1-ID1 锁死（route.js 只许 node:fs / policy-profile /
+// adapters/registry），所以这里不能 import node:crypto。为了仍能给出「当前生效
+// 规则表是哪一版」的精确字节指纹，用一段自带的 SHA-256（无依赖、无副作用）。
+const SHA256_K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+function rotr32(x, n) {
+  return (x >>> n) | (x << (32 - n));
+}
+
+function sha256Of(text) {
+  const bytes = Buffer.from(text, 'utf8');
+  const bitLen = bytes.length * 8;
+  const padded = Buffer.alloc(((bytes.length + 8) >> 6) + 1 << 6);
+  bytes.copy(padded);
+  padded[bytes.length] = 0x80;
+  padded.writeUInt32BE(Math.floor(bitLen / 0x100000000), padded.length - 8);
+  padded.writeUInt32BE(bitLen >>> 0, padded.length - 4);
+  const h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+  const w = new Array(64);
+  for (let off = 0; off < padded.length; off += 64) {
+    for (let i = 0; i < 16; i += 1) w[i] = padded.readUInt32BE(off + i * 4);
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+    }
+    let [a, b, c, d, e, f, g, hh] = h;
+    for (let i = 0; i < 64; i += 1) {
+      const s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (hh + s1 + ch + SHA256_K[i] + w[i]) | 0;
+      const s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (s0 + maj) | 0;
+      hh = g;
+      g = f;
+      f = e;
+      e = (d + t1) | 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (t1 + t2) | 0;
+    }
+    h[0] = (h[0] + a) | 0;
+    h[1] = (h[1] + b) | 0;
+    h[2] = (h[2] + c) | 0;
+    h[3] = (h[3] + d) | 0;
+    h[4] = (h[4] + e) | 0;
+    h[5] = (h[5] + f) | 0;
+    h[6] = (h[6] + g) | 0;
+    h[7] = (h[7] + hh) | 0;
+  }
+  return h.map((word) => (word >>> 0).toString(16).padStart(8, '0')).join('');
+}
+
+function readRulesMeta() {
+  let mtimeMs = null;
+  let size = null;
+  let fileSha256 = null;
+  try {
+    const st = statSync(RULES_URL);
+    mtimeMs = st.mtimeMs;
+    size = st.size;
+    fileSha256 = sha256Of(readFileSync(RULES_URL, 'utf8'));
+  } catch {
+    // missing file: keep nulls, the load error already records why
+  }
+  return {
+    path: RULE_TABLE_PATH,
+    loadedAt: new Date().toISOString(),
+    mtimeMs,
+    size,
+    // 磁盘上 routing-rules.json 原文的指纹。
+    fileSha256,
+    // 实际生效的规则文本（原文 + adapter 覆盖后）的指纹。
+    effectiveSha256: sha256Of(RULE_TABLE_TEXT),
+  };
+}
+
+function readProfileMeta(name) {
+  try {
+    const url = profileUrl(name);
+    const st = statSync(url);
+    return {
+      name,
+      loadedAt: new Date().toISOString(),
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      sha256: sha256Of(readFileSync(url, 'utf8')),
+    };
+  } catch {
+    return { name, loadedAt: new Date().toISOString(), mtimeMs: null, size: null, sha256: null };
+  }
+}
+
+let RULES_STAMP = fileStamp(RULES_URL);
+let RULES_META = null;
+let RULES_RELOADS = 0;
+let PROFILE_META = null;
+let GENERIC_STAMP = fileStamp(profileUrl(POLICY_PROFILE_BASE));
+
 export function runtimeFor(name) {
   const requested = typeof name === 'string' && name.trim() ? name.trim() : configuredPolicyProfileName();
+  refreshRulesIfChanged();
+  // Key the cache by the on-disk stamps too: a profile edit without a rules edit
+  // must still rebuild this profile's runtime.
+  const stamp = `${fileStamp(RULES_URL)}|${profileStamp(requested)}`;
   const cached = RUNTIME_CACHE.get(requested);
-  if (cached) return cached;
+  if (cached && cached.stamp === stamp) return cached;
   const loaded = loadPolicyProfile(requested);
   let runtime;
   if (!loaded.ok) {
     runtime = {
       name: requested,
+      stamp,
       policy: basePolicy(),
       limits: LIMITS,
       rules: [],
@@ -428,6 +567,7 @@ export function runtimeFor(name) {
     }
     runtime = {
       name: requested,
+      stamp,
       policy,
       limits: policy.limits,
       rules,
@@ -927,6 +1067,10 @@ function mergeAdapterRuleTable(table, coreText = '') {
 }
 
 function loadRulesResult() {
+  // Never keep a previous table after a failed reload: a corrupt file must not
+  // leave the old rules silently in effect.
+  RULE_TABLE_RAW = null;
+  RULE_TABLE_TEXT = '';
   // 别名不可用时不再逐条报「未知 action」：那只是同一个根因的 17 次回声。
   if (ALIASES.errors.length) return { rules: [], fallbacks: [], errors: [] };
   if (!GENERIC_LOAD.ok) return { rules: [], fallbacks: [], errors: [] };
@@ -964,20 +1108,57 @@ function loadRulesResult() {
   }
 }
 
-const RULES_RESULT = loadRulesResult();
+let RULES_RESULT = loadRulesResult();
+RULES_META = readRulesMeta();
+PROFILE_META = readProfileMeta(POLICY_PROFILE_DEFAULT);
+
+function refreshRulesIfChanged(force = false) {
+  const rulesStamp = fileStamp(RULES_URL);
+  const genericStamp = fileStamp(profileUrl(POLICY_PROFILE_BASE));
+  const changed = force || rulesStamp !== RULES_STAMP || genericStamp !== GENERIC_STAMP;
+  if (!changed) return false;
+  if (force || genericStamp !== GENERIC_STAMP) {
+    GENERIC_LOAD = loadPolicyProfile(POLICY_PROFILE_DEFAULT);
+    GENERIC_STAMP = genericStamp;
+    PROFILE_META = readProfileMeta(POLICY_PROFILE_DEFAULT);
+  }
+  RULES_STAMP = rulesStamp;
+  RULES_RESULT = loadRulesResult();
+  RULES_META = readRulesMeta();
+  RULES_RELOADS += 1;
+  RUNTIME_CACHE.clear();
+  return true;
+}
+
+// 强制重载（doctor/测试用）：不看 mtime，直接重读规则表与 generic profile。
+export function reloadRules() {
+  return refreshRulesIfChanged(true);
+}
+
+// 当前生效版本的只读快照：loadedAt + 文件 mtime/size/sha256 + 载入错误码。
+// 不触发重载；要拿最新版本先调用 route()/runtimeFor()/reloadRules()。
+export function rulesLoadedInfo() {
+  return {
+    rules: { ...RULES_META, errorCodes: RULES_RESULT.errors.map((error) => error.code) },
+    profile: { ...PROFILE_META },
+    reloads: RULES_RELOADS,
+  };
+}
 
 // 读表 + 整表校验 + 排序。导出给测试做规则表完整性断言。
 export function loadRules() {
+  refreshRulesIfChanged();
   return RULES_RESULT.rules;
 }
 
+// 模块加载期的快照，保留给老的测试/调用方；长驻进程请用 loadRules()/runtimeFor()。
 export const RULES = Object.freeze(RULES_RESULT.rules);
 
 // 兜底规则（策略 5）：R-SES-ASK 不在 RULES 里，不参与优先级竞争，0 命中时单独取用。
 export const FALLBACKS = Object.freeze(RULES_RESULT.fallbacks || []);
 
 const ASK_FALLBACK = FALLBACKS.find((rule) => rule.id === 'R-SES-ASK') || null;
-// 模块加载期就存在的拒绝理由（文件缺失/损坏/字段错误）。route() 每次调用都先看它。
+// 模块加载期的拒绝理由快照（保留导出兼容）。route() 每次调用会重新计算生效版本。
 export const LOAD_ERRORS = Object.freeze([
   ...(GENERIC_LOAD.ok ? [] : [makeError(GENERIC_LOAD.code, GENERIC_LOAD.message)]),
   ...ALIASES.errors,
@@ -985,9 +1166,12 @@ export const LOAD_ERRORS = Object.freeze([
 ]);
 
 export function ruleById(id) {
+  refreshRulesIfChanged();
   const runtime = ACTIVE_RUNTIME || runtimeFor(POLICY_PROFILE_DEFAULT);
   if (runtime.byId.has(id)) return runtime.byId.get(id);
-  return RULES.find((rule) => rule.id === id) || FALLBACKS.find((rule) => rule.id === id) || null;
+  return RULES_RESULT.rules.find((rule) => rule.id === id)
+    || (RULES_RESULT.fallbacks || []).find((rule) => rule.id === id)
+    || null;
 }
 
 // 通用默认策略编译出的 ctx 阈值/白名单（judge 与 CLI 的通用基线）。
@@ -1357,26 +1541,108 @@ function ctxOverlays(ctx, decisions) {
   return overlays;
 }
 
+// 规则声明的动作身份集合（decision + before + after）。override 只允许改成其中一种，
+// 不允许跨规则把 hold 改写成 memory.delete 之类的越权动作（F-router-01）。
+function overrideTemplates(ruleId) {
+  const rule = ruleById(ruleId);
+  if (!rule) return [];
+  const steps = [];
+  if (rule.decision && rule.decision.action) steps.push(rule.decision);
+  for (const step of [...(rule.before || []), ...(rule.after || [])]) {
+    if (step && step.action) steps.push(step);
+  }
+  return steps;
+}
+
+// 该决定是否还带着「助手同意未满足」的标记。override 改动作后必须重新过一遍这道门，
+// 不能靠覆盖 action 把 hold 洗成可执行动作（F-router-01）。
+function holdsPendingConsent(decision) {
+  const args = decision && decision.args && typeof decision.args === 'object' ? decision.args : {};
+  if (args.requiresConsent === true) return true;
+  if (args.consent && args.consent.satisfied === false) return true;
+  return args.errorCode === ERROR_CODES.IDENTITY_CONSENT_REQUIRED;
+}
+
 // 严格版：override 必须指向本次决定里真实存在的 ruleId，绝不贴到 decisions[0]。
-function applyOverrides(decisions, applied) {
+// 改动作的身份、consent、writeScope、needsHuman 全部按规则声明重算；不合法的 override
+// 一律丢弃并留 E_ROUTE_OVERRIDE_UNJUSTIFIED，原判定保留（不是静默改动作）。
+function applyOverrides(decisions, applied, input) {
+  const rejected = [];
+  // 只有真正挂到决策上的 override 才算 applied；input 里收到的记录不等于生效记录。
+  const effective = [];
+  const reject = (override, message) => rejected.push({
+    ruleId: override.ruleId,
+    reason: override.reason,
+    code: ERROR_CODES.OVERRIDE_UNJUSTIFIED,
+    message,
+  });
   for (const override of applied) {
     const target = decisions.find((decision) => decision.ruleId === override.ruleId);
     if (!target) continue;
-    target.overridden = {
+    const audit = {
       ruleId: override.ruleId,
       reason: override.reason,
       by: override.by,
       at: override.at,
     };
-    if (override.action) {
-      const canonical = canonicalAction(override.action);
-      if (canonical) {
-        target.action = canonical;
-        target.tool = legacyAction(canonical);
+    if (!override.action) {
+      target.overridden = audit;
+      effective.push(override);
+      continue;
+    }
+    const canonical = canonicalAction(override.action);
+    if (!canonical) {
+      reject(override, `override 动作 ${override.action} 无法解析为已知动作：拒绝并丢弃，判定不变`);
+      continue;
+    }
+    if (canonical !== target.action) {
+      const template = overrideTemplates(override.ruleId)
+        .find((step) => canonicalAction(step.action) === canonical) || null;
+      if (!template) {
+        reject(override, `override 想把 ${target.action} 改成 ${canonical}，但规则 ${override.ruleId} 未声明该动作：拒绝，判定不变`);
+        continue;
+      }
+      // consent 门：只要这条规则的决定还带着未满足的助手同意标记，改动作前
+      // 必须拿到与正常放行同一口径的 consent（holder=assistant + at + quote[+quoteId]）。
+      const consentPending = decisions.some((decision) => decision.ruleId === override.ruleId
+        && holdsPendingConsent(decision));
+      const consent = readAssistantConsent(input);
+      if (consentPending && !consent) {
+        reject(override, `override 想把 ${target.action} 改成 ${canonical}，但该规则仍需助手同意（consent.holder=assistant）：拒绝，原判定保留`);
+        continue;
+      }
+      target.action = canonical;
+      target.tool = legacyAction(canonical);
+      if (typeof template.kind === 'string') target.kind = template.kind;
+      if (Array.isArray(template.writeScope)) target.writeScope = template.writeScope.slice();
+      if (typeof template.needsHuman === 'boolean') target.needsHuman = template.needsHuman;
+      if (template.args && typeof template.args === 'object') {
+        target.args = { ...template.args };
+        // 本次确实拿到助手同意时，把同意记录写进新动作参数（去掉未满足标记）。
+        if (consent && target.args.requiresConsent) {
+          delete target.args.requiresConsent;
+          target.args.consent = consent;
+        }
       }
     }
+    target.overridden = audit;
+    effective.push(override);
   }
-  return decisions;
+  return { decisions, rejected, applied: effective };
+}
+
+// writeScope 校验统一入口：override 改动作之后必须重跑一遍（F-router-01）。
+function collectScopeErrors(decisions, policy) {
+  const errors = [];
+  for (const decision of decisions) {
+    for (const issue of writeScopeErrors(decision.writeScope, policy)) {
+      errors.push(makeError(ERROR_CODES.SCOPE, `${decision.ruleId} ${decision.action} 的 writeScope 越界：${issue}`, {
+        ruleId: decision.ruleId,
+        action: decision.action,
+      }));
+    }
+  }
+  return errors;
 }
 
 // ── 输出 ─────────────────────────────────────────────────────
@@ -1401,9 +1667,10 @@ function emptyResult(meta, overrides, rejected) {
     matchedRules: [],
     overrides: overrides.slice(),
     overrideAudit: {
-      applied: overrides.length,
+      // 空结果没有任何决策可挂 override：applied 必须是 0，不能拿收到的条数冒充生效。
+      applied: 0,
       rejected: rejected.length,
-      records: overrides.slice(),
+      records: [],
     },
     errors: rejectedErrors(rejected),
     decision: { target: 'none', tool: null },
@@ -1449,9 +1716,10 @@ function failClosedResult(meta, overrides, rejected, errors) {
     matchedRules: [],
     overrides: overrides.slice(),
     overrideAudit: {
-      applied: overrides.length,
+      // fail-closed 时输出只有一条 refuse，所有业务决策都没有落地，override 一律不算生效。
+      applied: 0,
       rejected: rejected.length,
-      records: overrides.slice(),
+      records: [],
     },
     errors: uniqueErrors,
     decision: { target: 'none', tool: null },
@@ -1500,7 +1768,39 @@ function applyRestToDecisions(decisions, normalized) {
 
 // 策略 6：同意权在当前会话的助手本人（consent.holder=assistant）。用户单方面请求（哪怕自己带了 consent 字段）永远不构成同意。
 // owner profile 可再收窄为「必须引用原话 id（mNNNNN）」。
-function readAssistantConsent(input, identity = activeRuntime().policy.identity) {
+// F-router-05 (P2, wave6): quoteId 必须是真实的会话引用（允许 >=5 位），at 必须是
+// ISO 时间；调用方给出 messages 日志时，被引用的消息必须存在且真的含 quote——
+// 否则光凭调用方自填的 {holder, at, quote} 就能伪造同意。
+function messageTextOf(message) {
+  if (!message || typeof message !== 'object') return '';
+  if (typeof message.content === 'string') return message.content;
+  if (Array.isArray(message.content)) {
+    return message.content
+      .map((block) => (block && typeof block.text === 'string' ? block.text : ''))
+      .join('\n');
+  }
+  return typeof message.text === 'string' ? message.text : '';
+}
+
+// D2 (v-e25b): validate the consent `at` as a real calendar instant, not just a
+// digit shape. Accepts `YYYY-MM-DDTHH:MM` with optional seconds/fraction and an
+// optional Z / ±HH:MM zone suffix; rejects out-of-range month/day/hour/minute/
+// second and calendar-invalid days (e.g. 2026-02-30).
+function isValidConsentTimestamp(at) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?$/.exec(at);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = match[6] === undefined ? 0 : Number(match[6]);
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return false;
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return day >= 1 && day <= daysInMonth;
+}
+
+export function readAssistantConsent(input, identity = activeRuntime().policy.identity) {
   const raw = input && typeof input === 'object' ? input.consent : null;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const holder = typeof raw.holder === 'string' ? raw.holder.trim().toLowerCase() : '';
@@ -1508,18 +1808,49 @@ function readAssistantConsent(input, identity = activeRuntime().policy.identity)
   const quote = typeof raw.quote === 'string' ? raw.quote.trim() : '';
   const quoteId = typeof raw.quoteId === 'string' ? raw.quoteId.trim() : '';
   if (holder !== 'assistant' || !at || !quote) return null;
-  if (identity.requireQuoteId === true && !/^m\d{5}$/.test(quoteId)) return null;
+  // D2 (v-e25b): an ISO-looking shape is not enough — the date/time must be a
+  // real calendar instant (`2026-13-99T99:99` must not count as consent).
+  if (!isValidConsentTimestamp(at)) return null;
+  if (identity.requireQuoteId === true && !/^m\d{5,}$/.test(quoteId)) return null;
+  const messages = input && Array.isArray(input.messages) ? input.messages : null;
+  if (messages && quoteId) {
+    const referenced = messages.find((message) => message && (message.id === quoteId || message.ref === quoteId));
+    // D3 (v-e25b): consent can only quote the assistant. A matching user message
+    // must not lend its words to an assistant consent claim.
+    const role = referenced && typeof referenced.role === 'string' ? referenced.role.trim().toLowerCase() : '';
+    if (!referenced || role !== 'assistant' || !messageTextOf(referenced).includes(quote)) return null;
+  }
   const granted = { holder: 'assistant', required: true, satisfied: true, at, quote };
   if (quoteId) granted.quoteId = quoteId;
   return granted;
+}
+
+// F-W1b-09: 需要同意但同批无 identity.hold 时，合成一条只读 hold（无写作用域）。
+function buildConsentHold(decisions) {
+  const first = decisions.find((decision) => decision && typeof decision === 'object') ?? {};
+  return {
+    kind: first.kind ?? 'action',
+    action: 'identity.hold',
+    args: {
+      consent: { holder: 'assistant', required: true, satisfied: false },
+      errorCode: ERROR_CODES.IDENTITY_CONSENT_REQUIRED,
+    },
+    ruleId: first.ruleId ?? FAILCLOSED_RULE_ID,
+    evidence: dedupe([...(Array.isArray(first.evidence) ? first.evidence : []), 'consent:missing']),
+    writeScope: [],
+    needsHuman: true,
+    confidence: 'high',
+  };
 }
 
 function applyConsentToDecisions(decisions, input) {
   if (!decisions.some((decision) => decision.args && decision.args.requiresConsent === true)) return decisions;
   const granted = readAssistantConsent(input);
   if (!granted) {
-    const hold = decisions.find((decision) => decision.action === 'identity.hold');
-    if (!hold) return decisions;
+    // F-W1b-09: 同批没有 identity.hold 时之前直接放行 requiresConsent 决策（静默越权）。
+    // 现在无条件合成一条 hold，失败闭合。
+    const hold = decisions.find((decision) => decision.action === 'identity.hold')
+      ?? buildConsentHold(decisions);
     hold.args.consent = { holder: 'assistant', required: true, satisfied: false };
     hold.args.errorCode = ERROR_CODES.IDENTITY_CONSENT_REQUIRED;
     return [hold];
@@ -1540,7 +1871,9 @@ function applyConsentToDecisions(decisions, input) {
 // 策略 5：0 命中兜底——只对会话意图发问；告别/终止语不发问（那不是含糊，是结束）。
 function askFallbackResult(parsed, normalized) {
   const runtime = activeRuntime();
-  const rule = runtime.byId.get('R-SES-ASK') || ASK_FALLBACK;
+  const rule = runtime.byId.get('R-SES-ASK')
+    || (RULES_RESULT.fallbacks || []).find((entry) => entry.id === 'R-SES-ASK')
+    || ASK_FALLBACK;
   const stopRe = markersRegex(runtime.policy.rest.terminators);
   if (!rule || parsed.kind !== 'session' || !normalized || (stopRe && stopRe.test(normalized))) return null;
   const decision = buildDecision(rule.decision, rule, 0);
@@ -1626,9 +1959,17 @@ function routeValidated(input, parsed, overrides, rejected) {
           { ruleId: override.ruleId },
         )));
       }
-      applyOverrides(asked.decisions, overrides);
+      const overridden = applyOverrides(asked.decisions, overrides, input);
+      asked.decisions = overridden.decisions;
+      rejected.push(...overridden.rejected);
+      const fallbackScopeErrors = collectScopeErrors(asked.decisions, runtime.policy);
+      if (fallbackScopeErrors.length) return failClosedResult(meta, overrides, rejected, fallbackScopeErrors);
       asked.overrides = overrides.slice();
-      asked.overrideAudit = { applied: overrides.length, rejected: rejected.length, records: overrides.slice() };
+      asked.overrideAudit = {
+        applied: overridden.applied.length,
+        rejected: rejected.length,
+        records: overridden.applied.slice(),
+      };
       asked.errors = rejectedErrors(rejected);
       asked.needsHuman = asked.decisions.some((decision) => decision.needsHuman === true) || rejected.length > 0;
       asked.matchedRules = Array.from(new Set(asked.decisions.map((decision) => decision.ruleId)));
@@ -1658,15 +1999,7 @@ function routeValidated(input, parsed, overrides, rejected) {
   }
 
   // writeScope 二次校验：任何一条越界都不执行。
-  const scopeErrors = [];
-  for (const decision of decisions) {
-    for (const issue of writeScopeErrors(decision.writeScope, runtime.policy)) {
-      scopeErrors.push(makeError(ERROR_CODES.SCOPE, `${decision.ruleId} ${decision.action} 的 writeScope 越界：${issue}`, {
-        ruleId: decision.ruleId,
-        action: decision.action,
-      }));
-    }
-  }
+  const scopeErrors = collectScopeErrors(decisions, runtime.policy);
   if (scopeErrors.length) return failClosedResult(meta, overrides, rejected, scopeErrors);
 
   // override 指向了存在、但本次没有产生决策的规则：同样拒绝（不能静默贴别人身上）。
@@ -1679,7 +2012,13 @@ function routeValidated(input, parsed, overrides, rejected) {
     )));
   }
 
-  applyOverrides(decisions, overrides);
+  const overridden = applyOverrides(decisions, overrides, input);
+  decisions = overridden.decisions;
+  rejected.push(...overridden.rejected);
+
+  // override 改动作之后重跑 writeScope：动作身份变了，旧 scope 不再作数。
+  const postOverrideScopeErrors = collectScopeErrors(decisions, runtime.policy);
+  if (postOverrideScopeErrors.length) return failClosedResult(meta, overrides, rejected, postOverrideScopeErrors);
 
   const needsHuman = decisions.some((decision) => decision.needsHuman === true) || rejected.length > 0;
   const primary = decisions.find((decision) => decision.action === winner.rule.decision.action
@@ -1695,9 +2034,10 @@ function routeValidated(input, parsed, overrides, rejected) {
     matchedRules: Array.from(new Set(decisions.map((decision) => decision.ruleId))),
     overrides: overrides.slice(),
     overrideAudit: {
-      applied: overrides.length,
+      // applied 与 records 只记真正改到决策上的 override（被 applyOverrides 拒的不算）。
+      applied: overridden.applied.length,
       rejected: rejected.length,
-      records: overrides.slice(),
+      records: overridden.applied.slice(),
     },
     errors: rejectedErrors(rejected),
     decision: { target: primary.target, tool: primary.tool ?? null },
@@ -1749,7 +2089,14 @@ export function route(input, options = {}) {
     const base = { caseId: parsed.caseId, turn: parsed.turn, ctx: parsed.ctx };
 
     if (ACTIVE_RUNTIME.errors.length) return failClosedResult(base, applied, rejected, ACTIVE_RUNTIME.errors);
-    if (LOAD_ERRORS.length) return failClosedResult(base, applied, rejected, LOAD_ERRORS);
+    // Recompute the module-level load errors from the *current* files: runtimeFor()
+    // above already refreshed them when routing-rules.json / generic.json changed.
+    const loadErrors = [
+      ...(GENERIC_LOAD.ok ? [] : [makeError(GENERIC_LOAD.code, GENERIC_LOAD.message)]),
+      ...ALIASES.errors,
+      ...RULES_RESULT.errors,
+    ];
+    if (loadErrors.length) return failClosedResult(base, applied, rejected, loadErrors);
 
     // ctx 本身的类型错误：与命中哪条规则无关，直接拒。
     if (ctxReport.problems.length) return failClosedResult(base, applied, rejected, ctxReport.problems);
@@ -1762,5 +2109,15 @@ export function route(input, options = {}) {
     )]);
   }
 }
+
+/**
+ * F-W1b-09: 同意权分支在公开 route() 里不可达（requiresConsent 无规则产出），
+ * 这里暴露最小只读钩子给定向测试，不改变 route() 行为。
+ */
+export const __test = Object.freeze({
+  applyConsentToDecisions,
+  buildConsentHold,
+  readAssistantConsent,
+});
 
 export default route;

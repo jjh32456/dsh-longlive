@@ -199,6 +199,9 @@ export class AnchorLog {
     this.lockTimeoutMs = lockTimeoutMs;
     this.lockRetryMs = lockRetryMs;
     this.staleLockMs = staleLockMs;
+    // F-router-15: incremental checkpoint state. null = not primed yet; the first
+    // seal verifies the whole chain, later seals validate only the appended tail.
+    this.head = null;
   }
 
   read() {
@@ -217,22 +220,83 @@ export class AnchorLog {
     });
   }
 
+  /**
+   * F-router-15: validate only bytes appended since the cached head instead of
+   * re-reading the whole anchor on every settle. Integrity boundary: the chain is
+   * still verified end-to-end at startup (router.start -> verifyAnchor) and here
+   * whenever the cache is unprimed or the file shrank (truncation/rotation);
+   * in-process appends validate the new records' seq/prev_hash/hash.
+   */
+  #syncTail() {
+    if (this.head === null) {
+      this.#prime();
+      return;
+    }
+    let size = 0;
+    try { size = fs.statSync(this.file).size; } catch { size = 0; }
+    const { offset } = this.head;
+    if (size === offset) return;
+    if (size < offset) {
+      this.#prime();
+      return;
+    }
+    const fd = fs.openSync(this.file, 'r');
+    let text;
+    try {
+      const buffer = Buffer.alloc(size - offset);
+      fs.readSync(fd, buffer, 0, size - offset, offset);
+      text = buffer.toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    // A half-written tail means we cannot trust the incremental view.
+    if (!text.endsWith('\n')) {
+      this.#prime();
+      return;
+    }
+    let { seq, lastHash } = this.head;
+    for (const line of text.split('\n')) {
+      if (line === '') continue;
+      let record = null;
+      try { record = JSON.parse(line); } catch { record = null; }
+      if (!record || typeof record !== 'object' || Array.isArray(record)) {
+        throw anchorError('E_BUDGET_CORRUPT', 'anchor gained a malformed record');
+      }
+      if (record.seq !== seq + 1 || record.prev_hash !== lastHash || record.hash !== anchorRecordHash(record)) {
+        throw anchorError('E_LEDGER_TAMPERED', `anchor chain is broken at seq ${record.seq}`);
+      }
+      seq = record.seq;
+      lastHash = record.hash;
+    }
+    this.head = { seq, lastHash, offset: size };
+  }
+
+  /** Full read + chain verification; seeds the incremental head. */
+  #prime() {
+    const read = readAnchor(this.file);
+    if (read.chainBreaks.length > 0) {
+      throw anchorError('E_LEDGER_TAMPERED', `anchor chain is broken (${read.chainBreaks.length} break(s))`);
+    }
+    if (read.badLines > 0) {
+      throw anchorError('E_BUDGET_CORRUPT', `anchor has ${read.badLines} bad record(s)`);
+    }
+    const last = read.records[read.records.length - 1] ?? null;
+    this.head = {
+      seq: last?.seq ?? 0,
+      lastHash: last?.hash ?? ANCHOR_GENESIS,
+      offset: read.bytes,
+    };
+  }
+
   /** 追加一次 checkpoint；先验证已有锚链，链断则拒绝续写。 */
   seal({ ledger = {}, audit = {} } = {}) {
     return this.#withLock(() => {
-      const read = this.read();
-      if (read.chainBreaks.length > 0) {
-        throw anchorError('E_LEDGER_TAMPERED', `anchor chain is broken (${read.chainBreaks.length} break(s))`);
-      }
-      if (read.badLines > 0) {
-        throw anchorError('E_BUDGET_CORRUPT', `anchor has ${read.badLines} bad record(s)`);
-      }
-      const last = read.records[read.records.length - 1] ?? null;
+      this.#syncTail();
       const record = {
         v: ANCHOR_VERSION,
-        seq: (last?.seq ?? 0) + 1,
+        seq: this.head.seq + 1,
         ts: this.now(),
-        prev_hash: last?.hash ?? ANCHOR_GENESIS,
+        prev_hash: this.head.lastHash,
         ledger: {
           seq: Number.isInteger(ledger.seq) ? ledger.seq : 0,
           last_hash: typeof ledger.lastHash === 'string' ? ledger.lastHash : ANCHOR_GENESIS,
@@ -248,13 +312,19 @@ export class AnchorLog {
         },
       };
       record.hash = anchorRecordHash(record);
+      const line = `${JSON.stringify(record)}\n`;
       const fd = fs.openSync(this.file, 'a');
       try {
-        fs.writeSync(fd, `${JSON.stringify(record)}\n`);
+        fs.writeSync(fd, line);
         fs.fsyncSync(fd);
       } finally {
         fs.closeSync(fd);
       }
+      this.head = {
+        seq: record.seq,
+        lastHash: record.hash,
+        offset: this.head.offset + Buffer.byteLength(line),
+      };
       return { ok: true, seq: record.seq, hash: record.hash };
     });
   }

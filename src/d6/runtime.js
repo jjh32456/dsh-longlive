@@ -186,6 +186,34 @@ function requestableNames(agent, names) {
 }
 
 /**
+ * F-W4G-P2-14 (P2, wave6): a tool that appears after the freeze (MCP reconnect,
+ * plugin load, host addition) was in neither `fullTools` nor `deny`, so it stayed
+ * visible and `tool_search` could not even find it.  Re-read the host list and
+ * fold every late tool into the frozen surface: trimmed (requestable through
+ * tool_search) and denied.
+ */
+function refreshFrozenSurface(agent, state) {
+  if (!state.frozen || state.fallback === 'full') return false;
+  const current = listTools(agent);
+  if (!Array.isArray(current) || current.length === 0) return false;
+  const known = new Set(state.fullTools.map((tool) => tool?.name).filter(Boolean));
+  let changed = false;
+  for (const tool of current) {
+    const name = typeof tool?.name === 'string' ? tool.name : '';
+    if (!name || known.has(name)) continue;
+    known.add(name);
+    state.fullTools.push(tool);
+    state.byName.set(name, tool);
+    if (!state.trimmed.includes(name)) state.trimmed.push(name);
+    if (!state.allow.has(name)) state.deny.push(name);
+    changed = true;
+  }
+  if (!changed) return false;
+  state.deny = [...new Set(requestableNames(agent, state.deny))];
+  return true;
+}
+
+/**
  * Apply the frozen allowlist as a host restriction.
  * Returns false when the host has no scoped restrict() (the 0.2.1 shape).
  */
@@ -362,6 +390,14 @@ export function createD6Runtime({ config = {} } = {}) {
       const agent = context?.agent ?? context?.scope;
       const state = agent ? states.get(agent) : null;
       if (!state || !state.frozen) return assembly;
+      // F-W4G-P2-14: late tools must join the frozen set before the next host step.
+      if (refreshFrozenSurface(agent, state) && !dryRun && state.restrictAvailable) {
+        try {
+          applyRestriction(agent, state, restrictions);
+        } catch (error) {
+          warn(agent.ctx ?? null, `[d6] late-tool restriction failed, keeping the full surface: ${error?.message ?? error}`);
+        }
+      }
       const shape = assembleShape(assembly);
       if (state.shape === null) {
         state.shape = shape;

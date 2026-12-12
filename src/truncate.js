@@ -710,7 +710,16 @@ function exclusiveWriteProbe(sessionPath) {
     .slice(-3)
     .join(' ')
     .slice(0, 300);
-  return { ok: false, detail: raw || (result.status === null ? 'probe-timeout' : `exit ${result.status}`) };
+  // A read-only file (or a log quarantined with FILE_ATTRIBUTE_READONLY) makes
+  // the FileShare.None open fail with UnauthorizedAccessException, which is not
+  // a live-owner signal. Say so instead of telling the user an app holds it.
+  const accessDenied = /UnauthorizedAccessException|Access is denied/i.test(raw);
+  const detail = accessDenied ? 'access denied: UnauthorizedAccessException' : raw;
+  return {
+    ok: false,
+    accessDenied,
+    detail: detail || (result.status === null ? 'probe-timeout' : `exit ${result.status}`),
+  };
 }
 
 /**
@@ -733,10 +742,15 @@ export function assertNotLive(sessionPath, {
     try { onProbe(probe); } catch { /* a reporting hook must not change the verdict */ }
   }
   if (!probe.ok) {
+    // A read-only log and a log held open by a running app fail the same probe,
+    // but telling the user to close an app cannot fix a read-only file.
+    const hint = probe.accessDenied
+      ? 'the log is read-only or this account cannot write it; clear the read-only ' +
+        'attribute and retry. The plugin never kills a process.'
+      : 'another process — most likely the app running this session — still holds it. ' +
+        'Close that app and retry; the plugin never kills a process.';
     throw sessionError(ERROR_CODES.FILE_BUSY,
-      `cannot take an exclusive write handle on the session log (${probe.detail}); ` +
-      'another process — most likely the app running this session — still holds it. ' +
-      'Close that app and retry; the plugin never kills a process.');
+      `cannot take an exclusive write handle on the session log (${probe.detail}); ${hint}`);
   }
   const stat = fs.statSync(sessionPath);
   const ageMs = now - stat.mtimeMs;

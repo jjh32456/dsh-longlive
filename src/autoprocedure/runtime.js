@@ -187,8 +187,11 @@ function initializeRuntime(runtime) {
 
   async function ensureLlmAck() {
     if (runtime.ackWritten || !runtime.config.llm.enabled) return false;
-    runtime.ackWritten = true;
-    appendLedgerRow({
+    // F-role-answer-09：以前先置位 ackWritten 再写账本，写失败（deps.appendLedger 抛错或
+    // 返回 ok:false）也会留下 ackWritten=true —— 本进程之后再也不重试，启用回执永久缺失，
+    // 而且没有任何报错出口。现在只有账本真正落盘成功才置位；失败写 warn 并返回 false，
+    // 下一次 drain/start 会重试（幂等：行内容由 makeLedgerRow 固定）。
+    const written = appendLedgerRow({
       memoryRoot: runtime.memoryRoot,
       row: makeLedgerRow({
         kind: 'llm_enable_ack',
@@ -198,6 +201,11 @@ function initializeRuntime(runtime) {
       now: toDate(runtime.now),
       append: typeof deps.appendLedger === 'function' ? deps.appendLedger : null,
     });
+    if (!written || written.ok !== true) {
+      warn(runtime.logger, `llm_enable_ack 未写入（${written?.code ?? written?.error ?? 'unknown'}）— 下次继续重试`);
+      return false;
+    }
+    runtime.ackWritten = true;
     return true;
   }
 
@@ -247,12 +255,12 @@ function initializeRuntime(runtime) {
     // 开启 B 模式后的候选数 >= 同配置 A 模式（开 B 只会更好、不会更少）。
     // `dailyLlmCalls` 统计的是真实 provider 调用尝试（成功、超时、不可用都算，预算
     // 拒绝本身不计），它与候选产出解耦：预算耗尽后只是不再调模型，本地草稿照常产。
-    const fallbackToRules = (reason) => {
-      appendRow({ reason, tokens: { in: 0, out: 0 }, model: null });
+    const fallbackToRules = (reason, tokens = { in: 0, out: 0 }) => {
+      appendRow({ reason, tokens, model: null });
       return {
         stop: false,
         draft: { ...draft, generator: 'rules' },
-        llm: { used: true, model: null, tokens: { in: 0, out: 0 } },
+        llm: { used: true, model: null, tokens },
         llmNote: reason,
       };
     };
@@ -280,7 +288,11 @@ function initializeRuntime(runtime) {
       // BLK-1/MAJ-5: enabling B must never lose the local draft. A provider failure
       // is booked on the `llm` row, then we fall back to the rules draft (never a
       // reject) so B mode can only add polish, not remove candidates.
-      return fallbackToRules(reason);
+      // F-role-answer-10: a timed-out/unavailable call still consumed the provider's
+      // input tokens, but the failure path carries no usage. Book the prompt estimate
+      // (conservative upper bound, same rule as tokensFromUsage) so the daily token
+      // budget cannot be bypassed by failing calls; `model: null` marks it estimated.
+      return fallbackToRules(reason, { in: prompt.estimate, out: 0 });
     }
     appendRow({ reason: null, tokens: result.tokens, model: result.model });
     const parsed = parseLlmCandidateOutput(result.text);
@@ -470,6 +482,24 @@ function initializeRuntime(runtime) {
         return { ok: false, code: lock.code, attempts: lock.attempts };
       }
       try {
+        // F-role-answer-08: the quota was evaluated before the drain lock, so two
+        // sessions that both pass can together exceed dailyCandidates /
+        // perSessionCandidates. Re-read the ledger under the lock: "limit" means
+        // limit, and the reject row records the lock-phase decision.
+        const lockedLedger = readLedgerRows(runtime.memoryRoot);
+        if (!lockedLedger.ok) {
+          finish('reject', { reason: 'io' });
+          return { ok: false, code: 'E_AP_LEDGER_READ', phase: 'locked' };
+        }
+        const lockedToday = draftsToday(lockedLedger.rows, { now: toDate(runtime.now) });
+        if (lockedToday.total >= runtime.config.dailyCandidates) {
+          finish('reject', { reason: 'quota' });
+          return { ok: false, code: 'E_AP_DAILY_QUOTA', detail: { total: lockedToday.total, phase: 'locked' } };
+        }
+        if ((lockedToday.bySession.get(sessionId) ?? 0) >= runtime.config.perSessionCandidates) {
+          finish('reject', { reason: 'quota' });
+          return { ok: false, code: 'E_AP_SESSION_QUOTA', detail: { phase: 'locked' } };
+        }
         const outcome = await attempt({ sessionId, turn, attemptId });
         if (outcome.ok) {
           finish('draft', outcome.row);

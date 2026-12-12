@@ -56,6 +56,44 @@ export function turnDigest(events, seqStart, seqEnd) {
   return sha256Hex(stableStringify(projected));
 }
 
+/**
+ * Deterministic digest of ONE item inside a turn.
+ *
+ * A `session_item` anchor names a message (`messageIndex`) or a tool call/result
+ * (`toolCallId`); hashing the whole turn made every item anchor compare against
+ * turn granularity, so an unchanged item reported stale and an edited item could
+ * still report live. Project the selected event(s) only, with the same volatile
+ * coordinate projection as turnDigest.
+ *
+ * Returns null when the selector does not resolve to any event.
+ */
+export function itemDigest(events, seqStart, seqEnd, selector = {}) {
+  const slice = (Array.isArray(events) ? events : [])
+    .filter((event) => Number.isInteger(event?.seq)
+      && event.seq >= seqStart && event.seq <= seqEnd);
+  let picked = [];
+  if (typeof selector.toolCallId === 'string' && selector.toolCallId !== '') {
+    picked = slice.filter((event) => {
+      const data = event?.data ?? {};
+      return data.callId === selector.toolCallId
+        || data.toolCallId === selector.toolCallId
+        || data.message?.toolCallId === selector.toolCallId;
+    });
+  } else if (Number.isInteger(selector.messageIndex)) {
+    const messages = slice.filter((event) => event?.type === 'user/message' || event?.type === 'assistant/message');
+    const one = messages[selector.messageIndex];
+    picked = one === undefined ? [] : [one];
+  } else {
+    return null;
+  }
+  if (picked.length === 0) return null;
+  const projected = picked.map((event) => ({
+    type: event.type,
+    data: projectValue(event.data ?? {}),
+  }));
+  return sha256Hex(stableStringify(projected));
+}
+
 export function makeSessionTurnAnchor({ sessionId, turn, seqStart, seqEnd, digest, status = 'live' }) {
   return cleanAnchor({
     kind: 'session_turn',
@@ -152,7 +190,15 @@ export function verifyAnchor(anchor, deps = {}) {
     if (!session || !Array.isArray(session.events)) return { state: 'missing', code: 'E_SESSION_MISSING' };
     const window = turnWindowOf(session.events, anchor.turn);
     if (window === null) return { state: 'missing', code: 'E_TURN_MISSING' };
-    const digest = turnDigest(session.events, window.seqStart, window.seqEnd);
+    const digest = anchor.kind === 'session_item'
+      ? itemDigest(session.events, window.seqStart, window.seqEnd, {
+        messageIndex: anchor.messageIndex,
+        toolCallId: anchor.toolCallId,
+      })
+      : turnDigest(session.events, window.seqStart, window.seqEnd);
+    if (anchor.kind === 'session_item' && digest === null) {
+      return { state: 'missing', code: 'E_ITEM_MISSING', window };
+    }
     if (typeof anchor.digest === 'string' && anchor.digest !== '') {
       if (digest === anchor.digest) {
         return { state: 'live', code: 'OK', digest, window };

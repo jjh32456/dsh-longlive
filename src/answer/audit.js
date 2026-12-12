@@ -214,12 +214,16 @@ export function auditMetrics(rows) {
   const list = Array.isArray(rows) ? rows : [];
   const total = list.length;
   const flagged = list.filter((row) => row?.verdict === 'flagged').length;
+  // 2026-12-06（红队 P1）：截断回合整轮降级为 unverifiable（不判 fabrication 也不判 clean），
+  // 指标里单列，不计入 clean（clean 必须是真的验证过）。
+  const unverifiable = list.filter((row) => row?.verdict === 'unverifiable').length;
   const fabrication = list.filter(hasFabrication).length;
   const unsupported = list.filter((row) => (Array.isArray(row?.flags) ? row.flags : []).some((flag) => flag?.severity === 'unsupported')).length;
   return {
     turns: total,
-    clean: total - flagged,
+    clean: total - flagged - unverifiable,
     flagged,
+    unverifiable,
     fabrication,
     unsupported,
     flaggedRate: total === 0 ? 0 : Number((flagged / total).toFixed(4)),

@@ -24,6 +24,141 @@ const STOCK_PACKAGE = '@deepseek-ai/dsh-compaction-basic';
 const OUR_NAME = 'hot-truncate';
 const LIVE_COMPACT_PACKAGES = Object.freeze(['dsh-live-compact', '@deepseek-ai/dsh-live-compact']);
 
+// A profile may only count as live-compact evidence when the entry is a
+// structural declaration: a dependency key, a `plugins[]` entry, or a plugin
+// name used as a mapping key. Text matches that live in comments or in
+// disabled/excluded lists are NOT evidence (F-w4r-20).
+const LIVE_COMPACT_ID_RE = /^(?:@[A-Za-z0-9._-]+\/)?(?:dsh-live-compact|compaction-spine)(?:@[^\s]+)?$/u;
+const DISABLED_SECTION_RE = /^(?:disabled|disabledPlugins|disabled_plugins|disabledIds|disabled_ids|blocked|blockedPlugins|blocked_plugins|excluded|exclude|deny)$/iu;
+const ENTRY_KEY_RE = /^(?:id|name|package|packageName|package_name|plugin)$/iu;
+
+function stripQuotes(value) {
+  const text = String(value ?? '').trim();
+  if (text.length >= 2 && ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'")))) {
+    return text.slice(1, -1);
+  }
+  return text;
+}
+
+function isLiveCompactName(value) {
+  const name = stripQuotes(value);
+  return name !== '' && LIVE_COMPACT_ID_RE.test(name);
+}
+
+// Remove a trailing `# comment`, respecting quotes (a `#` inside a name is data).
+function stripYamlComment(line) {
+  let quote = null;
+  for (let index = 0; index < line.length; index += 1) {
+    const ch = line[index];
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#' && (index === 0 || /\s/u.test(line[index - 1]))) return line.slice(0, index);
+  }
+  return line;
+}
+
+function scanJsonProfile(text) {
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (!data || typeof data !== 'object') return false;
+  const names = [];
+  for (const key of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
+    const table = data[key];
+    if (table && typeof table === 'object' && !Array.isArray(table)) names.push(...Object.keys(table));
+  }
+  const lists = [data?.dsh?.profile?.plugins, data?.dsh?.plugins, data?.plugins, data?.cordis?.plugins];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (typeof item === 'string') {
+        names.push(item);
+        continue;
+      }
+      if (!item || typeof item !== 'object') continue;
+      if (item.disabled === true || item.enabled === false) continue;
+      const id = item.id ?? item.name ?? item.package ?? item.packageName ?? item.package_name ?? item.plugin;
+      if (typeof id === 'string') names.push(id);
+    }
+  }
+  return names.some(isLiveCompactName);
+}
+
+function scanYamlProfile(text) {
+  const tokens = [];
+  for (const raw of String(text ?? '').split(/\r?\n/u)) {
+    const line = stripYamlComment(raw).replace(/\s+$/u, '');
+    if (line.trim() === '') continue;
+    tokens.push({ indent: line.length - line.trimStart().length, body: line.trim() });
+  }
+  const keyOf = (body) => {
+    const match = /^-?\s*([A-Za-z0-9_.-]+)\s*:/u.exec(body);
+    return match ? match[1] : null;
+  };
+  // The nearest enclosing key decides whether an entry is disabled.
+  const parentKeyFor = (index) => {
+    const { indent, body } = tokens[index];
+    const isItem = body.startsWith('- ') || body === '-';
+    for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+      const candidate = tokens[cursor];
+      if (candidate.indent < indent) return keyOf(candidate.body);
+      if (isItem && candidate.indent === indent && !(candidate.body.startsWith('- ') || candidate.body === '-')) {
+        return keyOf(candidate.body);
+      }
+    }
+    return null;
+  };
+  // `enabled: false` / `disabled: true` on the item's own following lines.
+  const itemDisabled = (index) => {
+    const { indent, body } = tokens[index];
+    if (/^(?:enabled\s*:\s*false|disabled\s*:\s*true)\b/iu.test(body)) return true;
+    const inline = /\b(?:enabled\s*:\s*false|disabled\s*:\s*true)\b/iu.test(body);
+    if (inline) return true;
+    for (let cursor = index + 1; cursor < tokens.length; cursor += 1) {
+      const candidate = tokens[cursor];
+      if (candidate.indent <= indent) break;
+      if (/^(?:enabled\s*:\s*false|disabled\s*:\s*true)\b/iu.test(candidate.body)) return true;
+    }
+    return false;
+  };
+  const entryValueOf = (index) => {
+    const { body } = tokens[index];
+    const rest = body.startsWith('- ') ? body.slice(2).trim() : body;
+    const kv = /^([^:\s][^:]*?)\s*:\s*(.*)$/u.exec(rest);
+    if (kv) {
+      const key = stripQuotes(kv[1]);
+      const value = stripQuotes(kv[2]);
+      if (ENTRY_KEY_RE.test(key)) return value;
+      if (isLiveCompactName(key)) return key;
+      if (isLiveCompactName(value)) return value;
+      return null;
+    }
+    return stripQuotes(rest);
+  };
+  for (let index = 0; index < tokens.length; index += 1) {
+    const value = entryValueOf(index);
+    if (value === null || !isLiveCompactName(value)) continue;
+    const parentKey = parentKeyFor(index);
+    if (parentKey && DISABLED_SECTION_RE.test(parentKey)) continue;
+    if (itemDisabled(index)) continue;
+    return true;
+  }
+  return false;
+}
+
+function profileDeclaresLiveCompact(file, text) {
+  return /\.json$/iu.test(file) ? scanJsonProfile(text) : scanYamlProfile(text);
+}
+
 function reasonOf(error) {
   return error instanceof Error ? error.message : String(error);
 }
@@ -117,7 +252,7 @@ export function detectLiveCompact(ctx, options = {}, env = process.env) {
       for (const file of ['package.json', 'cordis.patch.yml', 'cordis.yml']) {
         try {
           const text = fs.readFileSync(path.join(profiles, name, file), 'utf8');
-          if (/dsh-live-compact|compaction-spine/.test(text)) return `${name}/${file} 提到 live-compact`;
+          if (profileDeclaresLiveCompact(file, text)) return `${name}/${file} 声明 live-compact`;
         } catch {
           // Missing/unreadable file: not a match.
         }

@@ -30,7 +30,11 @@ export const DEFAULT_HOST_RANGE = '>=0.2.0 <1.0.0';
 const HOST_RUNTIME_FILE = 'desktop-runtime.json';
 
 const VERSION_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
-const COMPARATOR_RE = /^(>=|<=|>|<|=|\^|~)?\s*(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?|\*|x)$/i;
+// F-w4r-16：范围里的版本允许是部分的（`0.2`、`0.2.x`、`0`、`*`/`x`），
+// npm 的 caret/tilde/比较符/短横线都对部分版本有定义。旧正则只认完整 x.y.z，
+// 解析失败后把合法范围当不满足 → checkHostCompatibility 误报 mismatch。
+const PARTIAL_RE = /^v?(\d+|x|\*)(?:\.(\d+|x|\*))?(?:\.(\d+|x|\*))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/i;
+const COMPARATOR_RE = /^(>=|<=|>|<|=|\^|~)?\s*(\S(?:.*\S)?)$/;
 
 export function parseVersion(value) {
   if (typeof value !== 'string') return null;
@@ -58,44 +62,122 @@ function upperForCaret(version) {
   return { major: 0, minor: 0, patch: version.patch + 1 };
 }
 
+/**
+ * 解析范围里的版本（可能是部分的）：返回 { major, minor, patch, level }，
+ * `level` 为有效段数（1 = `0`/`0.x`，2 = `0.2`/`0.2.x`，3 = 完整）。`*`/`x` 返回 { any: true }。
+ */
+function parsePartialVersion(text) {
+  const match = PARTIAL_RE.exec(String(text ?? '').trim());
+  if (!match) return null;
+  const seg = (raw) => {
+    if (raw === undefined) return { wild: true, value: 0 };
+    if (/^x$/i.test(raw) || raw === '*') return { wild: true, value: 0 };
+    return { wild: false, value: Number(raw) };
+  };
+  const major = seg(match[1]);
+  if (major.wild) return { any: true };
+  const minor = seg(match[2]);
+  const patch = seg(match[3]);
+  const level = minor.wild ? 1 : (patch.wild ? 2 : 3);
+  return { major: major.value, minor: minor.value, patch: patch.value, level };
+}
+
+/** 把版本按 `level` 进位到「下一个」边界：level 1 → major+1，level 2 → minor+1。 */
+function nextAtLevel(target, level) {
+  if (level <= 1) return { major: target.major + 1, minor: 0, patch: 0 };
+  if (level === 2) return { major: target.major, minor: target.minor + 1, patch: 0 };
+  return { major: target.major, minor: target.minor, patch: target.patch + 1 };
+}
+
+function upperForCaretPartial(target, level) {
+  if (level <= 1) return { major: target.major > 0 ? target.major + 1 : 1, minor: 0, patch: 0 };
+  if (level === 2) {
+    return target.major > 0
+      ? { major: target.major + 1, minor: 0, patch: 0 }
+      : { major: 0, minor: target.minor + 1, patch: 0 };
+  }
+  return upperForCaret(target);
+}
+
+function upperForTildePartial(target, level) {
+  if (level <= 1) return { major: target.major > 0 ? target.major + 1 : 1, minor: 0, patch: 0 };
+  return { major: target.major, minor: target.minor + 1, patch: 0 };
+}
+
+/**
+ * 单个比较符求值。返回 true/false；范围语法无法解析时返回 null（判不了，
+ * 不能当成「不满足」——那会把 unknown 误标成 mismatch）。
+ */
 function matchComparator(version, comparator) {
   const match = COMPARATOR_RE.exec(comparator.trim());
-  if (!match) return false;
+  if (!match) return null;
   const op = match[1] ?? '=';
-  const text = match[2];
-  if (text === '*' || /^x$/i.test(text)) return true;
-  const target = parseVersion(text);
-  if (!target) return false;
+  const target = parsePartialVersion(match[2]);
+  if (!target) return null;
+  if (target.any) return true;
   const order = compareCore(version, target);
+  const level = target.level;
   switch (op) {
     case '>=': return order >= 0;
-    case '<=': return order <= 0;
-    case '>': return order > 0;
+    case '>': return level === 3 ? order > 0 : compareCore(version, nextAtLevel(target, level)) >= 0;
+    case '<=': return level === 3 ? order <= 0 : compareCore(version, nextAtLevel(target, level)) < 0;
     case '<': return order < 0;
-    case '=': return order === 0;
+    case '=': return level === 3 ? order === 0 : (order >= 0 && compareCore(version, nextAtLevel(target, level)) < 0);
     case '^': {
       if (order < 0) return false;
-      const cap = upperForCaret(target);
-      return compareCore(version, cap) < 0;
+      return compareCore(version, upperForCaretPartial(target, level)) < 0;
     }
     case '~': {
       if (order < 0) return false;
-      return compareCore(version, { major: target.major, minor: target.minor + 1, patch: 0 }) < 0;
+      return compareCore(version, upperForTildePartial(target, level)) < 0;
     }
-    default: return false;
+    default: return null;
   }
+}
+
+/** 短横线范围 `a - b`（只认「空格-空格」分隔，避免和预发布标签的 `-` 混淆）。 */
+function evaluateClause(version, clause) {
+  const text = clause.trim();
+  if (!text) return true;
+  const hyphen = /^(\S+)\s+-\s+(\S+)$/.exec(text);
+  if (hyphen) {
+    const lower = matchComparator(version, `>=${hyphen[1]}`);
+    const upper = matchComparator(version, `<=${hyphen[2]}`);
+    if (lower === null || upper === null) return null;
+    return lower && upper;
+  }
+  const parts = text.split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return true;
+  let result = true;
+  for (const part of parts) {
+    const one = matchComparator(version, part);
+    if (one === null) return null;
+    if (!one) result = false;
+  }
+  return result;
+}
+
+/**
+ * 三态求值：true = 满足，false = 不满足，null = 范围语法无法解析（unknown）。
+ * `satisfies` 保持布尔语义（null 视为 false），checkHostCompatibility 用三态。
+ */
+export function evaluateHostRange(version, range) {
+  const parsed = parseVersion(version);
+  if (!parsed) return null;
+  const text = typeof range === 'string' ? range.trim() : '';
+  if (!text) return true;
+  let unparseable = false;
+  for (const clause of text.split('||')) {
+    const verdict = evaluateClause(parsed, clause);
+    if (verdict === true) return true;
+    if (verdict === null) unparseable = true;
+  }
+  return unparseable ? null : false;
 }
 
 /** True when `version` (string) satisfies `range` (npm-ish, dependency-free). */
 export function satisfies(version, range) {
-  const parsed = parseVersion(version);
-  if (!parsed) return false;
-  const text = typeof range === 'string' ? range.trim() : '';
-  if (!text) return true;
-  return text.split('||').some((clause) => {
-    const parts = clause.trim().split(/\s+/).filter(Boolean);
-    return parts.length > 0 && parts.every((part) => matchComparator(parsed, part));
-  });
+  return evaluateHostRange(version, range) === true;
 }
 
 /** The range declared in package.json, or the built-in fallback. */
@@ -238,7 +320,13 @@ export function checkHostCompatibility(options = {}) {
   if (!version || !parseVersion(version)) {
     return { ok: true, status: 'unknown', version: version ?? null, range, warning: null };
   }
-  if (satisfies(version, range)) {
+  const verdict = evaluateHostRange(version, range);
+  if (verdict === null) {
+    // 范围本身解析不了就「判不了」，不能报 mismatch：那会把插件声明写错
+    // 误标成宿主版本不对（错误码与真实原因不一致）。
+    return { ok: true, status: 'unknown', version, range, warning: null };
+  }
+  if (verdict === true) {
     return { ok: true, status: 'ok', version, range, warning: null };
   }
   const plugin = options.pluginVersion ? `dsh-longlive ${options.pluginVersion}` : 'dsh-longlive';

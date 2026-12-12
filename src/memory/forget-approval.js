@@ -45,6 +45,19 @@ export const FORGET_APPROVAL_AUDIT = Object.freeze({
  */
 const GRANTS = new Map();
 
+/**
+ * F-MEM-05: the approval grant used to carry only the channel/outcome, so
+ * "allowed-once" proved that *a* forget was approved, not *which* cards were
+ * approved. The digest binds the grant to the exact proposal set (path + kind,
+ * sorted, order-independent) that the user saw in the approval prompt.
+ */
+export function forgetProposalDigest(proposals = []) {
+  const rows = (Array.isArray(proposals) ? proposals : [])
+    .map((item) => [String(item?.path ?? ''), String(item?.kind ?? '')])
+    .sort((left, right) => (left[0] === right[0] ? left[1].localeCompare(right[1]) : left[0].localeCompare(right[0])));
+  return crypto.createHash('sha256').update(JSON.stringify(rows), 'utf8').digest('hex');
+}
+
 function grantNow(now) {
   if (now instanceof Date && !Number.isNaN(now.getTime())) return now;
   const parsed = now === undefined || now === null ? new Date() : new Date(now);
@@ -60,11 +73,19 @@ export function grantForgetApproval({
   callId = null,
   channel = FORGET_APPROVAL_CHANNEL,
   outcome = 'allowed-once',
+  planDigest = null,
 } = {}) {
   const at = grantNow(now);
   const nonce = crypto.randomBytes(24).toString('hex');
   const id = typeof callId === 'string' && callId !== '' ? callId : null;
-  GRANTS.set(nonce, { channel: String(channel), issuedAt: at.getTime(), callId: id, outcome: String(outcome) });
+  const digest = typeof planDigest === 'string' && /^[0-9a-f]{64}$/.test(planDigest) ? planDigest : null;
+  GRANTS.set(nonce, {
+    channel: String(channel),
+    issuedAt: at.getTime(),
+    callId: id,
+    outcome: String(outcome),
+    planDigest: digest,
+  });
   return Object.freeze({
     schema: FORGET_APPROVAL_SCHEMA,
     channel: String(channel),
@@ -72,6 +93,7 @@ export function grantForgetApproval({
     modelConfirm: 'FORGET',
     callId: id,
     issuedAt: at.toISOString(),
+    planDigest: digest,
   });
 }
 
@@ -131,7 +153,7 @@ function approvalExec(config = {}) {
  * 校验 forget.js execute 分支收到的审批 grant（同步、一次性）。
  * @returns {{modelConfirm:string,userApproval:string,channel:string,callId:string|null,issuedAt:string}}
  */
-export function assertForgetApproval(args = {}, config = {}) {
+export function assertForgetApproval(args = {}, config = {}, { plan = null } = {}) {
   const grant = config?.forgetApproval;
   if (!grant || typeof grant !== 'object') {
     throw memoryError(
@@ -163,12 +185,28 @@ export function assertForgetApproval(args = {}, config = {}) {
   if (entry.outcome !== 'allowed-once') {
     throw memoryError('E_FORGET_APPROVAL_DENIED', `审批结果为 ${entry.outcome}，拒绝执行遗忘`);
   }
+  // F-MEM-05: the grant is scoped to the proposal set the user approved. A
+  // grant minted without a digest (legacy/管理脚本) is reported as unbound
+  // instead of being silently treated as approval for arbitrary cards.
+  const approvedDigest = typeof entry.planDigest === 'string' && /^[0-9a-f]{64}$/.test(entry.planDigest)
+    ? entry.planDigest
+    : null;
+  const planDigest = Array.isArray(plan) ? forgetProposalDigest(plan) : null;
+  if (approvedDigest && planDigest && approvedDigest !== planDigest) {
+    throw memoryError(
+      'E_FORGET_APPROVAL_SCOPE_MISMATCH',
+      '审批范围与本次要执行的卡片集合不一致（planDigest 不同）：未执行任何操作，请重新审批',
+    );
+  }
   return {
     modelConfirm: 'FORGET',
     userApproval: entry.outcome,
     channel: entry.channel,
     callId: entry.callId,
     issuedAt: new Date(entry.issuedAt).toISOString(),
+    planDigest: approvedDigest,
+    planScope: approvedDigest ? 'bound' : 'unbound',
+    requestedDigest: planDigest,
   };
 }
 
@@ -238,11 +276,13 @@ export async function requestForgetApproval({ root = '', now = new Date(), confi
   }
 
   if (outcome === 'allowed-once') {
+    const planDigest = forgetProposalDigest(proposals);
     const grant = grantForgetApproval({
       now: at,
       callId: exec.callId,
       channel: FORGET_APPROVAL_CHANNEL,
       outcome,
+      planDigest,
     });
     recordApproval(root, {
       action: FORGET_APPROVAL_AUDIT.granted,
@@ -253,6 +293,7 @@ export async function requestForgetApproval({ root = '', now = new Date(), confi
         channel: FORGET_APPROVAL_CHANNEL,
         callId: grant.callId,
         proposals: summary,
+        planDigest,
       },
     });
     return grant;

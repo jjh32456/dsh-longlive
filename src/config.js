@@ -95,7 +95,7 @@ const ZH = {
     topK: '每次召回的最大卡片数（默认 3，范围 1–10）。',
     budgetTokens: '每次召回的 token 预算（默认 2000，范围 200–2000）。B3 起每轮注入走字符车道：九项合计 2000 字符（≈1000 token，见 src/memory/turn-budget.mjs），召回块自身 ≤990 字符；本项同时作为字符车道上限使用（2000 字符），不再是纯 token 口径。',
     everyNTurns: '每 N 轮召回一次（默认 6；1.8.8 起强制触发路径不再受它限制）。',
-    forceOnUserMessage: '1.8.8：每条真实用户任务消息都强制召回一次（默认 true；显式 false 完全回落 1.8.7 的按轮次/话题切换触发）。纯应答（好/嗯/继续/谢谢/收到）不触发。',
+    forceOnUserMessage: '1.8.8–2.4.0：每条真实用户任务消息都强制召回一次。2.4.1 起废弃并忽略；触发改由 memory-first 谓词唯一判决。',
   },
   // 1.8.8 M2：链路学习整块按「整块 passthrough」处理——不声明 schemastery 节点（settings schema
   // 节点数与 1.8.7 保持一致），由 src/recall/links.mjs 的 normalizeLinksConfig 从 raw config 读取，
@@ -280,9 +280,11 @@ const ZH = {
   hotTruncate: {
     $description: '热截断（compaction-hot-truncate 行）：只切已完成且早于保留窗口的整轮，不调 LLM。',
     mode: '模式：off / cut / auto（默认 cut）；cut 在宿主每步按阈值检查，auto 再加空闲时自动切。',
-    retainTurns: '切完保留最近 4 轮完成对话（默认 4）。',
-    retainTokens: '保留窗口的估算 token 下限（默认 8000）。',
+    retainTurns: '切完只保留最近 1 个已完成轮（默认 1），其余由每轮召回补足；未完成的轮永远不切。',
+    retainTokens: '保留窗口的估算 token 下限（默认 0 = 不设 token 下限，只按轮数保留）；与 retainTurns 同时满足才停。',
     autoMinTokens: '自动切达到该估算 token 数才剪（1.8.3 策略线默认 350000；手动 /compact 与溢出恢复不受此限）；每次切刀都会让前缀缓存失效，下一轮全价重算。',
+    minCutTokens: '切刀的最小收益（估算 token）：可切历史的估算量必须超过“指针文本 + 该值”才切（默认 0，不加门槛）。',
+    cutAllHistory: '2.3.2：切掉当前轮以外的全部已完成历史（默认 false = 关闭）。开启后 retainTurns / retainTokens 不再决定切点，历史改由插件每轮重新注入的卡与归档指针承接，必须与召回机制配套开启。',
   },
   // 04 主动浮现 / 02 跨会话交接卡 / 03 热温冷分层：配置键全部走 passthrough（不声明
   // schemastery 叶子，settings schema 节点数与 1.8.3 锁死一致 153——同 :234-235 的
@@ -293,7 +295,7 @@ const ZH = {
   tiering: '热温冷分层（03）：mode = off / shadow / filter（默认 shadow，读取面与 1.8.3 一致）；filter 时默认只放行 hot+warm，cold 需显式 tier:\'cold\' 或 tier:\'all\'。子键：mode / hotSessions / hotTurns / hotCardDays / hotCardMax / warmDays / hotDays / maxStaleHours / suppressedCap；归一化在 src/memory/tiers.js#normalizeTiering。',
   proactive: '主动浮现（04）：隔 ≥3 小时回来时注入 1 条 ≤300 字的记忆卡线索（默认关闭；开启后默认先 dry-run，只审计不注入）。子键：enabled / dryRun / minSilenceMs / topicMinScore / topicMinHits / topicMinPhraseChars / topicBudgetTokens（渲染预算，按代码点保守上界收紧 maxChars）/ maxItems（硬钳 0..1；0 = 显式关闭，零注入零额度）/ maxChars / dirs / allowFirstTurn / skipSubagents / logMaxLines。',
   handoff: '跨会话交接卡（02）：每轮 completed 结束把 目标/已结论/未决/下一步/最近动作 upsert 进源会话的 per-session 卡；新会话首轮按「cwd 门 + 存活门 + 相关性/实质门 + 续接意图（实质 + ≤60min 新鲜 + 唯一近期实质卡）+ 预算 + 认领」选 1 张，注入 ≤281 码点的隐藏消息。默认关闭（字面 enabled:true 才开启）；开启后建议先 dryRun:true 只审计不注入。kill switch：DSH_LONGLIVE_DISABLE_HANDOFF=1。子键：enabled / dryRun / maxChars(128..300) / maxAgeHours(1..168) / firstTurnOnly / inject / write / decidedMax(1..3) / relevanceContainShort(0.2..0.8) / relevanceDiceLong(0.1..0.6) / intentBypass / intentFreshMinutes(10..180) / intentSemantics(unique-recent|latest；latest 需产品拍板) / maxIndexFiles(8..256) / auditWindowRows(100..2000) / privacyScan；归一化在 src/handoff/index.js#normalizeHandoffConfig。',
-  actionGate: '动作前回忆门（2.2.0，lane-C）：高危动作命令（发布 / 插件装卸 / 递归删除 / 回滚 / 硬重置等）执行前，要求 gate-log 里存在同会话的动作类 procedure 卡回执；没有回执直接拒绝并提示先 memory_recall 取卡（默认 enforce；shadow 只记不拦；off 不注册）。子键：enabled / mode；kill switch：DSH_LONGLIVE_DISABLE_ACTION_GATE=1；归一化在 src/gate/action-gate.js#normalizeActionGateConfig。',
+  actionGate: '动作前回忆门（2.2.0，lane-C）：高危动作命令（发布 / 插件装卸 / 递归删除 / 回滚 / 硬重置等）执行前，要求内存回执库（in-process receipt-store）里存在同会话的动作类 procedure 卡回执（落盘 gate-log 只作审计，不参与判定）；没有回执直接拒绝并提示先 memory_recall 取卡（默认 enforce；shadow 只记不拦；off 不注册）。子键：enabled / mode；kill switch：DSH_LONGLIVE_DISABLE_ACTION_GATE=1；归一化在 src/gate/action-gate.js#normalizeActionGateConfig。',
 };
 
 /** English copy: `en` is the locale fallback chain's base. */
@@ -349,7 +351,7 @@ const EN = {
     topK: 'Maximum cards per recall (default 3, range 1–10).',
     budgetTokens: 'Token budget per recall (default 2000, range 200–2000).',
     everyNTurns: 'Recall once every N turns (default 6; since 1.8.8 the forced path ignores it).',
-    forceOnUserMessage: '1.8.8: force one recall for every real user task message (default true; explicitly false falls back completely to the 1.8.7 turn/topic trigger). Pure acknowledgements (ok/thanks/got it) do not force.',
+    forceOnUserMessage: '1.8.8–2.4.0: force one recall for every real user task message. Deprecated and ignored since 2.4.1; the memory-first predicate is the only trigger.',
   },
   // 1.8.8 M2: the link-learning block is declared as a whole-block passthrough — no schemastery
   // node (the settings schema node count stays identical to 1.8.7); src/recall/links.mjs
@@ -531,14 +533,16 @@ const EN = {
   hotTruncate: {
     $description: 'Hot truncate (compaction-hot-truncate row): cuts only completed turns older than the retention window, with no LLM call.',
     mode: 'Mode: off / cut / auto (cut by default); cut is checked each step, auto also cuts at idle.',
-    retainTurns: 'Keep the last 4 completed turns after a cut (default 4).',
-    retainTokens: 'Minimum estimated tokens kept in the retention window (default 8000).',
+    retainTurns: 'Keep only the last 1 completed turn after a cut (default 1); recall re-injects the rest every turn. An unfinished turn is never cut.',
+    retainTokens: 'Minimum estimated tokens in the retention window (default 0 = no token floor, turn count decides), reached together with retainTurns.',
     autoMinTokens: 'Automatic cuts happen only once the estimated token count reaches this value (1.8.3 policy default 350000; manual /compact and overflow recovery ignore it); every cut invalidates the prefix cache, so the next turn re-bills at full price.',
+    minCutTokens: 'Minimum estimated tokens a cut must free (default 0 = no gate): the shadowed history must exceed the pointer text plus this value.',
+    cutAllHistory: '2.3.2: cut every completed turn except the current one (default false = off). When on, retainTurns / retainTokens no longer decide the cut point; history is carried by the cards and archive pointers the plugin re-injects each turn, so it must be enabled together with recall.',
   },
   tiering: 'Recall tiers (03): mode = off / shadow / filter (default shadow; reads match 1.8.3). In filter mode only hot+warm are visible by default; pass tier:\'cold\' or tier:\'all\' to search cold turns. Keys: mode / hotSessions / hotTurns / hotCardDays / hotCardMax / warmDays / hotDays / maxStaleHours / suppressedCap; normalised in src/memory/tiers.js#normalizeTiering.',
   proactive: 'Proactive surface (04): after a >=3h silence, inject one <=300-char memory-card clue (off by default; when enabled it first runs in dry-run and only audits). Keys: enabled / dryRun / minSilenceMs / topicMinScore / topicMinHits / topicMinPhraseChars / topicBudgetTokens (render budget; a conservative code-point ceiling applied to maxChars) / maxItems (clamped 0..1; 0 = explicitly off: no injection, no quota) / maxChars / dirs / allowFirstTurn / skipSubagents / logMaxLines.',
   handoff: 'Cross-session handoff card (02): after every completed turn, upsert goal/decided/open/next/last-action into the source session latest card; on a new session\'s first step pick one card through cwd gate + liveness gate + relevance/substance gate + continuation intent (substantive + <=60min fresh + unique recent substantive card) + budget + claim, then inject one hidden <=281-code-point message. Off by default (only a literal enabled:true turns it on); enable dryRun:true first to audit without injecting. Kill switch: DSH_LONGLIVE_DISABLE_HANDOFF=1. Keys: enabled / dryRun / maxChars(128..300) / maxAgeHours(1..168) / firstTurnOnly / inject / write / decidedMax(1..3) / relevanceContainShort(0.2..0.8) / relevanceDiceLong(0.1..0.6) / intentBypass / intentFreshMinutes(10..180) / intentSemantics(unique-recent|latest; latest needs sign-off) / maxIndexFiles(8..256) / auditWindowRows(100..2000) / privacyScan; normalised in src/handoff/index.js#normalizeHandoffConfig.',
-  actionGate: 'Pre-action recall gate (2.2.0, lane-C): high-risk action commands (publish / plugin install-remove / recursive delete / rollback / hard reset) are denied unless the gate log already holds a same-session procedure-card receipt; the denial tells the agent to call memory_recall first (default enforce; shadow only records; off does not register). Keys: enabled / mode; kill switch: DSH_LONGLIVE_DISABLE_ACTION_GATE=1; normalised in src/gate/action-gate.js#normalizeActionGateConfig.',
+  actionGate: 'Pre-action recall gate (2.2.0, lane-C): high-risk action commands (publish / plugin install-remove / recursive delete / rollback / hard reset) are denied unless a same-session procedure-card receipt is present in the in-process receipt-store (the on-disk gate log is audit-only); the denial tells the agent to call memory_recall first (default enforce; shadow only records; off does not register). Keys: enabled / mode; kill switch: DSH_LONGLIVE_DISABLE_ACTION_GATE=1; normalised in src/gate/action-gate.js#normalizeActionGateConfig.',
 };
 
 function schemaOf() {
@@ -563,6 +567,13 @@ function schemaOf() {
     budgetTokens: z.number().default(2000).description(ZH.autoRecall.budgetTokens),
     everyNTurns: z.number().default(6).description(ZH.autoRecall.everyNTurns),
   }).collapse();
+
+  // BRAIN-FIT L0（2.4.0）：D-01 裁决（PENDING-FIXES D-01，选项 A）——**不声明 schemastery 叶子**，
+  // 整块走 raw profile 透传（与 proactive/handoff/tiering/actionGate/hardgate.wake 同一先例）。
+  // 理由：加叶会把 settings schema 节点数 168 → 172，而 test/safety-defaults.test.mjs:190 锁 168，
+  // 且该测试明文要求「改数字必须同改算式与 test 标题」。功能不受影响：features.js 直接读 raw
+  // config.brainFit 并透传给 recall/index.js（读 enabled / ringMaxBytes / stateMaxBytes）。
+  // 设置面可见性留到后续单独变更（加叶 + 同轮改算式/标题）。
 
   // M05（DESIGN §8 C）：maxChars 默认对齐生产契约 2233。recentBudgetChars / handoffSummary
   // 不声明 schemastery 叶子：settings schema 节点数与 1.8.3 锁死一致 153；schemastery
@@ -645,9 +656,13 @@ function schemaOf() {
   // letting a second, drifted copy of 6 turns / 30k tokens circulate.
   const hotTruncate = z.object({
     mode: z.string().default('cut').description(ZH.hotTruncate.mode),
-    retainTurns: z.number().default(4).description(ZH.hotTruncate.retainTurns),
-    retainTokens: z.number().default(8000).description(ZH.hotTruncate.retainTokens),
+    retainTurns: z.number().default(1).description(ZH.hotTruncate.retainTurns),
+    retainTokens: z.number().default(0).description(ZH.hotTruncate.retainTokens),
     autoMinTokens: z.number().default(350000).description(ZH.hotTruncate.autoMinTokens),
+    // 2.3.2：以下两键此前只存在于 raw config（未声明叶子），设置面/校验看不见；
+    // 引擎归一化器 src/compaction/engine-core.js#normalizeOptions 确实读取它们。
+    minCutTokens: z.number().default(0).min(0).description(ZH.hotTruncate.minCutTokens),
+    cutAllHistory: z.boolean().default(false).description(ZH.hotTruncate.cutAllHistory),
   }).collapse();
 
   // 1.8.6 autoProcedure: 默认关闭的独立配置树。所有叶子都带默认值，归一化器

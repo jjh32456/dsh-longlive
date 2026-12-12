@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { appendGateLog } from '../recall/gate-log.mjs';
+import { withSyncLease } from './lock.js';
 
 export const BATCH = 'D';
 export const MODULE = 'memory/prospective-memory.mjs';
@@ -143,6 +144,11 @@ function readLedger(file, root) {
   return rows;
 }
 
+/** F-W6-28：账本是「读全量 → 整份重写」，读改写必须在同一把写锁内。 */
+function ledgerLockPath(root) {
+  return path.join(root, '.longlive', 'hardgate', 'prospective.lock');
+}
+
 function writeLedger(file, rows) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
@@ -169,7 +175,7 @@ function nextWeekday(baseMs, weekday, hour) {
 
 /** 依据时间线索算 due；没有可判定时间线索 → null（计划：下次/回头/以后 可为 null）。 */
 function dueForLine(line, baseMs) {
-  if (/周末|之前/.test(line) && /周末|之前/.test(line)) {
+  if (/周末|之前/.test(line)) {
     return nextWeekday(baseMs, 6, 9).toISOString();
   }
   if (/下周/.test(line)) return nextWeekday(baseMs, 1, 9).toISOString();
@@ -267,20 +273,22 @@ export function appendProspective(input = {}) {
     if (items === null) failWithGate(root, 'E_HG_D15_BAD_ITEMS', 'appendProspective requires items array');
     const baseMs = nowMsOf(input?.now);
     const file = ledgerPath(root);
-    const before = readLedger(file, root);
-    const seen = new Set(before.map((row) => row.id));
-    const added = [];
-    for (const raw of items) {
-      const item = normalizeItem(raw, input ?? {}, baseMs);
-      if (item === null) continue;
-      if (seen.has(item.id)) continue;
-      seen.add(item.id);
-      added.push(item);
-    }
-    const merged = [...before, ...added];
-    const kept = trimLedger(merged, baseMs);
-    writeLedger(file, kept);
-    return { ok: true, added: added.length, total: kept.length, file, items: added };
+    return withSyncLease(ledgerLockPath(root), {}, () => {
+      const before = readLedger(file, root);
+      const seen = new Set(before.map((row) => row.id));
+      const added = [];
+      for (const raw of items) {
+        const item = normalizeItem(raw, input ?? {}, baseMs);
+        if (item === null) continue;
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        added.push(item);
+      }
+      const merged = [...before, ...added];
+      const kept = trimLedger(merged, baseMs);
+      writeLedger(file, kept);
+      return { ok: true, added: added.length, total: kept.length, file, items: added };
+    });
   } catch (error) {
     if (error?.gate === GATE_EVENT) throw error;
     failWithGate(root, 'E_HG_D15_APPEND_FAILED', error?.message ?? String(error));
@@ -312,27 +320,29 @@ export function selectDueProspective(input = {}) {
     if (root === '') failWithGate('', 'E_HG_D15_NO_ROOT', 'selectDueProspective requires memoryRoot');
     const baseMs = nowMsOf(input?.now);
     const file = ledgerPath(root);
-    const rows = readLedger(file, root);
-    const horizon = baseMs + DUE_HORIZON_MS;
-    const out = [];
-    let changed = false;
-    for (const row of rows) {
-      if (row?.status !== 'open') continue;
-      const dueMs = typeof row.due === 'string' ? Date.parse(row.due) : Number.NaN;
-      if (!Number.isFinite(dueMs)) continue;
-      if (dueMs < baseMs) {
-        row.status = 'expired';
-        row.expiredAt = isoOf(baseMs);
-        changed = true;
-        continue;
+    return withSyncLease(ledgerLockPath(root), {}, () => {
+      const rows = readLedger(file, root);
+      const horizon = baseMs + DUE_HORIZON_MS;
+      const out = [];
+      let changed = false;
+      for (const row of rows) {
+        if (row?.status !== 'open') continue;
+        const dueMs = typeof row.due === 'string' ? Date.parse(row.due) : Number.NaN;
+        if (!Number.isFinite(dueMs)) continue;
+        if (dueMs < baseMs) {
+          row.status = 'expired';
+          row.expiredAt = isoOf(baseMs);
+          changed = true;
+          continue;
+        }
+        if (dueMs > horizon) continue;
+        out.push({ ...row, text: clip(row.text, MAX_DUE_CHARS) });
       }
-      if (dueMs > horizon) continue;
-      out.push({ ...row, text: clip(row.text, MAX_DUE_CHARS) });
-    }
-    if (changed) writeLedger(file, rows);
-    out.sort((left, right) => (Date.parse(left.due) - Date.parse(right.due))
-      || String(left.id).localeCompare(String(right.id)));
-    return { ok: true, items: out.slice(0, MAX_DUE_PER_ROUND), total: out.length, file };
+      if (changed) writeLedger(file, rows);
+      out.sort((left, right) => (Date.parse(left.due) - Date.parse(right.due))
+        || String(left.id).localeCompare(String(right.id)));
+      return { ok: true, items: out.slice(0, MAX_DUE_PER_ROUND), total: out.length, file };
+    });
   } catch (error) {
     if (error?.gate === GATE_EVENT) throw error;
     failWithGate(root, 'E_HG_D15_SELECT_FAILED', error?.message ?? String(error));

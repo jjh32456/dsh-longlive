@@ -176,6 +176,15 @@ export function writeFileAtomic(root, file, content, { backup: wantBackup = true
     } catch {
       /* best effort: the error that matters is the one being rethrown */
     }
+    // 新建文件（写入前不存在）在校验失败时可能已 rename 到位；必须删掉，
+    // 否则留下半迁移孤儿卡（F-W5-15）。覆盖原文件的分支走下面的还原逻辑。
+    if (originalSha == null) {
+      try {
+        if (fs.existsSync(abs)) fs.unlinkSync(abs);
+      } catch {
+        /* best effort: surface the original write error */
+      }
+    }
     if (originalSha != null) {
       const currentSha = fs.existsSync(abs) ? sha256File(abs) : null;
       if (currentSha !== originalSha) {
@@ -289,7 +298,10 @@ function proposalIdOf(entry) {
   return sha256Text(stableStringify(entry)).slice(0, 16);
 }
 
-const PROPOSAL_STATUS_RANK = Object.freeze({ proposed: 0, accepted: 1, rejected: 2, resolved: 3 });
+// 2.3.4 D7：expired 是 consolidate-lite 的 TTL 终态（提案过期、不写卡），
+// 排序必须高于 resolved，否则 mergeSeenProposals 会把 expired 退回 proposed，
+// 当日维护会把同一条过期提案反复标一遍。
+const PROPOSAL_STATUS_RANK = Object.freeze({ proposed: 0, accepted: 1, rejected: 2, resolved: 3, expired: 4 });
 
 function statusRank(status) {
   return typeof status === 'string' && Object.prototype.hasOwnProperty.call(PROPOSAL_STATUS_RANK, status)
@@ -499,35 +511,73 @@ function latestStateBackup(root) {
   const dir = backupsDir(root);
   let names = [];
   try {
-    names = fs.readdirSync(dir).filter((name) => /^memory-state\..+\.json(?:-\d+)?$/.test(name)).sort();
+    names = fs.readdirSync(dir).filter((name) => /^memory-state\..+\.json(?:-\d+)?$/.test(name)).sort().reverse();
   } catch {
     return null;
   }
-  const latest = names[names.length - 1];
-  return latest ? resolveInside(root, path.join(LONGLIVE_DIR, BACKUPS_DIR, latest)) : null;
+  // F-W7B-083: restore only a backup that is itself a state object. A truncated
+  // "newest" backup must not be copied over the live file (that turns one bad
+  // file into two); fall through to the next-newest candidate.
+  for (const name of names) {
+    const abs = resolveInside(root, path.join(LONGLIVE_DIR, BACKUPS_DIR, name));
+    try {
+      const raw = JSON.parse(fs.readFileSync(abs, 'utf8'));
+      if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) return abs;
+    } catch {
+      /* unreadable / non-JSON backup: skip it */
+    }
+  }
+  return null;
+}
+
+/**
+ * F-W7B-083: why `readState()` failed matters. `corrupt` (readable bytes that
+ * are not JSON) is what a half-committed write looks like, so restoring a backup
+ * is the intended recovery. `unreadable` (EACCES/EBUSY/EISDIR) and
+ * `invalid-shape` (another writer's newer, non-object payload) are NOT evidence
+ * that our write did not land — overwriting them would destroy newer state.
+ */
+function classifyStateFile(root) {
+  const file = statePath(root);
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { kind: 'missing' };
+    return { kind: 'unreadable', reason: `state-unreadable:${error?.code ?? error?.message ?? 'read-failed'}` };
+  }
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return { kind: 'corrupt' };
+  }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return { kind: 'invalid-shape' };
+  return { kind: 'ok' };
 }
 
 /**
  * Crash recovery: any pending `state.write` means a previous process died
- * between WAL append and markDone. If the state file parses, the write landed —
- * mark the intent done. Otherwise restore the newest state backup and mark it
- * failed (the caller can re-issue the write if it still wants it).
+ * between WAL append and markDone. If the state file parses as a state object,
+ * the write landed — mark the intent done. If it is genuinely corrupt (or
+ * missing), restore the newest usable backup and mark it failed (the caller can
+ * re-issue the write if it still wants it). An unreadable or oddly-shaped file
+ * is left alone and reported, never overwritten.
  */
 export function crashRecoverState(root, options = {}) {
   const wal = stateWal(root, options);
   const pending = wal.pending().filter((entry) => entry?.op === 'state.write');
   const actions = [];
   for (const entry of pending) {
-    let parsed = false;
-    try {
-      readState(root);
-      parsed = true;
-    } catch {
-      parsed = false;
-    }
-    if (parsed) {
+    const current = classifyStateFile(root);
+    if (current.kind === 'ok') {
       wal.markDone(entry.walId, { recovered: true });
       actions.push({ walId: entry.walId, action: 'mark-done' });
+      continue;
+    }
+    if (current.kind === 'unreadable' || current.kind === 'invalid-shape') {
+      wal.markFailed(entry.walId, current.reason ?? `state-${current.kind}`);
+      actions.push({ walId: entry.walId, action: 'mark-failed', reason: current.reason ?? `state-${current.kind}` });
       continue;
     }
     const backup = latestStateBackup(root);

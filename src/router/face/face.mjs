@@ -11,7 +11,9 @@
 //   - dryRun 默认 true，只写 journal，不调 LLM、不写 outbox；
 //   - tick 单飞锁 + tickKey 幂等，定时器抖动不会写重。
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import {
   FACE_FIRST_TICK_MS,
   FACE_HARD_CONTEXT_FLOOR,
@@ -32,6 +34,85 @@ import { ensureDir, localDayKey, readJsonFile, writeJsonAtomic } from '../servic
 export const FACE_STATUS_VERSION = 1;
 export const FACE_STATE_VERSION = 1;
 const LOCK_STALE_MIN_MS = 5 * 60 * 1000;
+
+/** F-W4-40：tick 单飞锁必须带 owner token —— 抢占别人的陈旧锁之后，原持有者
+ *  release 不许把新锁删掉（否则两个面同时 tick）。 */
+export function faceLockToken() {
+  return `${process.pid}-${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}`;
+}
+
+export function readFaceLock(lockFile) {
+  try {
+    const value = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+    return value && typeof value === 'object' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Try once to create the lock (taking over an aged stale one). Returns our token or null. */
+export function acquireFaceLock(lockFile, { at = new Date(), staleMs = LOCK_STALE_MIN_MS } = {}) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const token = faceLockToken();
+    try {
+      fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+      const fd = fs.openSync(lockFile, 'wx');
+      try {
+        fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: at.toISOString(), token }));
+      } finally {
+        fs.closeSync(fd);
+      }
+      return token;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') return null;
+      let stat;
+      try {
+        stat = fs.statSync(lockFile);
+      } catch {
+        continue; // 锁刚被释放，回到循环再抢一次
+      }
+      if (Date.now() - stat.mtimeMs <= staleMs) return null;
+      const holderBefore = readFaceLock(lockFile);
+      const stalePath = `${lockFile}.stale-${process.pid}-${Date.now().toString(36)}`;
+      try {
+        fs.renameSync(lockFile, stalePath);
+      } catch {
+        return null;
+      }
+      const moved = readFaceLock(stalePath);
+      // 只删「我们判为陈旧的那一把」：搬走后内容变了（别的进程刚重建）就放回去。
+      if ((moved?.token ?? null) !== (holderBefore?.token ?? null)) {
+        try {
+          if (!fs.existsSync(lockFile)) fs.renameSync(stalePath, lockFile);
+          else fs.unlinkSync(stalePath);
+        } catch {
+          /* best effort: the winner keeps the lock */
+        }
+        return null;
+      }
+      try {
+        fs.unlinkSync(stalePath);
+      } catch {
+        /* best effort */
+      }
+      continue;
+    }
+  }
+  return null;
+}
+
+/** Release only our own lock; never delete a lock another owner re-created. */
+export function releaseFaceLock(lockFile, token) {
+  if (typeof token !== 'string' || token === '') return false;
+  const current = readFaceLock(lockFile);
+  if (current === null || current.token !== token) return false;
+  try {
+    fs.unlinkSync(lockFile);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function cleanText(value, maxChars) {
   const text = String(value ?? '').replace(/\s+/g, ' ').trim();
@@ -93,6 +174,7 @@ export function createRouterFace(options = {}) {
   const stateRead = readJsonFile(paths.stateFile);
   const state = mergeState(stateRead.ok ? stateRead.value : null);
   let running = false;
+  let lockToken = null;
   let disposed = false;
   let tickTimer = null;
   let firstTickTimer = null;
@@ -202,33 +284,13 @@ export function createRouterFace(options = {}) {
   }
 
   function acquireLock(at) {
-    try {
-      fs.mkdirSync(paths.dir, { recursive: true });
-      const fd = fs.openSync(paths.lockFile, 'wx');
-      fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: at.toISOString() }));
-      fs.closeSync(fd);
-      return true;
-    } catch (error) {
-      if (error?.code !== 'EEXIST') return false;
-      try {
-        const stat = fs.statSync(paths.lockFile);
-        if (Date.now() - stat.mtimeMs > lockStaleMs()) {
-          fs.unlinkSync(paths.lockFile);
-          return acquireLock(at);
-        }
-      } catch {
-        // 锁文件刚被别的进程删掉，当作拿不到，下次再试。
-      }
-      return false;
-    }
+    lockToken = acquireFaceLock(paths.lockFile, { at, staleMs: lockStaleMs() });
+    return lockToken !== null;
   }
 
   function releaseLock() {
-    try {
-      fs.unlinkSync(paths.lockFile);
-    } catch {
-      // 不存在就算了。
-    }
+    releaseFaceLock(paths.lockFile, lockToken);
+    lockToken = null;
   }
 
   function failure(code, detail = null) {

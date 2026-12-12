@@ -4,7 +4,7 @@
  *
  *   node scripts/migrate-lifecycle.mjs --mode plan     [--memory-root <path>] [--plan <file>]
  *   node scripts/migrate-lifecycle.mjs --mode dry-run  --memory-root <path> [--copy-root <dir>] [--cleanup]
- *   node scripts/migrate-lifecycle.mjs --mode apply    --memory-root <path> --allow-real-root
+ *   node scripts/migrate-lifecycle.mjs --mode apply    --memory-root <path> --allow-real-root --approved-plan-sha256 <sha>
  *   node scripts/migrate-lifecycle.mjs --mode rollback --memory-root <path> [--migration-id <id>]
  *   node scripts/migrate-lifecycle.mjs --mode list     [--memory-root <path>]
  *
@@ -132,7 +132,19 @@ try {
     });
   } else if (mode === 'apply') {
     const loaded = loadLifecyclePlan(planPath);
-    receipt = applyLifecycleMigration({ memoryRoot: root, plan: loaded.plan, planPath: loaded.path, planSha256: loaded.sha256 });
+    const approved = typeof args['approved-plan-sha256'] === 'string' ? args['approved-plan-sha256'].trim() : '';
+    if (approved === '') {
+      fail('E_PLAN_NOT_APPROVED',
+        'apply 必须带 --approved-plan-sha256 <dry-run 收据里的 planSha256>：用它核对 plan 文件字节在审批后没有被改动'
+        + '（F-W5-17 approve→apply TOCTOU）', { planSha256Now: loaded.sha256, planPath: loaded.path });
+    }
+    receipt = applyLifecycleMigration({
+      memoryRoot: root,
+      plan: loaded.plan,
+      planPath: loaded.path,
+      planSha256: loaded.sha256,
+      approvedPlanSha256: approved,
+    });
   } else if (mode === 'rollback') {
     receipt = rollbackLifecycleMigration({
       memoryRoot: root,

@@ -73,7 +73,9 @@ function ageDaysOf(nowMs, thenMs) {
   return (nowMs - thenMs) / DAY_MS;
 }
 
-/** 在 frontmatter 里写入/更新清退标记；无 frontmatter 则新建。读写均为 UTF-8 文本。 */
+/** 在 frontmatter 里写入/更新清退标记；无 frontmatter 则新建。读写均为 UTF-8 文本。
+ *  `archived_sha256` 是目标自述的两阶段标记：它记录目标里存的到底是哪一版源字节，
+ *  崩溃后重试据此判定「已完成」还是「源已被改」，不靠时间戳。 */
 function withArchivedFrontmatter(text, { at, fromRel, toRel }) {
   const stamp = at.toISOString();
   const fields = [
@@ -82,6 +84,7 @@ function withArchivedFrontmatter(text, { at, fromRel, toRel }) {
     'archived_reason: staging-expired',
     `archived_from: ${fromRel}`,
     `archived_to: ${toRel}`,
+    `archived_sha256: ${sha256Text(text)}`,
   ];
   const block = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(\r?\n|$)/u.exec(text);
   if (!block) return `---\n${fields.join('\n')}\n---\n${text}`;
@@ -212,11 +215,68 @@ export function scanExpiredStaging({ memoryRoot, now = new Date(), ttlDays = STA
 }
 
 /**
+ * 去掉清退戳（lifecycle / archived_*）后比较：兼容修复前写入、没有
+ * archived_sha256 的旧目标。空 frontmatter 壳折叠掉，避免「无头源 + 补头目标」误判。
+ */
+function stripStampedMeta(text) {
+  const src = String(text).replace(/\r\n/gu, '\n');
+  const block = /^---\n([\s\S]*?)\n---\n/u.exec(src);
+  if (!block) return src;
+  const kept = block[1]
+    .split('\n')
+    .filter((line) => !/^(?:lifecycle[ \t]*:|archived_)/u.test(line.trim()))
+    .join('\n');
+  const rest = src.slice(block[0].length);
+  return kept.trim() === '' ? rest : `---\n${kept}\n---\n${rest}`;
+}
+
+function shaMarkerOf(text) {
+  const match = /^[ \t]*archived_sha256[ \t]*:[ \t]*([0-9a-f]{64})[ \t]*$/mu.exec(text);
+  return match ? match[1] : null;
+}
+
+/** 目标文件自述的源 sha：有标记用标记，没有则退回「去戳正文」比较。
+ *  源自己已带清退戳（“已归档内容被放回 staging”）时，两边标记相同且去戳正文相同
+ *  即视为同一张已归档卡 —— 幂等分支而不是冲突。 */
+function targetMatchesSource(targetText, sourceText, sourceSha) {
+  const targetMarker = shaMarkerOf(targetText);
+  const sourceMarker = shaMarkerOf(sourceText);
+  if (targetMarker) {
+    if (sourceMarker && sourceMarker === targetMarker) {
+      return stripStampedMeta(targetText) === stripStampedMeta(sourceText);
+    }
+    return targetMarker === sourceSha;
+  }
+  return stripStampedMeta(targetText) === stripStampedMeta(sourceText);
+}
+
+/** 先写同目录 tmp、fsync、再 rename：目标要么不存在，要么是完整内容。 */
+function writeTargetDurable(toAbs, text) {
+  const tmp = `${toAbs}.tmp-${process.pid}-${Date.now().toString(36)}`;
+  let fd;
+  try {
+    fd = fs.openSync(tmp, 'wx');
+    fs.writeFileSync(fd, text, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(tmp, toAbs);
+  } catch (error) {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw error;
+  }
+}
+
+/**
  * 过期清退：dryRun 只回报计划；否则逐条把 staging 卡移到
  * `<memoryRoot>/.longlive/archive/staging-expired/<YYYY-MM>/<basename>`：
  *   1) 目标已存在且内容 sha 相同 → 视为已归档（幂等），移除 staging 源文件；
  *   2) 目标已存在但内容不同 → 该条记 failed（code E_HG_ARCHIVE_TARGET_COLLISION），不动源文件；
- *   3) 写目标（含 lifecycle: historical / archived_* frontmatter）+ fsync 后删源。
+ *   3) 写目标（含 lifecycle: historical / archived_* frontmatter）+ tmp fsync + rename 后，
+ *      再次核对源 sha 未变才删源（源在崩溃窗口被改 → E_HG_ARCHIVE_SOURCE_CHANGED，保留源）。
  * 单条失败不中断整批；返回 {schema, ok, dryRun, ttlDays, scanned, expired, archived[], failed[], skipped[]}。
  */
 export function sweepExpiredStaging({
@@ -249,12 +309,12 @@ export function sweepExpiredStaging({
     const toAbs = path.join(scan.root, ...toRel.split('/'));
     try {
       const sourceText = fs.readFileSync(row.abs, 'utf8');
+      const sourceSha = sha256Text(sourceText);
       const stamped = withArchivedFrontmatter(sourceText, { at, fromRel: row.rel, toRel });
       const targetText = stamped;
-      const targetSha = sha256Text(targetText);
       if (fs.existsSync(toAbs)) {
         const existing = fs.readFileSync(toAbs, 'utf8');
-        if (sha256Text(existing) !== targetSha) {
+        if (!targetMatchesSource(existing, sourceText, sourceSha)) {
           result.ok = false;
           result.failed.push({
             rel: row.rel,
@@ -263,14 +323,35 @@ export function sweepExpiredStaging({
           });
           continue;
         }
+        // 删源前再读一次：崩溃窗口内源若被改，目标只存旧版，删源就会丢改动。
+        const beforeUnlink = fs.readFileSync(row.abs, 'utf8');
+        if (sha256Text(beforeUnlink) !== sourceSha) {
+          result.ok = false;
+          result.failed.push({
+            rel: row.rel,
+            code: 'E_HG_ARCHIVE_SOURCE_CHANGED',
+            message: `目标已归档旧版本，源在清退前被改，保留源: ${row.rel}`,
+          });
+          continue;
+        }
         fs.unlinkSync(row.abs);
-        result.archived.push({ rel: row.rel, to: toRel, bytes: Buffer.byteLength(targetText), ageDays: row.ageDays, alreadyArchived: true });
+        result.archived.push({ rel: row.rel, to: toRel, bytes: Buffer.byteLength(targetText), ageDays: row.ageDays, sourceSha256: sourceSha, alreadyArchived: true });
         continue;
       }
       fs.mkdirSync(path.dirname(toAbs), { recursive: true });
-      fs.writeFileSync(toAbs, targetText, { encoding: 'utf8', flag: 'wx' });
+      writeTargetDurable(toAbs, targetText);
+      const beforeUnlink = fs.readFileSync(row.abs, 'utf8');
+      if (sha256Text(beforeUnlink) !== sourceSha) {
+        result.ok = false;
+        result.failed.push({
+          rel: row.rel,
+          code: 'E_HG_ARCHIVE_SOURCE_CHANGED',
+          message: `目标已写入源快照，源在删源前被改，保留源: ${row.rel}`,
+        });
+        continue;
+      }
       fs.unlinkSync(row.abs);
-      result.archived.push({ rel: row.rel, to: toRel, bytes: Buffer.byteLength(targetText), ageDays: row.ageDays, alreadyArchived: false });
+      result.archived.push({ rel: row.rel, to: toRel, bytes: Buffer.byteLength(targetText), ageDays: row.ageDays, sourceSha256: sourceSha, alreadyArchived: false });
     } catch (error) {
       result.ok = false;
       result.failed.push({

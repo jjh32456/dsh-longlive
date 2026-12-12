@@ -116,7 +116,10 @@ function withHistoricalFrontmatter(text) {
   const block = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(\r?\n|$)/.exec(src);
   if (!block) return `---\nlifecycle: historical\n---\n\n${src}`;
   if (/^[ \t]*lifecycle[ \t]*:/m.test(block[1])) {
-    return src.replace(/^([ \t]*lifecycle[ \t]*:[ \t]*).+$/m, '$1historical');
+    // F-W6-19: `.+` required a value, so an empty `lifecycle:` line was never rewritten.
+    // D5 (v-p3d): emit `lifecycle: historical` with one space; `$1historical` produced
+    // `lifecycle:historical`, which strict YAML reads as a key named `lifecycle:historical`.
+    return src.replace(/^([ \t]*lifecycle[ \t]*:)[ \t]*.*$/m, '$1 historical');
   }
   return `---\n${block[1]}\nlifecycle: historical\n---\n${src.slice(block[0].length)}`;
 }
